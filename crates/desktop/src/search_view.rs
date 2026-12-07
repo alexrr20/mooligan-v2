@@ -1,0 +1,241 @@
+//! The search box: debounced search-as-you-type on a background thread, plus
+//! the status line (result count and time, or the parse error).
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, StyledText, Subscription, Task,
+    UnderlineStyle, Window, div, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use mooligan_core::model::CardSummary;
+
+use crate::catalog::{Catalog, RESULT_LIMIT, SearchError, SearchResults};
+
+const DEBOUNCE: Duration = Duration::from_millis(150);
+
+pub enum SearchEvent {
+    /// New results for the current query (empty for a blank query).
+    Results(Arc<[CardSummary]>),
+}
+
+enum Status {
+    Idle,
+    Done {
+        count: usize,
+        truncated: bool,
+        elapsed: Duration,
+    },
+    ParseError {
+        query: SharedString,
+        message: SharedString,
+        range: Range<usize>,
+    },
+    Failed(SharedString),
+}
+
+pub struct SearchView {
+    catalog: Catalog,
+    input: Entity<InputState>,
+    status: Status,
+    searching: bool,
+    /// The pending debounce timer; replacing it cancels the previous one.
+    debounce: Option<Task<()>>,
+    /// The running search; replacing it drops the stale result.
+    search: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SearchEvent> for SearchView {}
+
+impl SearchView {
+    pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search cards, e.g.  t:creature c:g cmc<=3  or  o:\"draw a card\"")
+        });
+        let subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
+        input.update(cx, |input, cx| input.focus(window, cx));
+        Self {
+            catalog,
+            input,
+            status: Status::Idle,
+            searching: false,
+            debounce: None,
+            search: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Replace the query and search right away.
+    pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(query.to_string(), window, cx)
+        });
+        self.debounce = None;
+        self.run_search(cx);
+    }
+
+    fn on_input_event(
+        &mut self,
+        _: &Entity<InputState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.debounce = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(DEBOUNCE).await;
+                    let _ = this.update(cx, |this, cx| this.run_search(cx));
+                }));
+            }
+            InputEvent::PressEnter { .. } => {
+                self.debounce = None;
+                self.run_search(cx);
+            }
+            InputEvent::Focus | InputEvent::Blur => {}
+        }
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value();
+        if query.trim().is_empty() {
+            self.search = None;
+            self.searching = false;
+            self.status = Status::Idle;
+            cx.emit(SearchEvent::Results(Arc::from([])));
+            cx.notify();
+            return;
+        }
+
+        let catalog = self.catalog.clone();
+        let task_query = query.to_string();
+        let work = cx.background_spawn(async move { catalog.search(&task_query) });
+        self.searching = true;
+        // Replacing the previous task cancels it, so an older, slower query can
+        // never overwrite the results of a newer one.
+        self.search = Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.apply(query, result, cx));
+        }));
+        cx.notify();
+    }
+
+    fn apply(
+        &mut self,
+        query: SharedString,
+        result: Result<SearchResults, SearchError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.searching = false;
+        match result {
+            Ok(results) => {
+                self.status = Status::Done {
+                    count: results.cards.len(),
+                    truncated: results.truncated,
+                    elapsed: results.elapsed,
+                };
+                cx.emit(SearchEvent::Results(results.cards));
+            }
+            // Keep the previous results on screen while the query is being
+            // typed and temporarily invalid.
+            Err(SearchError::Parse { message, range }) => {
+                self.status = Status::ParseError {
+                    query,
+                    message: message.into(),
+                    range,
+                };
+            }
+            Err(SearchError::Other(message)) => self.status = Status::Failed(message.into()),
+        }
+        cx.notify();
+    }
+
+    fn render_status(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let line = h_flex().gap_2().text_xs().text_color(muted).min_h(px(18.));
+        let searching = self.searching.then(|| div().child("Searching…"));
+        match &self.status {
+            Status::Idle => line.children(searching),
+            Status::Done {
+                count,
+                truncated,
+                elapsed,
+            } => {
+                let count = match (*count, *truncated) {
+                    (_, true) => format!("First {RESULT_LIMIT} cards"),
+                    (1, false) => "1 card".to_string(),
+                    (n, false) => format!("{n} cards"),
+                };
+                line.child(format!("{count} · {} ms", elapsed.as_millis()))
+                    .children(searching)
+            }
+            Status::Failed(message) => line
+                .text_color(theme.danger)
+                .child(format!("Search failed: {message}")),
+            Status::ParseError {
+                query,
+                message,
+                range,
+            } => line
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.foreground)
+                        .child(highlight_range(query, range.clone(), theme.danger)),
+                )
+                .child(
+                    div()
+                        .text_color(theme.danger)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(message.clone()),
+                ),
+        }
+    }
+}
+
+/// `query` with the byte range `range` marked as an error. An empty range
+/// (e.g. "expected a value" at the end) marks a single trailing space.
+fn highlight_range(query: &str, range: Range<usize>, color: gpui::Hsla) -> StyledText {
+    let text = format!("{query} ");
+    let floor = |mut i: usize| {
+        i = i.min(text.len());
+        while !text.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let start = floor(range.start);
+    let mut end = floor(range.end.max(range.start));
+    if end == start {
+        end = text[start..]
+            .char_indices()
+            .nth(1)
+            .map_or(text.len(), |(i, _)| start + i);
+    }
+    let style = HighlightStyle {
+        background_color: Some(color.opacity(0.18)),
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(color),
+            wavy: true,
+        }),
+        ..Default::default()
+    };
+    StyledText::new(text).with_highlights([(start..end, style)])
+}
+
+impl Render for SearchView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .child(Input::new(&self.input).large().cleanable(true))
+            .child(self.render_status(cx))
+    }
+}

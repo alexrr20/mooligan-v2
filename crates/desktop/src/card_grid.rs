@@ -1,0 +1,206 @@
+//! The results grid: card images in rows, virtualized with `uniform_list`
+//! so only visible rows are laid out and only their images are fetched.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div, img, px,
+    uniform_list,
+};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{ActiveTheme as _, v_flex};
+use mooligan_core::model::CardSummary;
+
+use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+
+/// Scryfall card images are 488×680.
+pub const CARD_ASPECT: f32 = 680. / 488.;
+const MIN_CARD_WIDTH: f32 = 180.;
+const GAP: f32 = 12.;
+const PADDING: f32 = 16.;
+const LABEL_HEIGHT: f32 = 20.;
+
+pub enum GridEvent {
+    Open(CardSummary),
+}
+
+pub struct CardGrid {
+    cards: Arc<[CardSummary]>,
+    selected: Option<String>,
+    /// Width available to the grid, set by the parent from the window size.
+    width: Pixels,
+    columns: usize,
+    card_width: Pixels,
+    scroll: UniformListScrollHandle,
+    images: Entity<ImageStore>,
+    decoded: Entity<LruImageCache>,
+}
+
+impl EventEmitter<GridEvent> for CardGrid {}
+
+impl CardGrid {
+    pub fn new(decoded: Entity<LruImageCache>, cx: &mut Context<Self>) -> Self {
+        let images = ImageStore::global(cx);
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        Self {
+            cards: Arc::from([]),
+            selected: None,
+            width: px(800.),
+            columns: 1,
+            card_width: px(MIN_CARD_WIDTH),
+            scroll: UniformListScrollHandle::new(),
+            images,
+            decoded,
+        }
+    }
+
+    pub fn set_cards(&mut self, cards: Arc<[CardSummary]>, cx: &mut Context<Self>) {
+        self.cards = cards;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.selected = id;
+        cx.notify();
+    }
+
+    /// Called by the parent while it renders, so this view is about to
+    /// render too; no notify needed.
+    pub fn set_width(&mut self, width: Pixels) {
+        self.width = width;
+    }
+
+    fn layout(&mut self) {
+        let inner = (f32::from(self.width) - 2. * PADDING).max(MIN_CARD_WIDTH);
+        let columns = ((inner + GAP) / (MIN_CARD_WIDTH + GAP)).floor().max(1.);
+        self.columns = columns as usize;
+        self.card_width = px((inner - GAP * (columns - 1.)) / columns);
+    }
+
+    fn render_rows(&mut self, rows: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let columns = self.columns;
+        rows.map(|row| {
+            let start = row * columns;
+            let end = (start + columns).min(self.cards.len());
+            div()
+                .flex()
+                .gap(px(GAP))
+                .px(px(PADDING))
+                .pb(px(GAP))
+                .children((start..end).map(|ix| self.render_card(ix, cx)))
+                .into_any_element()
+        })
+        .collect()
+    }
+
+    fn render_card(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let card = self.cards[ix].clone();
+        let width = self.card_width;
+        let height = width * CARD_ASPECT;
+        let selected = self.selected.as_deref() == Some(card.id.as_str());
+
+        let image = card.image_normal.as_deref().map(|url| {
+            let key = ImageKey::new(&card.id, 0, ImageSize::Normal);
+            self.images.update(cx, |store, _| store.request(&key, url))
+        });
+        let picture = match image {
+            Some(ImageState::Ready(path)) => Some(
+                img(path)
+                    .image_cache(&self.decoded)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(width * 0.045),
+            ),
+            _ => None,
+        };
+
+        let theme = cx.theme();
+        let border = if selected { theme.ring } else { theme.border };
+        let open = card.clone();
+        v_flex()
+            .id(ElementId::Name(format!("card-{}", card.id).into()))
+            .w(width)
+            .flex_none()
+            .gap_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(GridEvent::Open(open.clone()))))
+            .child(
+                div()
+                    .relative()
+                    .w(width)
+                    .h(height)
+                    .rounded(width * 0.045)
+                    .border_1()
+                    .border_color(border)
+                    .bg(theme.muted)
+                    .overflow_hidden()
+                    .hover(|s| s.border_color(theme.ring))
+                    // Placeholder text sits underneath; the image covers it once loaded.
+                    .child(placeholder(&card, cx))
+                    .children(picture),
+            )
+            .child(
+                div()
+                    .h(px(LABEL_HEIGHT))
+                    .text_xs()
+                    .truncate()
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(card.name.clone()),
+            )
+            .into_any_element()
+    }
+}
+
+fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .absolute()
+        .inset_0()
+        .p_3()
+        .gap_1()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(card.name.clone()),
+        )
+        .children(card.mana_cost.clone())
+        .children(card.type_line.clone())
+}
+
+impl Render for CardGrid {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.layout();
+        let rows = self.cards.len().div_ceil(self.columns);
+        if rows == 0 {
+            return div().size_full().into_any_element();
+        }
+        div()
+            .size_full()
+            .relative()
+            .child(
+                uniform_list(
+                    "card-grid",
+                    rows,
+                    cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
+                )
+                .track_scroll(self.scroll.clone())
+                .pt(px(PADDING))
+                .size_full(),
+            )
+            .vertical_scrollbar(&self.scroll)
+            .into_any_element()
+    }
+}
