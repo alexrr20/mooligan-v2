@@ -5,13 +5,13 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, StyledText, Subscription, Task,
     UnderlineStyle, Window, div, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use mooligan_core::model::CardSummary;
 
 use crate::catalog::{Catalog, RESULT_LIMIT, SearchError, SearchResults};
@@ -202,7 +202,7 @@ impl SearchView {
 
 /// `query` with the byte range `range` marked as an error. An empty range
 /// (e.g. "expected a value" at the end) marks a single trailing space.
-fn highlight_range(query: &str, range: Range<usize>, color: gpui::Hsla) -> StyledText {
+fn highlight_range(query: &str, range: Range<usize>, color: gpui_kit::Hsla) -> StyledText {
     let text = format!("{query} ");
     let floor = |mut i: usize| {
         i = i.min(text.len());

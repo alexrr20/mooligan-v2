@@ -4,14 +4,14 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui::{
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollStrategy,
     StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div, img, px,
     uniform_list,
 };
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{ActiveTheme as _, v_flex};
 use mooligan_core::model::CardSummary;
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
@@ -196,7 +196,7 @@ impl Render for CardGrid {
                     rows,
                     cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
                 )
-                .track_scroll(self.scroll.clone())
+                .track_scroll(&self.scroll)
                 .pt(px(PADDING))
                 .size_full(),
             )

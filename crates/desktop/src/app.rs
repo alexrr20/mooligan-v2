@@ -1,11 +1,11 @@
 //! The main window's root view: search bar on top, results grid below, and
 //! the card detail panel on the right when a card is open.
 
-use gpui::{
+use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
+use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Window, div, px,
 };
-use gpui_component::{ActiveTheme as _, Theme, h_flex, v_flex};
 
 use crate::card_detail::{CardDetailView, DetailEvent, PANEL_WIDTH};
 use crate::card_grid::{CardGrid, GridEvent};
