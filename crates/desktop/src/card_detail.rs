@@ -1,15 +1,15 @@
 //! The card detail side panel: one printing's image, rules text, set info,
 //! prices and legality, plus the list of other printings.
 
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, img, point, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use mooligan_core::cards::{CardDetail, CardFace};
 use mooligan_core::model::format::Status;
 

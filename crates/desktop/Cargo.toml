@@ -11,17 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 mooligan-core.workspace = true
-gpui.workspace = true
-gpui-component.workspace = true
+gpui-kit.workspace = true
 rusqlite.workspace = true
 ureq.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures.workspace = true
 
-[features]
-default = ["runtime-shaders"]
-# Compile GPUI's Metal shaders at app start instead of at build time, so the
-# build doesn't need Xcode's separate Metal Toolchain
-# (`xcodebuild -downloadComponent MetalToolchain`). With the toolchain
-# installed, build with `--no-default-features` to precompile them.
-runtime-shaders = ["gpui/runtime_shaders"]

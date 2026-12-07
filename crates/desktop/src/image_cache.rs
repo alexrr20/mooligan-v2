@@ -15,10 +15,9 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use futures::future::FutureExt as _;
-use gpui::{
-    App, AppContext as _, Asset as _, AssetLogger, Context, Entity, Global, ImageAssetLoader,
-    ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource, Task, Window, hash,
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, Global, ImageCache, ImageCacheError, ImageCacheItem,
+    RenderImage, Resource, Task, Window, hash,
 };
 
 const DOWNLOAD_THREADS: usize = 6;
@@ -333,7 +332,7 @@ pub struct LruImageCache {
 impl LruImageCache {
     pub fn new(capacity: usize, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
-            for (_, mut item) in this.items.drain() {
+            for (_, item) in this.items.drain() {
                 if let Some(Ok(image)) = item.get() {
                     cx.drop_image(image, None);
                 }
@@ -361,32 +360,24 @@ impl ImageCache for LruImageCache {
                 self.order.remove(pos);
             }
             self.order.push(key);
-            return item.get();
+            return item.use_image(window);
         }
 
         if self.order.len() >= self.capacity {
             let oldest = self.order.remove(0);
-            if let Some(mut item) = self.items.remove(&oldest)
+            if let Some(item) = self.items.remove(&oldest)
                 && let Some(Ok(image)) = item.get()
             {
                 cx.drop_image(image, Some(window));
             }
         }
 
-        let load = AssetLogger::<ImageAssetLoader>::load(resource.clone(), cx);
-        let task = cx.background_executor().spawn(load).shared();
-        self.items
-            .insert(key, ImageCacheItem::Loading(task.clone()));
+        // The item starts the load; `use_image` re-renders the current view
+        // once the image is decoded.
+        let item = ImageCacheItem::new(resource, cx);
+        let result = item.use_image(window);
+        self.items.insert(key, item);
         self.order.push(key);
-
-        // Re-render whoever asked once the image is decoded.
-        let view = window.current_view();
-        window
-            .spawn(cx, async move |cx| {
-                let _ = task.await;
-                cx.on_next_frame(move |_, cx| cx.notify(view));
-            })
-            .detach();
-        None
+        result
     }
 }
