@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "crates/desktop"]
 
 [workspace.package]
 edition = "2024"
@@ -18,3 +18,12 @@ flate2 = "1"
 unicode-normalization = "0.1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+# Desktop (GPUI). gpui-component 0.5.x is the last release built on the
+# crates.io `gpui` 0.2.x; later releases depend on the `gpui-pre` snapshots.
+gpui = "0.2.2"
+gpui-component = "0.5.1"
+futures = "0.3"
+
+# SQLite is slow unoptimized; keep debug builds of the apps responsive.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3

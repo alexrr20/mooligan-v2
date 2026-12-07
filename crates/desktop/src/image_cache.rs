@@ -1,0 +1,392 @@
+//! Card images: a disk cache filled from Scryfall's CDN by a small pool of
+//! download threads ([`ImageStore`]), and a bounded in-memory cache of decoded
+//! images for GPUI ([`LruImageCache`]).
+//!
+//! Views ask the store for an image during render. A cached file is returned
+//! right away; otherwise a download is queued and the store notifies its
+//! observers when it lands, so they re-render and pick up the file.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use futures::future::FutureExt as _;
+use gpui::{
+    App, AppContext as _, Asset as _, AssetLogger, Context, Entity, Global, ImageAssetLoader,
+    ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource, Task, Window, hash,
+};
+
+const DOWNLOAD_THREADS: usize = 6;
+/// Pending downloads beyond this are dropped, oldest first (they are
+/// re-requested if their card is still on screen).
+const MAX_QUEUED: usize = 300;
+/// Card images are ~100 KB; anything much bigger isn't an image we want.
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const USER_AGENT: &str = "mooligan/0.1";
+/// Requests made within this window are served in order; newer windows first.
+/// That way the cards on screen now load before ones scrolled past, and a
+/// grid fills in reading order.
+const BATCH_WINDOW: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageSize {
+    /// 488×680.
+    Normal,
+    /// 672×936.
+    Large,
+}
+
+impl ImageSize {
+    fn as_str(self) -> &'static str {
+        match self {
+            ImageSize::Normal => "normal",
+            ImageSize::Large => "large",
+        }
+    }
+}
+
+/// One image of one printing. `face` is 0 for a card's main image.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+    pub card_id: String,
+    pub face: usize,
+    pub size: ImageSize,
+}
+
+impl ImageKey {
+    pub fn new(card_id: &str, face: usize, size: ImageSize) -> Self {
+        Self {
+            card_id: card_id.to_string(),
+            face,
+            size,
+        }
+    }
+
+    fn file_name(&self) -> String {
+        // Scryfall ids are UUIDs; keep only safe characters regardless.
+        let id: String = self
+            .card_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        format!("{id}-{}-{}.jpg", self.face, self.size.as_str())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ImageState {
+    Ready(Arc<Path>),
+    Loading,
+    Unavailable,
+}
+
+enum Entry {
+    Ready(Arc<Path>),
+    Pending,
+    Failed,
+}
+
+struct Job {
+    key: ImageKey,
+    url: String,
+    dest: PathBuf,
+    batch: u64,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<Vec<Job>>,
+    ready: Condvar,
+}
+
+struct Done {
+    key: ImageKey,
+    result: Result<PathBuf, String>,
+}
+
+pub struct ImageStore {
+    dir: PathBuf,
+    entries: HashMap<ImageKey, Entry>,
+    queue: Arc<Queue>,
+    started: Instant,
+    seq: u64,
+    _receive: Task<()>,
+}
+
+struct GlobalImageStore(Entity<ImageStore>);
+
+impl Global for GlobalImageStore {}
+
+/// Create the app-wide store and start the download threads.
+pub fn init(cx: &mut App) {
+    let store = cx.new(ImageStore::new);
+    cx.set_global(GlobalImageStore(store));
+}
+
+impl ImageStore {
+    pub fn global(cx: &App) -> Entity<Self> {
+        cx.global::<GlobalImageStore>().0.clone()
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        let dir = cache_dir();
+        if let Err(e) = fs::create_dir_all(&dir) {
+            eprintln!("image cache: can't create {}: {e}", dir.display());
+        }
+
+        let queue = Arc::new(Queue::default());
+        let (tx, mut rx) = mpsc::unbounded::<Done>();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .user_agent(USER_AGENT)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .into();
+        for i in 0..DOWNLOAD_THREADS {
+            let queue = queue.clone();
+            let tx = tx.clone();
+            let agent = agent.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("image-download-{i}"))
+                .spawn(move || download_worker(&queue, &tx, &agent));
+            if let Err(e) = spawned {
+                eprintln!("image cache: can't start download thread: {e}");
+            }
+        }
+
+        let receive = cx.spawn(async move |this, cx| {
+            while let Some(done) = rx.next().await {
+                if this.update(cx, |store, cx| store.finish(done, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            dir,
+            entries: HashMap::new(),
+            queue,
+            started: Instant::now(),
+            seq: 0,
+            _receive: receive,
+        }
+    }
+
+    /// The image for `key`, queueing a download from `url` if it isn't on
+    /// disk yet. Cheap enough to call on every render.
+    pub fn request(&mut self, key: &ImageKey, url: &str) -> ImageState {
+        match self.entries.get(key) {
+            Some(Entry::Ready(path)) => return ImageState::Ready(path.clone()),
+            Some(Entry::Pending) => return ImageState::Loading,
+            Some(Entry::Failed) => return ImageState::Unavailable,
+            None => {}
+        }
+
+        let dest = self.dir.join(key.file_name());
+        if dest.is_file() {
+            let path: Arc<Path> = dest.into();
+            self.entries.insert(key.clone(), Entry::Ready(path.clone()));
+            return ImageState::Ready(path);
+        }
+
+        self.seq += 1;
+        let job = Job {
+            key: key.clone(),
+            url: url.to_string(),
+            dest,
+            batch: (self.started.elapsed().as_millis() / BATCH_WINDOW.as_millis()) as u64,
+            seq: self.seq,
+        };
+        let dropped = {
+            let mut jobs = self
+                .queue
+                .jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            jobs.push(job);
+            let dropped = if jobs.len() > MAX_QUEUED {
+                // Jobs are pushed in priority order, so the oldest is first.
+                Some(jobs.remove(0).key)
+            } else {
+                None
+            };
+            self.queue.ready.notify_one();
+            dropped
+        };
+        if let Some(dropped) = dropped {
+            self.entries.remove(&dropped);
+        }
+        self.entries.insert(key.clone(), Entry::Pending);
+        ImageState::Loading
+    }
+
+    fn finish(&mut self, done: Done, cx: &mut Context<Self>) {
+        let entry = match done.result {
+            Ok(path) => Entry::Ready(path.into()),
+            Err(e) => {
+                eprintln!("image download failed for {}: {e}", done.key.file_name());
+                Entry::Failed
+            }
+        };
+        self.entries.insert(done.key, entry);
+        cx.notify();
+    }
+}
+
+/// `~/Library/Caches/mooligan/images` on macOS, the XDG cache dir on Linux,
+/// `%LOCALAPPDATA%` on Windows; the temp dir if none of those is known.
+fn cache_dir() -> PathBuf {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if cfg!(target_os = "macos") {
+        std::env::home_dir().map(|h| h.join("Library/Caches"))
+    } else if cfg!(target_os = "windows") {
+        env("LOCALAPPDATA")
+    } else {
+        env("XDG_CACHE_HOME").or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
+    };
+    base.unwrap_or_else(std::env::temp_dir)
+        .join("mooligan")
+        .join("images")
+}
+
+fn download_worker(queue: &Queue, tx: &mpsc::UnboundedSender<Done>, agent: &ureq::Agent) {
+    loop {
+        let job = {
+            let mut jobs = queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                // Newest batch first; within a batch, first requested first.
+                let next = jobs
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, j)| (j.batch, std::cmp::Reverse(j.seq)))
+                    .map(|(i, _)| i);
+                match next {
+                    Some(i) => break jobs.remove(i),
+                    None => {
+                        jobs = queue
+                            .ready
+                            .wait(jobs)
+                            .unwrap_or_else(PoisonError::into_inner)
+                    }
+                }
+            }
+        };
+        let result = download(agent, &job.url, &job.dest).map(|()| job.dest);
+        if tx
+            .unbounded_send(Done {
+                key: job.key,
+                result,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn download(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!("not an https url: {url}"));
+    }
+    let response = agent
+        .get(url)
+        .header("Accept", "image/*")
+        .call()
+        .map_err(|e| e.to_string())?;
+    // Write to a temp file and rename, so a partial download never looks cached.
+    let tmp = dest.with_extension(format!("{}.part", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        let mut body = response.into_body().into_reader().take(MAX_IMAGE_BYTES);
+        let mut file = File::create(&tmp)?;
+        io::copy(&mut body, &mut file)?;
+        fs::rename(&tmp, dest)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Decoded images kept in memory, least recently used evicted first.
+///
+/// Without an explicit cache, `img()` keeps every decoded image for the life
+/// of the app (~1.3 MB each at "normal" size), which adds up quickly while
+/// searching. Pass this to `img(..).image_cache(..)`.
+pub struct LruImageCache {
+    capacity: usize,
+    /// Most recently used last.
+    order: Vec<u64>,
+    items: HashMap<u64, ImageCacheItem>,
+}
+
+impl LruImageCache {
+    pub fn new(capacity: usize, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| {
+            for (_, mut item) in this.items.drain() {
+                if let Some(Ok(image)) = item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        })
+        .detach();
+        Self {
+            capacity,
+            order: Vec::with_capacity(capacity),
+            items: HashMap::with_capacity(capacity),
+        }
+    }
+}
+
+impl ImageCache for LruImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let key = hash(resource);
+        if let Some(item) = self.items.get_mut(&key) {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push(key);
+            return item.get();
+        }
+
+        if self.order.len() >= self.capacity {
+            let oldest = self.order.remove(0);
+            if let Some(mut item) = self.items.remove(&oldest)
+                && let Some(Ok(image)) = item.get()
+            {
+                cx.drop_image(image, Some(window));
+            }
+        }
+
+        let load = AssetLogger::<ImageAssetLoader>::load(resource.clone(), cx);
+        let task = cx.background_executor().spawn(load).shared();
+        self.items
+            .insert(key, ImageCacheItem::Loading(task.clone()));
+        self.order.push(key);
+
+        // Re-render whoever asked once the image is decoded.
+        let view = window.current_view();
+        window
+            .spawn(cx, async move |cx| {
+                let _ = task.await;
+                cx.on_next_frame(move |_, cx| cx.notify(view));
+            })
+            .detach();
+        None
+    }
+}

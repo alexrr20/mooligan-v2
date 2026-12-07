@@ -1,0 +1,154 @@
+//! Blocking access to the local card catalog, shared by the views.
+//!
+//! Every method here does SQLite work and must run off the UI thread (views
+//! call them inside `cx.background_spawn`). The connection is `Send` but not
+//! `Sync`, so it sits behind a mutex; searches take tens of milliseconds, so
+//! contention between the search box and the detail panel is negligible.
+
+use std::fmt;
+use std::ops::Range;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use mooligan_core::cards::{self, CardDetail};
+use mooligan_core::db;
+use mooligan_core::model::CardSummary;
+use mooligan_core::search::{self, SearchOptions};
+use rusqlite::Connection;
+
+/// Maximum number of results shown in the grid.
+pub const RESULT_LIMIT: usize = 120;
+
+#[derive(Clone)]
+pub struct Catalog {
+    conn: Arc<Mutex<Connection>>,
+}
+
+/// Why the catalog couldn't be opened; shown on the start screen.
+#[derive(Debug, Clone)]
+pub enum OpenError {
+    Missing(PathBuf),
+    Empty(PathBuf),
+    Failed(PathBuf, String),
+}
+
+pub struct SearchResults {
+    /// At most [`RESULT_LIMIT`] cards.
+    pub cards: Arc<[CardSummary]>,
+    /// More cards matched than are shown.
+    pub truncated: bool,
+    pub elapsed: Duration,
+}
+
+pub enum SearchError {
+    /// Invalid query; `range` is the byte range of the query to highlight.
+    Parse {
+        message: String,
+        range: Range<usize>,
+    },
+    Other(String),
+}
+
+/// What the detail panel shows: one printing plus all printings of the card.
+pub struct CardPage {
+    pub card: CardDetail,
+    pub printings: Vec<CardSummary>,
+}
+
+impl Catalog {
+    /// Open an existing, imported catalog. Never creates a database file.
+    pub fn open(path: &Path) -> Result<Self, OpenError> {
+        if !path.is_file() {
+            return Err(OpenError::Missing(path.to_path_buf()));
+        }
+        let failed = |e: rusqlite::Error| OpenError::Failed(path.to_path_buf(), e.to_string());
+        let conn = db::open(path).map_err(failed)?;
+        let has_cards: bool = conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM cards)", [], |r| r.get(0))
+            .map_err(failed)?;
+        if !has_cards {
+            return Err(OpenError::Empty(path.to_path_buf()));
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn search(&self, query: &str) -> Result<SearchResults, SearchError> {
+        let started = Instant::now();
+        let opts = SearchOptions {
+            // One extra row tells us whether the list was cut off.
+            limit: RESULT_LIMIT + 1,
+            all_prints: false,
+        };
+        let conn = self.lock();
+        let mut cards = guard(|| search::search(&conn, query, &opts)).map_err(|e| match e {
+            Guarded::Err(search::Error::Parse(p)) => SearchError::Parse {
+                message: p.message,
+                range: p.offset..p.offset + p.len,
+            },
+            other => SearchError::Other(other.to_string()),
+        })?;
+        let truncated = cards.len() > RESULT_LIMIT;
+        cards.truncate(RESULT_LIMIT);
+        Ok(SearchResults {
+            cards: cards.into(),
+            truncated,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// One printing and its siblings, or `None` if `id` isn't in the catalog.
+    pub fn card_page(&self, id: &str) -> Result<Option<CardPage>, String> {
+        let conn = self.lock();
+        let Some(card) = guard(|| cards::card(&conn, id)).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let printings = match &card.oracle_id {
+            Some(oracle_id) => {
+                guard(|| cards::printings(&conn, oracle_id)).map_err(|e| e.to_string())?
+            }
+            None => Vec::new(),
+        };
+        Ok(Some(CardPage { card, printings }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic while holding the lock (see `guard`) leaves the connection
+        // itself in a usable state, so poisoning is ignored.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// An error from the core, or a panic caught while calling it.
+enum Guarded<E> {
+    Err(E),
+    Panic(String),
+}
+
+impl<E: fmt::Display> fmt::Display for Guarded<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Guarded::Err(e) => e.fmt(f),
+            Guarded::Panic(msg) => write!(f, "internal error: {msg}"),
+        }
+    }
+}
+
+/// Run a core call, turning a panic into an error so one bad card (or an
+/// unimplemented function) doesn't take the whole app down.
+fn guard<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, Guarded<E>> {
+    match panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result.map_err(Guarded::Err),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".to_string());
+            Err(Guarded::Panic(msg))
+        }
+    }
+}
