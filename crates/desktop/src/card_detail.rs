@@ -1,5 +1,12 @@
 //! The card detail side panel: one printing's image, rules text, set info,
 //! prices and legality, plus the list of other printings.
+//!
+//! The panel scrolls as a virtualized `list`: item 0 is everything above the
+//! printings, then one item per printing. Staples like Sol Ring have well
+//! over a hundred printings, and laying all of them out on every scroll frame
+//! made scrolling stutter; now only the rows on screen are rendered.
+
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -7,11 +14,13 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, img, point, px,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, img,
+    list, px,
 };
 use mooligan_core::cards::{CardDetail, CardFace};
-use mooligan_core::model::format::Status;
+use mooligan_core::model::CardSummary;
+use mooligan_core::model::format::{self, Status};
 
 use crate::card_grid::CARD_ASPECT;
 use crate::catalog::{CardPage, Catalog};
@@ -19,17 +28,11 @@ use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCa
 
 pub const PANEL_WIDTH: f32 = 440.;
 const PADDING: f32 = 16.;
-
-/// Formats shown in the legality list, in display order.
-const MAIN_FORMATS: &[(&str, &str)] = &[
-    ("standard", "Standard"),
-    ("pioneer", "Pioneer"),
-    ("modern", "Modern"),
-    ("legacy", "Legacy"),
-    ("vintage", "Vintage"),
-    ("pauper", "Pauper"),
-    ("commander", "Commander"),
-];
+/// Approximate height of one printing row (plus its gap): a hint so the
+/// scrollbar is sized right before rows are measured.
+const PRINTING_ROW_HEIGHT: f32 = 32.;
+/// Extra height rendered above and below the visible area while scrolling.
+const OVERDRAW: f32 = 200.;
 
 pub enum DetailEvent {
     Close,
@@ -39,7 +42,7 @@ pub enum DetailEvent {
 
 enum State {
     Loading,
-    Loaded(Box<CardPage>),
+    Loaded(Rc<CardPage>),
     NotFound,
     Failed(SharedString),
 }
@@ -51,7 +54,8 @@ pub struct CardDetailView {
     /// Which face's image is shown, for cards whose faces have their own.
     face: usize,
     load: Option<Task<()>>,
-    scroll: ScrollHandle,
+    /// Scroll state of the panel body: the card itself, then its printings.
+    list: ListState,
     images: Entity<ImageStore>,
     decoded: Entity<LruImageCache>,
 }
@@ -68,7 +72,7 @@ impl CardDetailView {
             state: State::Loading,
             face: 0,
             load: None,
-            scroll: ScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             images,
             decoded,
         }
@@ -92,11 +96,18 @@ impl CardDetailView {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.state = match result {
-                    Ok(Some(page)) => State::Loaded(Box::new(page)),
+                    Ok(Some(page)) => State::Loaded(Rc::new(page)),
                     Ok(None) => State::NotFound,
                     Err(e) => State::Failed(e.into()),
                 };
-                this.scroll.set_offset(point(px(0.), px(0.)));
+                // Back to the top, and remeasure: the new card's rows differ.
+                match &this.state {
+                    State::Loaded(page) => this.list.reset_with_uniform_height(
+                        1 + page.printings.len(),
+                        px(PRINTING_ROW_HEIGHT),
+                    ),
+                    _ => this.list.reset(0),
+                }
                 cx.notify();
             });
         }));
@@ -179,7 +190,31 @@ impl CardDetailView {
             .into_any_element()
     }
 
-    fn render_loaded(&mut self, page: &CardPage, cx: &mut Context<Self>) -> AnyElement {
+    /// One item of the panel's list: the card itself, or a printing row.
+    fn render_item(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let State::Loaded(page) = &self.state else {
+            return div().into_any_element();
+        };
+        let page = page.clone();
+        if ix == 0 {
+            return div()
+                .p(px(PADDING))
+                .pb_1()
+                .child(self.render_card(&page, cx))
+                .into_any_element();
+        }
+        let last = ix == page.printings.len();
+        match page.printings.get(ix - 1) {
+            Some(printing) => div()
+                .px(px(PADDING))
+                .pb(px(if last { PADDING } else { 4. }))
+                .child(self.render_printing(printing, &page.card.id, cx))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn render_card(&mut self, page: &CardPage, cx: &mut Context<Self>) -> AnyElement {
         let card = &page.card;
         let image_width = px(PANEL_WIDTH - 2. * PADDING);
         let mut body = v_flex()
@@ -208,49 +243,48 @@ impl CardDetailView {
 
         body.child(render_printing_info(card, cx))
             .child(render_legalities(card, cx))
-            .child(self.render_printings(page, cx))
-            .into_any_element()
-    }
-
-    fn render_printings(&self, page: &CardPage, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let rows = page.printings.iter().map(|p| {
-            let current = p.id == page.card.id;
-            let id = p.id.clone();
-            h_flex()
-                .id(ElementId::Name(format!("printing-{}", p.id).into()))
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded(theme.radius)
-                .text_sm()
-                .when(current, |s| s.bg(theme.secondary))
-                .hover(|s| s.bg(theme.secondary_hover))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show(&id, cx);
-                    cx.emit(DetailEvent::Opened(id.clone()));
-                }))
-                .child(
-                    div()
-                        .w(px(56.))
-                        .font_family(theme.mono_font_family.clone())
-                        .child(p.set_code.to_uppercase()),
-                )
-                .child(div().flex_1().child(format!("#{}", p.collector_number)))
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(title_case(&p.rarity)),
-                )
-        });
-        v_flex()
-            .gap_1()
             .child(section_title(
                 format!("Printings ({})", page.printings.len()),
                 cx,
             ))
-            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_printing(
+        &self,
+        p: &CardSummary,
+        open_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let current = p.id == open_id;
+        let id = p.id.clone();
+        h_flex()
+            .id(ElementId::Name(format!("printing-{}", p.id).into()))
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .text_sm()
+            .when(current, |s| s.bg(theme.secondary))
+            .hover(|s| s.bg(theme.secondary_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.show(&id, cx);
+                cx.emit(DetailEvent::Opened(id.clone()));
+            }))
+            .child(
+                div()
+                    .w(px(56.))
+                    .font_family(theme.mono_font_family.clone())
+                    .child(p.set_code.to_uppercase()),
+            )
+            .child(div().flex_1().child(format!("#{}", p.collector_number)))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(title_case(&p.rarity)),
+            )
             .into_any_element()
     }
 }
@@ -404,11 +438,12 @@ fn render_printing_info(card: &CardDetail, cx: &App) -> AnyElement {
 
 fn render_legalities(card: &CardDetail, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let items = MAIN_FORMATS.iter().map(|(key, label)| {
+    let items = format::MAIN.iter().map(|&key| {
+        let label = format::display_name(key).unwrap_or(key);
         let status = card
             .legalities
             .iter()
-            .find(|(k, _)| k == key)
+            .find(|(k, _)| *k == key)
             .map_or(Status::NotLegal, |(_, s)| *s);
         let (text, bg, fg) = match status {
             Status::Legal => ("Legal", theme.success, theme.success_foreground),
@@ -474,14 +509,17 @@ impl Render for CardDetailView {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DetailEvent::Close))),
             );
 
-        let state = std::mem::replace(&mut self.state, State::Loading);
-        let content = match &state {
+        let body = match &self.state {
             State::Loading => message("Loading…", cx),
             State::NotFound => message("This card isn't in the catalog.", cx),
             State::Failed(e) => message(format!("Couldn't load this card: {e}"), cx),
-            State::Loaded(page) => self.render_loaded(page, cx),
+            State::Loaded(_) => list(
+                self.list.clone(),
+                cx.processor(|this, ix, _, cx| this.render_item(ix, cx)),
+            )
+            .size_full()
+            .into_any_element(),
         };
-        self.state = state;
 
         v_flex()
             .w(px(PANEL_WIDTH))
@@ -496,16 +534,8 @@ impl Render for CardDetailView {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
-                        div()
-                            .id("detail-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .p(px(PADDING))
-                            .child(content),
-                    )
-                    .vertical_scrollbar(&self.scroll),
+                    .child(body)
+                    .vertical_scrollbar(&self.list),
             )
     }
 }

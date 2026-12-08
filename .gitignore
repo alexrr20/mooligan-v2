@@ -3,3 +3,8 @@ target/
 *.sqlite-*
 /data/
 .DS_Store
+
+# Scryfall parity tooling: API response cache and local run outputs.
+/tools/scryfall-parity/cache/
+/tools/scryfall-parity/ours.tsv
+/tools/scryfall-parity/request_count.txt

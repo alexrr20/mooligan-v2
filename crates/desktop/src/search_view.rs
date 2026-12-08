@@ -1,15 +1,18 @@
 //! The search box: debounced search-as-you-type on a background thread, plus
-//! the status line (result count and time, or the parse error).
+//! its status (result count and time, or the parse error).
+//!
+//! The view doesn't render itself: the window's title bar hosts the input and
+//! the summary, and the error line sits under the title bar when there is one.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, StyledText, Subscription, Task,
+    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
+    ParentElement as _, SharedString, Styled as _, StyledText, Subscription, Task,
     UnderlineStyle, Window, div, px,
 };
 use mooligan_core::model::CardSummary;
@@ -156,35 +159,68 @@ impl SearchView {
         cx.notify();
     }
 
-    fn render_status(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The search box.
+    pub fn render_input(&self) -> impl IntoElement {
+        Input::new(&self.input).cleanable(true)
+    }
+
+    /// A one-line summary of the last search (count and time, or that one is
+    /// running), for the title bar.
+    pub fn render_summary(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let line = h_flex().gap_2().text_xs().text_color(muted).min_h(px(18.));
-        let searching = self.searching.then(|| div().child("Searching…"));
-        match &self.status {
-            Status::Idle => line.children(searching),
-            Status::Done {
-                count,
-                truncated,
-                elapsed,
-            } => {
+        let text = match (&self.status, self.searching) {
+            (_, true) => Some("Searching…".to_string()),
+            (
+                Status::Done {
+                    count,
+                    truncated,
+                    elapsed,
+                },
+                false,
+            ) => {
                 let count = match (*count, *truncated) {
                     (_, true) => format!("First {RESULT_LIMIT} cards"),
                     (1, false) => "1 card".to_string(),
                     (n, false) => format!("{n} cards"),
                 };
-                line.child(format!("{count} · {} ms", elapsed.as_millis()))
-                    .children(searching)
+                Some(format!("{count} · {} ms", elapsed.as_millis()))
             }
-            Status::Failed(message) => line
-                .text_color(theme.danger)
-                .child(format!("Search failed: {message}")),
+            (Status::ParseError { .. } | Status::Failed(_), false) => {
+                return div()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child("Invalid query");
+            }
+            (Status::Idle, false) => None,
+        };
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .whitespace_nowrap()
+            .children(text)
+    }
+
+    /// The problem with the current query, if any: the query with the bad
+    /// part marked and the parser's message, or why the search failed.
+    pub fn render_problem(&self, cx: &App) -> Option<impl IntoElement> {
+        let theme = cx.theme();
+        let line = h_flex()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .min_h(px(18.));
+        match &self.status {
+            Status::Idle | Status::Done { .. } => None,
+            Status::Failed(message) => Some(
+                line.text_color(theme.danger)
+                    .child(format!("Search failed: {message}")),
+            ),
             Status::ParseError {
                 query,
                 message,
                 range,
-            } => line
-                .child(
+            } => Some(
+                line.child(
                     div()
                         .font_family(theme.mono_font_family.clone())
                         .text_color(theme.foreground)
@@ -196,6 +232,7 @@ impl SearchView {
                         .font_weight(FontWeight::MEDIUM)
                         .child(message.clone()),
                 ),
+            ),
         }
     }
 }
@@ -229,13 +266,4 @@ fn highlight_range(query: &str, range: Range<usize>, color: gpui_kit::Hsla) -> S
         ..Default::default()
     };
     StyledText::new(text).with_highlights([(start..end, style)])
-}
-
-impl Render for SearchView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .gap_1()
-            .child(Input::new(&self.input).large().cleanable(true))
-            .child(self.render_status(cx))
-    }
 }

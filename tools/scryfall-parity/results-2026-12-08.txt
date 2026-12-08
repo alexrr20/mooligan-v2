@@ -1,0 +1,206 @@
+OK   mv=0                                          sf=  1460 ours=  1460  127.0ms order=y 
+DIFF mv=3                                          sf=  8210 ours=  8211  174.1ms order=y 
+OK   mv=3 include:extras                           sf=  8434 ours=  8434  134.5ms order=y 
+OK   t:scheme                                      sf=   102 ours=   102   31.6ms order=y 
+OK   t:plane                                       sf=   226 ours=   226   32.6ms order=y 
+OK   o:planeswalk                                  sf=   872 ours=   872   52.8ms order=y 
+OK   chicken                                       sf=     5 ours=     5   19.6ms order=y 
+OK   chicken include:extras                        sf=     7 ours=     7   19.5ms order=y 
+DIFF is:funny                                      sf=  1583 ours=  1579   46.2ms order=y 
+OK   mv=3 is:funny                                 sf=   286 ours=   286   22.2ms order=y 
+DIFF mv=3 -is:funny                                sf=  8090 ours=  8092  179.7ms order=y 
+DIFF mv=3 st:funny                                 sf=   150 ours=   149   20.8ms order=y sf-only ["Look at Me, I'm R&D"] ours-only []
+DIFF mv=3 st:alchemy                               sf=   227 ours=   233   20.8ms order=n 
+DIFF mv=3 is:digital                               sf=  1679 ours=  1683   43.7ms order=y 
+DIFF mv=3 -is:digital                              sf=  8031 ours=  8032  152.9ms order=y 
+OK   mv=3 c=c                                      sf=   784 ours=   784   39.0ms order=y 
+OK   mv=3 c=w                                      sf=  1270 ours=  1270   46.5ms order=y 
+DIFF mv=3 c=g                                      sf=  1190 ours=  1191   46.4ms order=y 
+OK   klement                                       sf=     1 ours=     1   19.1ms order=y 
+OK   klement include:extras                        sf=     6 ours=     6   19.1ms order=y 
+OK   the darkhold                                  sf=     1 ours=     1   21.5ms order=y 
+OK   e:tm19                                        sf=    18 ours=    18    0.5ms order=y 
+DIFF t:emblem                                      sf=    90 ours=    89   30.1ms order=y sf-only ['The Ring // The Ring Tempts You'] ours-only []
+OK   t:token t:goblin                              sf=    19 ours=    19   28.9ms order=n 
+OK   e:pcel                                        sf=     9 ours=     9    0.4ms order=y 
+OK   robot chicken -e:lea                          sf=     1 ours=     1   21.0ms order=y 
+OK   agyrem t:plane                                sf=     1 ours=     1   21.0ms order=y 
+OK   agyrem or t:planeswalker                      sf=   332 ours=   332   41.9ms order=y 
+DIFF t:stickers                                    sf=    48 ours=    49   29.6ms order=y sf-only [] ours-only ['Sticker sheet']
+DIFF is:spell                                      sf= 32714 ours= 32717 1026.1ms order=y 
+DIFF is:permanent                                  sf= 26590 ours= 26595  803.5ms order=y 
+DIFF is:historic                                   sf=  8346 ours=  8348  195.0ms order=y 
+DIFF is:party                                      sf=  3905 ours=  3903  125.9ms order=y 
+DIFF is:outlaw                                     sf=  1359 ours=  1357   95.3ms order=y 
+DIFF is:modal                                      sf=   824 ours=   818   62.7ms order=y 
+OK   is:vanilla                                    sf=   364 ours=   364   79.0ms order=y 
+DIFF is:frenchvanilla                              sf=  1096 ours=  1094   59.1ms order=y 
+DIFF is:bear                                       sf=  1072 ours=  1071   41.6ms order=y 
+OK   is:manland                                    sf=    51 ours=    51   35.4ms order=y 
+OK   is:hybrid                                     sf=   624 ours=   624   38.0ms order=y 
+OK   is:phyrexian                                  sf=    73 ours=    73   36.0ms order=y 
+DIFF is:commander                                  sf=  3925 ours=  3939  155.7ms order=y 
+DIFF is:brawler                                    sf=  2548 ours=  2555  130.0ms order=y 
+OK   is:companion                                  sf=    10 ours=    10   23.2ms order=y 
+DIFF is:duelcommander                              sf=  3708 ours=  3710  170.6ms order=y 
+OK   is:oathbreaker                                sf=   305 ours=   305   39.2ms order=n 
+OK   is:partner                                    sf=   228 ours=   228   61.2ms order=y 
+DIFF is:default                                    sf= 33699 ours= 33723  655.2ms order=y 
+DIFF is:atypical                                   sf= 10832 ours= 10744  263.5ms order=y 
+DIFF is:universesbeyond                            sf=  5170 ours=  5171  126.7ms order=y 
+OK   is:dfc                                        sf=  3065 ours=  3065   56.8ms order=y 
+DIFF is:unique                                     sf= 16395 ours= 16402  232.9ms order=y 
+DIFF is:alchemy                                    sf=   855 ours=   875   34.8ms order=n 
+DIFF is:scryfallpreview                            sf=     6 ours=   111   23.8ms order=n sf-only ['Goblin Cratermaker'] ours-only ['All That Glitters', "An Offer You Can't Refuse", 'Anger', 'Animate Dead', "Ashnod's Altar", 'Baleful Strix', 'Cathartic Reunion', 'Cauldron Familiar']
+OK   is:bikeland                                   sf=    10 ours=    10   26.2ms order=y 
+OK   is:bondland                                   sf=    10 ours=    10   24.5ms order=y 
+OK   is:bounceland                                 sf=    17 ours=    17   27.3ms order=y 
+OK   is:canopyland                                 sf=     6 ours=     6   23.9ms order=y 
+OK   is:checkland                                  sf=    10 ours=    10   25.8ms order=y 
+OK   is:dual                                       sf=    10 ours=    10   24.9ms order=y 
+OK   is:fastland                                   sf=    10 ours=    10   25.2ms order=y 
+OK   is:fetchland                                  sf=    10 ours=    10   25.0ms order=y 
+OK   is:filterland                                 sf=    22 ours=    22   27.6ms order=y 
+OK   is:gainland                                   sf=    15 ours=    15   25.9ms order=y 
+OK   is:painland                                   sf=    10 ours=    10   25.5ms order=y 
+OK   is:pathway                                    sf=    10 ours=    10   25.1ms order=y 
+OK   is:scryland                                   sf=    10 ours=    10   36.7ms order=y 
+OK   is:surveilland                                sf=    10 ours=    10   31.1ms order=y 
+OK   is:shadowland                                 sf=    10 ours=    10   27.0ms order=y 
+OK   is:shockland                                  sf=    10 ours=    10   25.9ms order=y 
+OK   is:slowland                                   sf=    10 ours=    10   27.1ms order=y 
+OK   is:storageland                                sf=    12 ours=    12   25.7ms order=y 
+OK   is:tangoland                                  sf=    10 ours=    10   25.3ms order=y 
+OK   is:triome                                     sf=    10 ours=    10   25.2ms order=y 
+OK   is:triland                                    sf=    10 ours=    10   25.9ms order=y 
+OK   produces=wu                                   sf=    52 ours=    52   21.5ms order=y 
+OK   produces:wu                                   sf=   903 ours=   903   41.2ms order=y 
+OK   produces:c                                    sf=   692 ours=   692   37.4ms order=y 
+OK   produces=c                                    sf=   484 ours=   484   32.7ms order=y 
+DIFF devotion:{u/b}{u/b}{u/b}                      sf=   248 ours=   250   91.7ms order=y 
+OK   devotion={u/b}{u/b}{u/b}                      sf=   199 ours=   199   88.1ms order=y 
+OK   devotion:{g}{g}{g}{g}{g}{g}                   sf=     2 ours=     2   83.4ms order=y 
+OK   o:"~ deals 3" bolt                            sf=    12 ours=    12   21.2ms order=y 
+OK   o:"~ enters" t:land                           sf=   727 ours=   727   65.3ms order=y 
+OK   o:~ o:fire t:instant                          sf=    37 ours=    37   30.7ms order=y 
+DIFF is:spell t:creature                           sf= 19004 ours= 19008  687.3ms order=y 
+DIFF is:spell -t:creature                          sf= 13710 ours= 13709  515.5ms order=y 
+OK   is:commander t:vehicle -t:creature            sf=    27 ours=    27   65.1ms order=y 
+OK   is:commander t:spacecraft -t:creature         sf=    28 ours=    28   67.4ms order=y 
+DIFF is:commander f:duel -is:duelcommander         sf=    55 ours=    56   70.7ms order=n sf-only [] ours-only ['Faceless One']
+OK   is:commander f:brawl -is:brawler              sf=    10 ours=    10   49.4ms order=y 
+OK   t:legendary t:goblin order:cmc                sf=    67 ours=    67   31.5ms order=y 
+OK   t:legendary t:goblin order:usd                sf=    67 ours=    67   30.6ms order=n 
+OK   t:legendary t:goblin order:released           sf=    67 ours=    67   29.8ms order=n 
+OK   t:legendary t:goblin order:rarity             sf=    67 ours=    67   30.2ms order=y 
+OK   t:legendary t:goblin order:color              sf=    67 ours=    67   29.9ms order=n 
+OK   t:legendary t:goblin order:set                sf=    67 ours=    67   29.7ms order=n 
+OK   t:legendary t:goblin order:artist             sf=    67 ours=    67   30.1ms order=n 
+OK   t:legendary t:goblin order:edhrec             sf=    67 ours=    67   31.4ms order=y 
+OK   t:legendary t:goblin order:power              sf=    67 ours=    67   30.8ms order=y 
+OK   !"nadir kraken" unique:prints                 sf=    10 ours=    10    1.5ms order=y 
+OK   c:rg                                          sf=   675 ours=   675   88.3ms order=y 
+OK   color>=uw -c:red                              sf=   589 ours=   589   74.0ms order=y 
+OK   id<=esper t:instant                           sf=  2381 ours=  2381   71.7ms order=y 
+OK   id:c t:land                                   sf=   382 ours=   382   32.3ms order=y 
+OK   c=2 is:bear                                   sf=   258 ours=   258   27.5ms order=y 
+OK   t:merfolk t:legend                            sf=    46 ours=    46  188.3ms order=y 
+OK   t:goblin -t:creature                          sf=     7 ours=     7   29.1ms order=y 
+OK   o:"~ enters tapped"                           sf=   774 ours=   774   89.1ms order=y 
+OK   kw:flying -t:creature                         sf=    59 ours=    59   30.4ms order=y 
+DIFF m:2WW                                         sf=   845 ours=   847   44.5ms order=y 
+DIFF m>3WU                                         sf=    81 ours=    80   22.8ms order=y sf-only ['Who // What // When // Where // Why'] ours-only []
+OK   m:{R/P}                                       sf=     6 ours=     6   37.6ms order=y 
+OK   c:u mv=5                                      sf=   931 ours=   931   37.5ms order=y 
+OK   pow>=8                                        sf=   255 ours=   255   44.6ms order=y 
+DIFF pow>tou c:w t:creature                        sf=   695 ours=   690   84.6ms order=y 
+OK   t:planeswalker loy=3                          sf=    78 ours=    78   34.4ms order=y 
+OK   is:meld                                       sf=    21 ours=    21   17.5ms order=y 
+OK   is:split                                      sf=   126 ours=   126   19.0ms order=y 
+OK   is:meldpart                                   sf=    14 ours=    14   21.4ms order=y 
+OK   is:meldresult                                 sf=     7 ours=     7   21.8ms order=y 
+OK   is:leveler                                    sf=    25 ours=    25   17.4ms order=y 
+OK   is:mdfc                                       sf=    99 ours=    99   18.9ms order=y 
+OK   r:common t:artifact                           sf=  1039 ours=  1039   40.6ms order=y 
+DIFF r>=r t:enchantment                            sf=  1825 ours=  1822   65.8ms order=y 
+OK   rarity:common e:ima new:rarity                sf=    28 ours=    28    4.7ms order=y 
+DIFF in:rare -rarity:rare t:planeswalker           sf=    14 ours=    17   99.2ms order=n sf-only [] ours-only ['Ashiok, Dream Render', 'Kiora, Behemoth Beckoner', 'Saheeli, Sublime Artificer']
+OK   e:war                                         sf=   265 ours=   265   49.9ms order=y 
+OK   e:war is:booster                              sf=   254 ours=   254   47.7ms order=y 
+OK   b:wwk                                         sf=   629 ours=   629   13.4ms order=y 
+OK   g:fin or g:fic                                sf=   813 ours=   813   26.2ms order=y 
+OK   g:ecc                                         sf=   534 ours=   534   13.6ms order=y 
+OK   in:lea in:m15                                 sf=    13 ours=    13   20.8ms order=y 
+DIFF t:legendary -in:booster                       sf=  1969 ours=   ERR    0.0ms order=n ERR invalid query: in:booster isn't supported offline; use is:booster for printings sold in boosters (at offset 16)
+OK   is:datestamped is:prerelease                  sf=  3899 ours=  3899   88.0ms order=y 
+OK   c:g t:creature f:pauper                       sf=  1351 ours=  1351   49.0ms order=y 
+OK   banned:legacy                                 sf=   171 ours=   171   22.1ms order=y 
+OK   edhrecrank<=100                               sf=    95 ours=    95   31.9ms order=y 
+DIFF tix>15.00                                     sf=   138 ours=   140   22.8ms order=y sf-only [] ours-only ['Relic of Sauron', 'Spiritual Focus']
+OK   usd>=0.50 e:ema                               sf=    86 ours=    86   13.3ms order=y 
+OK   a:"proce"                                     sf=   134 ours=   134   39.0ms order=y 
+OK   ft:mishra                                     sf=    51 ours=    51   26.6ms order=y 
+OK   ft:designed e:m15                             sf=    15 ours=    15    3.0ms order=y 
+OK   wm:orzhov                                     sf=   104 ours=   104   32.6ms order=y 
+OK   e:m10 new:art is:reprint                      sf=    32 ours=    32    5.1ms order=y 
+DIFF new:art -new:artist st:masters game:paper     sf=     9 ours=     8   22.0ms order=n sf-only ['Life // Death'] ours-only []
+DIFF new:flavor e:m15 is:reprint                   sf=    28 ours=    29    5.4ms order=n sf-only [] ours-only ['Solemn Offering']
+DIFF border:white t:creature                       sf=  1018 ours=  1021   40.8ms order=y 
+DIFF is:new r:mythic                               sf=  2905 ours=  2798   88.1ms order=n 
+OK   is:old t:artifact                             sf=   782 ours=   782   38.1ms order=y 
+OK   is:foil e:c16                                 sf=    20 ours=    20    4.8ms order=y 
+OK   frame:2003 new:frame in:fut is:reprint        sf=    32 ours=    32    1.4ms order=y 
+OK   -in:mtgo f:legacy                             sf=  1154 ours=  1154  179.0ms order=y 
+OK   is:spotlight                                  sf=   385 ours=   385   24.7ms order=y 
+DIFF year<=1994                                    sf=   981 ours=   988   26.3ms order=y 
+DIFF date>=2025-08-18                              sf=  5959 ours=  5963  121.4ms order=y 
+OK   date>ori t:dragon                             sf=   406 ours=   406   41.3ms order=y 
+OK   date>now                                      sf=    40 ours=    40   24.8ms order=y 
+OK   e:c16 not:reprint                             sf=    56 ours=    56   12.4ms order=y 
+OK   e:ktk is:unique                               sf=    67 ours=    67   18.9ms order=y 
+OK   sets>=20                                      sf=   206 ours=   206   46.6ms order=y 
+OK   e:arn papersets=1                             sf=    23 ours=    23    8.6ms order=y 
+DIFF lang:japanese                                 sf= 31292 ours=   423   25.1ms order=n 
+DIFF lang:any t:planeswalker unique:prints e:war   sf=   462 ours=    75    0.6ms order=n 
+OK   t:forest a:avon unique:art                    sf=    22 ours=    22   29.8ms order=y 
+DIFF !"Lightning Bolt" unique:prints               sf=    72 ours=    73    1.7ms order=y 
+OK   t:creature o:/^{T}:/                          sf=   878 ours=   878   50.8ms order=y 
+OK   t:instant o:/\spp/                            sf=   724 ours=   724   42.2ms order=y 
+OK   name:/\bizzet\b/                              sf=    21 ours=    21   38.6ms order=y 
+OK   t:fish or t:bird                              sf=   521 ours=   521   49.3ms order=y 
+OK   t:land (a:titus or a:avon)                    sf=   131 ours=   131   50.2ms order=y 
+OK   t:legendary (t:goblin or t:elf)               sf=   222 ours=   222   37.8ms order=y 
+OK   through (depths or sands or mists)            sf=     3 ours=     3   20.0ms order=y 
+OK   !fire                                         sf=     1 ours=     1    2.2ms order=y 
+OK   !"sift through sands"                         sf=     1 ours=     1    0.9ms order=y 
+OK   -fire c:r t:instant                           sf=   829 ours=   829   50.7ms order=y 
+OK   o:changeling -t:creature                      sf=    17 ours=    17   36.6ms order=y 
+OK   not:reprint e:c16                             sf=    56 ours=    56   12.6ms order=y 
+OK   stamp:acorn                                   sf=   141 ours=   141   22.7ms order=y 
+OK   is:etched t:goblin                            sf=    18 ours=    18   25.6ms order=y 
+OK   is:glossy                                     sf=     7 ours=     7   29.7ms order=y 
+OK   is:masterpiece                                sf=   901 ours=   901   41.3ms order=y 
+OK   frame:showcase t:dragon                       sf=    73 ours=    73   24.9ms order=y 
+OK   is:extendedart t:angel                        sf=    46 ours=    46   24.7ms order=y 
+OK   illustrations>4                               sf=   698 ours=   698   80.5ms order=y 
+OK   prints=1 t:legendary t:dragon                 sf=    15 ours=    15   19.5ms order=y 
+OK   fo:"can't be blocked except" t:wall           sf=     1 ours=     1   29.7ms order=y 
+OK   t:wall o:defender                             sf=   159 ours=   159   32.2ms order=y 
+OK   has:indicator                                 sf=   362 ours=   362   26.2ms order=y 
+OK   has:watermark t:goblin                        sf=    95 ours=    95   33.9ms order=y 
+OK   cn>400 e:m19                                  sf=     0 ours=     0    0.3ms order=y 
+OK   mv:odd t:dragon c:r                           sf=   131 ours=   131   29.7ms order=y 
+OK   pt>=20                                        sf=    73 ours=    73   38.9ms order=y 
+OK   is:reserved t:artifact                        sf=    95 ours=    95   21.9ms order=y 
+OK   is:gamechanger                                sf=    53 ours=    53   20.9ms order=y 
+OK   is:booster e:dom r:mythic                     sf=    15 ours=    15    3.1ms order=y 
+OK   game:arena t:dinosaur                         sf=   177 ours=   177   30.6ms order=y 
+OK   in:arena t:dinosaur                           sf=   177 ours=   177  107.3ms order=y 
+OK   st:commander t:dragon                         sf=   143 ours=   143   26.2ms order=y 
+OK   is:promo t:dragon                             sf=   168 ours=   168   24.7ms order=y 
+DIFF is:digital t:dragon                           sf=   170 ours=   171   21.1ms order=y sf-only [] ours-only ['Velukan Dragon']
+OK   cheapest:usd t:dragon c:r                     sf=   255 ours=   255   36.3ms order=y 
+OK   e:lea t:dragon                                sf=     2 ours=     2    1.0ms order=y 
+DIFF lang:ja e:war                                 sf=   265 ours=    36    7.5ms order=n 
+DIFF in:ja t:dragon                                sf=   422 ours=    13   32.3ms order=n 
+OK 155 of 205  printing agreement 17876 / 19549

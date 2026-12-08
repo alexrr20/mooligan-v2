@@ -1,0 +1,205 @@
+mv=0
+mv=3
+mv=3 include:extras
+t:scheme
+t:plane
+o:planeswalk
+chicken
+chicken include:extras
+is:funny
+mv=3 is:funny
+mv=3 -is:funny
+mv=3 st:funny
+mv=3 st:alchemy
+mv=3 is:digital
+mv=3 -is:digital
+mv=3 c=c
+mv=3 c=w
+mv=3 c=g
+klement
+klement include:extras
+the darkhold
+e:tm19
+t:emblem
+t:token t:goblin
+e:pcel
+robot chicken -e:lea
+agyrem t:plane
+agyrem or t:planeswalker
+t:stickers
+is:spell
+is:permanent
+is:historic
+is:party
+is:outlaw
+is:modal
+is:vanilla
+is:frenchvanilla
+is:bear
+is:manland
+is:hybrid
+is:phyrexian
+is:commander
+is:brawler
+is:companion
+is:duelcommander
+is:oathbreaker
+is:partner
+is:default
+is:atypical
+is:universesbeyond
+is:dfc
+is:unique
+is:alchemy
+is:scryfallpreview
+is:bikeland
+is:bondland
+is:bounceland
+is:canopyland
+is:checkland
+is:dual
+is:fastland
+is:fetchland
+is:filterland
+is:gainland
+is:painland
+is:pathway
+is:scryland
+is:surveilland
+is:shadowland
+is:shockland
+is:slowland
+is:storageland
+is:tangoland
+is:triome
+is:triland
+produces=wu
+produces:wu
+produces:c
+produces=c
+devotion:{u/b}{u/b}{u/b}
+devotion={u/b}{u/b}{u/b}
+devotion:{g}{g}{g}{g}{g}{g}
+o:"~ deals 3" bolt
+o:"~ enters" t:land
+o:~ o:fire t:instant
+is:spell t:creature
+is:spell -t:creature
+is:commander t:vehicle -t:creature
+is:commander t:spacecraft -t:creature
+is:commander f:duel -is:duelcommander
+is:commander f:brawl -is:brawler
+t:legendary t:goblin order:cmc
+t:legendary t:goblin order:usd
+t:legendary t:goblin order:released
+t:legendary t:goblin order:rarity
+t:legendary t:goblin order:color
+t:legendary t:goblin order:set
+t:legendary t:goblin order:artist
+t:legendary t:goblin order:edhrec
+t:legendary t:goblin order:power
+!"nadir kraken" unique:prints
+c:rg
+color>=uw -c:red
+id<=esper t:instant
+id:c t:land
+c=2 is:bear
+t:merfolk t:legend
+t:goblin -t:creature
+o:"~ enters tapped"
+kw:flying -t:creature
+m:2WW
+m>3WU
+m:{R/P}
+c:u mv=5
+pow>=8
+pow>tou c:w t:creature
+t:planeswalker loy=3
+is:meld
+is:split
+is:meldpart
+is:meldresult
+is:leveler
+is:mdfc
+r:common t:artifact
+r>=r t:enchantment
+rarity:common e:ima new:rarity
+in:rare -rarity:rare t:planeswalker
+e:war
+e:war is:booster
+b:wwk
+g:fin or g:fic
+g:ecc
+in:lea in:m15
+t:legendary -in:booster
+is:datestamped is:prerelease
+c:g t:creature f:pauper
+banned:legacy
+edhrecrank<=100
+tix>15.00
+usd>=0.50 e:ema
+a:"proce"
+ft:mishra
+ft:designed e:m15
+wm:orzhov
+e:m10 new:art is:reprint
+new:art -new:artist st:masters game:paper
+new:flavor e:m15 is:reprint
+border:white t:creature
+is:new r:mythic
+is:old t:artifact
+is:foil e:c16
+frame:2003 new:frame in:fut is:reprint
+-in:mtgo f:legacy
+is:spotlight
+year<=1994
+date>=2025-08-18
+date>ori t:dragon
+date>now
+e:c16 not:reprint
+e:ktk is:unique
+sets>=20
+e:arn papersets=1
+lang:japanese
+lang:any t:planeswalker unique:prints e:war
+t:forest a:avon unique:art
+!"Lightning Bolt" unique:prints
+t:creature o:/^{T}:/
+t:instant o:/\spp/
+name:/\bizzet\b/
+t:fish or t:bird
+t:land (a:titus or a:avon)
+t:legendary (t:goblin or t:elf)
+through (depths or sands or mists)
+!fire
+!"sift through sands"
+-fire c:r t:instant
+o:changeling -t:creature
+not:reprint e:c16
+stamp:acorn
+is:etched t:goblin
+is:glossy
+is:masterpiece
+frame:showcase t:dragon
+is:extendedart t:angel
+illustrations>4
+prints=1 t:legendary t:dragon
+fo:"can't be blocked except" t:wall
+t:wall o:defender
+has:indicator
+has:watermark t:goblin
+cn>400 e:m19
+mv:odd t:dragon c:r
+pt>=20
+is:reserved t:artifact
+is:gamechanger
+is:booster e:dom r:mythic
+game:arena t:dinosaur
+in:arena t:dinosaur
+st:commander t:dragon
+is:promo t:dragon
+is:digital t:dragon
+cheapest:usd t:dragon c:r
+e:lea t:dragon
+lang:ja e:war
+in:ja t:dragon

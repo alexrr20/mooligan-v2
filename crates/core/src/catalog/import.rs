@@ -10,6 +10,7 @@
 //! Either way each card is inserted as soon as it is parsed, so memory use
 //! stays flat no matter how large the file is.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
@@ -21,25 +22,33 @@ use flate2::bufread::MultiGzDecoder;
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 
-use super::scryfall::{Card, Face, ImageUris};
+use super::scryfall::{Card, Face, ImageUris, JsonArray, MeldRole};
 use super::{Error, ImportStats};
+use super::{derive, reminder};
 use crate::model::{color, text};
 
 const BUF_SIZE: usize = 1 << 20;
 
 const INSERT_CARD: &str = "
 INSERT INTO cards (
-    id, oracle_id, name, name_folded, lang, layout, mana_cost, cmc, type_line,
-    oracle_text, power, toughness, loyalty, defense, colors, color_identity,
-    keywords, legal_formats, banned_formats, restricted_formats,
-    set_code, set_name, collector_number, rarity, released_at, artist, digital,
-    usd, usd_foil, eur, tix, edhrec_rank
+    id, oracle_id, name, name_folded, lang, layout,
+    mana_cost, cmc, type_line, oracle_text, power, toughness,
+    loyalty, defense, colors, color_identity, keywords, legal_formats,
+    banned_formats, restricted_formats, set_code, set_name, collector_number, rarity,
+    released_at, artist, digital, usd, usd_foil, eur,
+    tix, edhrec_rank, oracle_text_plain, flavor_text, watermark, frame,
+    frame_effects, border_color, security_stamp, finishes, games, promo_types,
+    produced_mana, color_indicator, set_type, full_art, textless, oversized,
+    highres_image, promo, reprint, reserved, game_changer, booster,
+    story_spotlight, variation, content_warning, illustration_id, artist_count, penny_rank,
+    preview_source, previewed_at, image_updated_at, meld_role
 ) VALUES (
-    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-    ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-    ?17, ?18, ?19, ?20,
-    ?21, ?22, ?23, ?24, ?25, ?26, ?27,
-    ?28, ?29, ?30, ?31, ?32
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+    ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36,
+    ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48,
+    ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60,
+    ?61, ?62, ?63, ?64
 )";
 
 const INSERT_IMAGES: &str = "
@@ -50,8 +59,12 @@ const INSERT_FACE: &str = "
 INSERT INTO card_faces (
     card_id, face_index, name, name_folded, mana_cost, type_line, oracle_text,
     power, toughness, loyalty, defense, colors,
-    image_normal, image_large, image_art_crop
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+    image_normal, image_large, image_art_crop,
+    oracle_text_plain, flavor_text, artist, watermark, color_indicator
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+    ?16, ?17, ?18, ?19, ?20
+)";
 
 pub(super) fn import_file(conn: &mut Connection, path: &Path) -> Result<ImportStats, Error> {
     let mut file = BufReader::with_capacity(BUF_SIZE, File::open(path)?);
@@ -70,6 +83,7 @@ pub(super) fn import_file(conn: &mut Connection, path: &Path) -> Result<ImportSt
         }
         (sink.stats, sink.unknown_formats)
     };
+    derive::run(&tx)?;
 
     let source = path
         .file_name()
@@ -263,6 +277,52 @@ impl<'conn> Sink<'conn> {
         let prices = c.prices.as_ref();
         let price = |p: Option<&String>| p.and_then(|s| s.parse::<f64>().ok());
 
+        // Same shape as `oracle_text`: the top-level text if Scryfall gave
+        // one, else the faces' texts joined.
+        let oracle_text_plain = match &c.oracle_text {
+            Some(t) => Some(reminder::strip(t)),
+            None => join_faces(
+                faces
+                    .iter()
+                    .map(|f| f.oracle_text.as_deref().map(reminder::strip)),
+                "\n//\n",
+            ),
+        };
+        let flavor_text = or_join(
+            &c.flavor_text,
+            faces.iter().map(|f| f.flavor_text.as_deref()),
+            "\n//\n",
+        );
+        // Scryfall puts watermarks on the faces of multi-faced cards only;
+        // the card gets the first face's so `wm:` finds the card.
+        let watermark = c
+            .watermark
+            .as_deref()
+            .or_else(|| faces.iter().find_map(|f| f.watermark.as_deref()));
+        let color_indicator = faces
+            .iter()
+            .filter_map(|f| f.color_indicator)
+            .chain(c.color_indicator)
+            .map(|m| m.0)
+            .reduce(|a, b| a | b);
+        let illustration_id = c
+            .illustration_id
+            .as_deref()
+            .or_else(|| front.and_then(|f| f.illustration_id.as_deref()));
+        let artist_count = match &c.artist_ids {
+            Some(ids) if !ids.is_empty() => {
+                let mut seen: Vec<&str> = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if !seen.contains(&id.as_str()) {
+                        seen.push(id);
+                    }
+                }
+                seen.len()
+            }
+            _ => usize::from(c.artist.as_deref().is_some_and(|a| !a.is_empty())),
+        };
+        let preview = c.preview.as_ref();
+
         self.card.execute(params![
             c.id,
             oracle_id,
@@ -296,6 +356,38 @@ impl<'conn> Sink<'conn> {
             price(prices.and_then(|p| p.eur.as_ref())),
             price(prices.and_then(|p| p.tix.as_ref())),
             c.edhrec_rank,
+            oracle_text_plain,
+            flavor_text,
+            watermark,
+            c.frame,
+            json_text(&c.frame_effects),
+            c.border_color,
+            c.security_stamp,
+            json_text(&c.finishes),
+            json_text(&c.games),
+            json_text(&c.promo_types),
+            c.produced_mana.map_or(0, |m| m.0),
+            color_indicator,
+            c.set_type,
+            c.full_art,
+            c.textless,
+            c.oversized,
+            c.highres_image,
+            c.promo,
+            c.reprint,
+            c.reserved,
+            c.game_changer,
+            c.booster,
+            c.story_spotlight,
+            c.variation,
+            c.content_warning,
+            illustration_id,
+            artist_count,
+            c.penny_rank,
+            preview.and_then(|p| p.source.as_deref()),
+            preview.and_then(|p| p.previewed_at.as_deref()),
+            c.image_updated_at,
+            c.all_parts.role_of(&c.id).map(MeldRole::as_str),
         ])?;
         self.stats.cards += 1;
 
@@ -334,6 +426,11 @@ impl<'conn> Sink<'conn> {
                 image(images, |i| &i.normal),
                 image(images, |i| &i.large),
                 image(images, |i| &i.art_crop),
+                f.oracle_text.as_deref().map(reminder::strip),
+                f.flavor_text,
+                f.artist,
+                f.watermark,
+                f.color_indicator.map(|m| m.0),
             ])?;
             self.stats.faces += 1;
         }
@@ -361,6 +458,11 @@ pub(super) fn colors_from_mana_cost(cost: &str) -> u8 {
         .fold(0, |acc, part| acc | color::from_letters([part]))
 }
 
+/// A JSON array column's text, `[]` when Scryfall omitted the field.
+fn json_text(a: &Option<JsonArray>) -> &str {
+    a.as_ref().map_or("[]", |a| a.0.as_str())
+}
+
 fn image(uris: Option<&ImageUris>, pick: impl Fn(&ImageUris) -> &Option<String>) -> Option<&str> {
     uris.and_then(|u| pick(u).as_deref())
 }
@@ -372,10 +474,19 @@ fn or_join<'a>(
     top: &'a Option<String>,
     faces: impl Iterator<Item = Option<&'a str>>,
     sep: &str,
-) -> Option<std::borrow::Cow<'a, str>> {
+) -> Option<Cow<'a, str>> {
     if let Some(t) = top {
         return Some(t.as_str().into());
     }
+    join_faces(faces.map(|f| f.map(Cow::Borrowed)), sep)
+}
+
+/// The non-empty face values joined with `sep`; `None` if no face has the
+/// field, `Some("")` if all that have it are empty.
+fn join_faces<'a>(
+    faces: impl Iterator<Item = Option<Cow<'a, str>>>,
+    sep: &str,
+) -> Option<Cow<'a, str>> {
     let mut any = false;
     let mut out = String::new();
     for v in faces.flatten() {
@@ -386,7 +497,7 @@ fn or_join<'a>(
         if !out.is_empty() {
             out.push_str(sep);
         }
-        out.push_str(v);
+        out.push_str(&v);
     }
     any.then(|| out.into())
 }

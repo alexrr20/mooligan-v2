@@ -44,6 +44,52 @@ pub(super) struct Card {
     pub edhrec_rank: Option<i64>,
     pub image_uris: Option<ImageUris>,
     pub card_faces: Option<Vec<Face>>,
+    pub flavor_text: Option<String>,
+    pub watermark: Option<String>,
+    #[serde(default)]
+    pub frame: String,
+    pub frame_effects: Option<JsonArray>,
+    #[serde(default)]
+    pub border_color: String,
+    pub security_stamp: Option<String>,
+    pub finishes: Option<JsonArray>,
+    pub games: Option<JsonArray>,
+    pub promo_types: Option<JsonArray>,
+    pub produced_mana: Option<ManaMask>,
+    pub color_indicator: Option<ColorMask>,
+    #[serde(default)]
+    pub set_type: String,
+    #[serde(default)]
+    pub full_art: bool,
+    #[serde(default)]
+    pub textless: bool,
+    #[serde(default)]
+    pub oversized: bool,
+    #[serde(default)]
+    pub highres_image: bool,
+    #[serde(default)]
+    pub promo: bool,
+    #[serde(default)]
+    pub reprint: bool,
+    #[serde(default)]
+    pub reserved: bool,
+    #[serde(default)]
+    pub game_changer: bool,
+    #[serde(default)]
+    pub booster: bool,
+    #[serde(default)]
+    pub story_spotlight: bool,
+    #[serde(default)]
+    pub variation: bool,
+    #[serde(default)]
+    pub content_warning: bool,
+    pub illustration_id: Option<String>,
+    pub artist_ids: Option<Vec<String>>,
+    pub penny_rank: Option<i64>,
+    pub preview: Option<Preview>,
+    pub image_updated_at: Option<String>,
+    #[serde(default)]
+    pub all_parts: MeldParts,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +106,17 @@ pub(super) struct Face {
     pub defense: Option<String>,
     pub colors: Option<ColorMask>,
     pub image_uris: Option<ImageUris>,
+    pub flavor_text: Option<String>,
+    pub watermark: Option<String>,
+    pub artist: Option<String>,
+    pub color_indicator: Option<ColorMask>,
+    pub illustration_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct Preview {
+    pub source: Option<String>,
+    pub previewed_at: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -102,7 +159,34 @@ impl<'de> Deserialize<'de> for ColorMask {
     }
 }
 
-/// One color letter, read without allocating.
+/// Scryfall's `produced_mana` (`["G", "C"]`) as a [`color`] bitmask plus
+/// [`color::C`] for colorless. Unknown symbols are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ManaMask(pub u8);
+
+impl<'de> Deserialize<'de> for ManaMask {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ManaMask;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an array of mana symbols")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ManaMask, A::Error> {
+                let mut mask = 0;
+                while let Some(Letter(bit)) = seq.next_element()? {
+                    mask |= bit;
+                }
+                Ok(ManaMask(mask))
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+/// One color letter (or `C`, as [`color::C`]), read without allocating.
+/// `C` never occurs in `colors`/`color_identity`/`color_indicator`, so
+/// accepting it here is harmless for those.
 struct Letter(u8);
 
 impl<'de> Deserialize<'de> for Letter {
@@ -114,7 +198,10 @@ impl<'de> Deserialize<'de> for Letter {
                 f.write_str("a color letter")
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<Letter, E> {
-                Ok(Letter(color::from_letters([s])))
+                Ok(Letter(match s {
+                    "C" | "c" => color::C,
+                    _ => color::from_letters([s]),
+                }))
             }
         }
         d.deserialize_str(V)
@@ -131,6 +218,94 @@ impl<'de> Deserialize<'de> for JsonArray {
         serde_json::to_string(&items)
             .map(JsonArray)
             .map_err(de::Error::custom)
+    }
+}
+
+/// The meld role of the card that owns an `all_parts` list: the `component`
+/// of the entry whose `id` is that card's (`meld_part` or `meld_result`).
+///
+/// The owning card's id isn't known while parsing, so only the (rare) meld
+/// entries are kept; every other entry (tokens, combo pieces) is dropped
+/// right after parsing.
+#[derive(Debug, Default)]
+pub(super) struct MeldParts(pub Vec<(String, MeldRole)>);
+
+impl MeldParts {
+    /// This card's role, given its id.
+    pub fn role_of(&self, id: &str) -> Option<MeldRole> {
+        self.0.iter().find(|(i, _)| i == id).map(|(_, r)| *r)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeldRole {
+    Part,
+    Result,
+}
+
+impl MeldRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeldRole::Part => "meld_part",
+            MeldRole::Result => "meld_result",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MeldParts {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Part {
+            #[serde(default)]
+            id: String,
+            #[serde(default)]
+            component: Component,
+        }
+        #[derive(Default)]
+        enum Component {
+            Meld(MeldRole),
+            #[default]
+            Other,
+        }
+        impl<'de> Deserialize<'de> for Component {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = Component;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a related-card component")
+                    }
+                    fn visit_str<E: de::Error>(self, s: &str) -> Result<Component, E> {
+                        Ok(match s {
+                            "meld_part" => Component::Meld(MeldRole::Part),
+                            "meld_result" => Component::Meld(MeldRole::Result),
+                            _ => Component::Other,
+                        })
+                    }
+                }
+                d.deserialize_str(V)
+            }
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = MeldParts;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an array of related cards")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MeldParts, A::Error> {
+                let mut out = Vec::new();
+                while let Some(p) = seq.next_element::<Part>()? {
+                    if let Component::Meld(role) = p.component {
+                        out.push((p.id, role));
+                    }
+                }
+                Ok(MeldParts(out))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<MeldParts, E> {
+                Ok(MeldParts::default())
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 

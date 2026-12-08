@@ -4,5 +4,6 @@
 pub mod cards;
 pub mod catalog;
 pub mod db;
+pub mod mana;
 pub mod model;
 pub mod search;

@@ -6,6 +6,7 @@ mod tests;
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
+pub use crate::model::Prices;
 use crate::model::{CardSummary, format};
 
 #[derive(Debug, thiserror::Error)]
@@ -57,14 +58,6 @@ pub struct CardDetail {
     pub faces: Vec<CardFace>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Prices {
-    pub usd: Option<f64>,
-    pub usd_foil: Option<f64>,
-    pub eur: Option<f64>,
-    pub tix: Option<f64>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageUris {
     pub small: Option<String>,
@@ -109,12 +102,40 @@ FROM card_faces
 WHERE card_id = ?1
 ORDER BY face_index";
 
-/// Newest first; on the same date paper before digital; then by set and
-/// collector number, numerically (`"9"` < `"10"`), then as text
-/// (`"10"` < `"10a"` < `"10★"`).
-const PRINTINGS_SQL: &str = "
-SELECT c.id, c.oracle_id, c.name, c.mana_cost, c.type_line,
-       c.set_code, c.collector_number, c.rarity, i.normal
+/// [`CardSummary`] columns, over `cards c LEFT JOIN card_images i`; read
+/// them with [`summary_row`].
+pub(crate) const SUMMARY_COLUMNS: &str = "\
+c.id, c.oracle_id, c.name, c.mana_cost, c.type_line, c.set_code, \
+c.collector_number, c.rarity, c.set_name, c.released_at, \
+c.usd, c.usd_foil, c.eur, c.tix, i.normal";
+
+/// A row selecting [`SUMMARY_COLUMNS`] first.
+pub(crate) fn summary_row(r: &Row) -> rusqlite::Result<CardSummary> {
+    Ok(CardSummary {
+        id: r.get(0)?,
+        oracle_id: r.get(1)?,
+        name: r.get(2)?,
+        mana_cost: r.get(3)?,
+        type_line: r.get(4)?,
+        set_code: r.get(5)?,
+        collector_number: r.get(6)?,
+        rarity: r.get(7)?,
+        set_name: r.get(8)?,
+        released_at: r.get(9)?,
+        prices: Prices {
+            usd: r.get(10)?,
+            usd_foil: r.get(11)?,
+            eur: r.get(12)?,
+            tix: r.get(13)?,
+        },
+        image_normal: r.get(14)?,
+    })
+}
+
+/// Follows `SELECT` [`SUMMARY_COLUMNS`] in [`printings`]. Newest first; on
+/// the same date paper before digital; then by set and collector number,
+/// numerically (`"9"` < `"10"`), then as text (`"10"` < `"10a"` < `"10★"`).
+const PRINTINGS_TAIL: &str = "
 FROM cards c
 LEFT JOIN card_images i ON i.card_id = c.id
 WHERE c.oracle_id = ?1
@@ -144,20 +165,9 @@ pub fn card(conn: &Connection, id: &str) -> Result<Option<CardDetail>, Error> {
 /// Every printing of an Oracle card, newest first (paper before digital on
 /// the same date).
 pub fn printings(conn: &Connection, oracle_id: &str) -> Result<Vec<CardSummary>, Error> {
-    let mut stmt = conn.prepare_cached(PRINTINGS_SQL)?;
-    let rows = stmt.query_map([oracle_id], |r| {
-        Ok(CardSummary {
-            id: r.get(0)?,
-            oracle_id: r.get(1)?,
-            name: r.get(2)?,
-            mana_cost: r.get(3)?,
-            type_line: r.get(4)?,
-            set_code: r.get(5)?,
-            collector_number: r.get(6)?,
-            rarity: r.get(7)?,
-            image_normal: r.get(8)?,
-        })
-    })?;
+    let sql = format!("SELECT {SUMMARY_COLUMNS}{PRINTINGS_TAIL}");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([oracle_id], summary_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

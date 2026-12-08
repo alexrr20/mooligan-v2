@@ -3,15 +3,22 @@
 //! - [`download`] fetches the bulk-data index from the Scryfall API and streams
 //!   the chosen bulk file to disk.
 //! - [`import_file`] streams a bulk JSON file (hundreds of MB for
-//!   `default_cards`) into SQLite without ever holding the whole file in memory.
+//!   `default_cards`) into SQLite without ever holding the whole file in memory,
+//!   then computes the catalog-wide derived data (`is_default`, `new_*`,
+//!   `oracle_stats`).
+//! - [`download_sets`] / [`import_sets`] fetch and load Scryfall's set list
+//!   into the `sets` table, independently of the cards.
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+mod derive;
 mod download;
 mod import;
+mod reminder;
 mod scryfall;
+mod sets;
 
 #[cfg(test)]
 mod tests;
@@ -46,6 +53,9 @@ pub enum BulkKind {
     DefaultCards,
     /// One printing per Oracle card. Much smaller; handy for testing.
     OracleCards,
+    /// Every printing in every language. Several GB uncompressed; the
+    /// translations are stored with `is_default = 0`.
+    AllCards,
 }
 
 impl BulkKind {
@@ -54,6 +64,7 @@ impl BulkKind {
         match self {
             BulkKind::DefaultCards => "default_cards",
             BulkKind::OracleCards => "oracle_cards",
+            BulkKind::AllCards => "all_cards",
         }
     }
 }
@@ -87,9 +98,33 @@ pub fn download(kind: BulkKind, dest_dir: &Path) -> Result<PathBuf, Error> {
 /// Lines (one card per line, the current format), either optionally gzipped.
 /// The format is detected from the content, not the file name.
 ///
+/// After loading, computes `is_default`, the `new_*` flags and
+/// `oracle_stats` over the whole catalog. The `sets` table is left alone.
+///
 /// Runs in a single transaction: on error the previous catalog is kept.
 /// Also writes the `meta` rows `catalog.source_file`, `catalog.imported_at`
 /// and `catalog.unknown_formats` (comma-separated, sorted; empty if none).
 pub fn import_file(conn: &mut Connection, path: &Path) -> Result<ImportStats, Error> {
     import::import_file(conn, path)
+}
+
+/// Download Scryfall's set list (`GET /sets`) into `dest_dir` as
+/// `sets-<YYYYMMDD>.json` (today, UTC), returning its path. If today's file
+/// already exists it is reused without a request. Older `sets-*.json` files
+/// are removed after a successful download.
+pub fn download_sets(dest_dir: &Path) -> Result<PathBuf, Error> {
+    sets::download_sets(dest_dir)
+}
+
+/// The newest `sets-*.json` in `dir`, if any (e.g. next to the database).
+pub fn newest_sets_file(dir: &Path) -> Option<PathBuf> {
+    sets::newest_sets_file(dir)
+}
+
+/// Replace the `sets` table with the sets in a Scryfall set list JSON file
+/// (the `/sets` response), returning how many were stored. Codes are stored
+/// lowercase. The cards are left alone. Also writes the `meta` row
+/// `catalog.sets_source_file`.
+pub fn import_sets(conn: &mut Connection, path: &Path) -> Result<usize, Error> {
+    sets::import_sets(conn, path)
 }
