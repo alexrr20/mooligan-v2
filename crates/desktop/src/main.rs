@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use gpui_kit::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, px, size,
+    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions,
+    actions, px, size,
 };
 
 use crate::app::{MooliganApp, Startup};
@@ -65,18 +65,15 @@ fn main() {
             })
             .detach();
 
+            // The app draws its own title bar (see `app::title_bar`).
             let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Mooligan".into()),
-                    ..Default::default()
-                }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(1280.), px(860.)),
                     cx,
                 ))),
                 window_min_size: Some(size(px(720.), px(480.))),
-                ..Default::default()
+                ..app::window_options()
             };
             // The window opens asynchronously; `open_window` wraps the view in
             // the component library's `Root`.

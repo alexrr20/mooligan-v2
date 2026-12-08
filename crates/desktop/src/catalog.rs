@@ -58,13 +58,20 @@ pub struct CardPage {
 }
 
 impl Catalog {
-    /// Open an existing, imported catalog. Never creates a database file.
+    /// Open an existing, imported catalog read-only. Never creates or
+    /// modifies the database file.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         if !path.is_file() {
             return Err(OpenError::Missing(path.to_path_buf()));
         }
         let failed = |e: rusqlite::Error| OpenError::Failed(path.to_path_buf(), e.to_string());
-        let conn = db::open(path).map_err(failed)?;
+        let conn = db::open_read_only(path).map_err(|e| match e {
+            db::OpenError::SchemaVersion { .. } => OpenError::Failed(
+                path.to_path_buf(),
+                format!("{e}; running `mooligan import` upgrades it"),
+            ),
+            db::OpenError::Db(e) => failed(e),
+        })?;
         let has_cards: bool = conn
             .query_row("SELECT EXISTS (SELECT 1 FROM cards)", [], |r| r.get(0))
             .map_err(failed)?;
@@ -79,23 +86,20 @@ impl Catalog {
     pub fn search(&self, query: &str) -> Result<SearchResults, SearchError> {
         let started = Instant::now();
         let opts = SearchOptions {
-            // One extra row tells us whether the list was cut off.
-            limit: RESULT_LIMIT + 1,
+            limit: RESULT_LIMIT,
             all_prints: false,
         };
         let conn = self.lock();
-        let mut cards = guard(|| search::search(&conn, query, &opts)).map_err(|e| match e {
+        let results = guard(|| search::search(&conn, query, &opts)).map_err(|e| match e {
             Guarded::Err(search::Error::Parse(p)) => SearchError::Parse {
                 message: p.message,
                 range: p.offset..p.offset + p.len,
             },
             other => SearchError::Other(other.to_string()),
         })?;
-        let truncated = cards.len() > RESULT_LIMIT;
-        cards.truncate(RESULT_LIMIT);
         Ok(SearchResults {
-            cards: cards.into(),
-            truncated,
+            cards: results.cards.into(),
+            truncated: results.has_more,
             elapsed: started.elapsed(),
         })
     }

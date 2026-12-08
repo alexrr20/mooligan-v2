@@ -3,18 +3,21 @@
 //! Pipeline: [`lexer`] → [`parser`] ([`parse`]) → [`ast::Expr`] → `sql` (a
 //! `WHERE` fragment with bound parameters) → [`search`] runs it.
 //!
-//! Supported: bare words / `"phrases"` (name contains), `!name` (exact, full or
-//! face name), implicit AND, `or`, `and`, `( )`, `-` negation, and the keys
-//! `t o a kw c id cmc pow tou loy def usd eur tix year r s cn lang f banned
-//! restricted is not include` (plus their long aliases). Name matching is
-//! case-, accent- and ligature-insensitive ([`crate::model::text::fold`]). Non-game layouts
-//! (tokens, emblems, art series) are hidden unless `include:extras`.
+//! Supports Scryfall's full search syntax (see its syntax guide), with the
+//! semantics checked against Scryfall's API (notes in `sql`). Name matching
+//! is case-, accent- and ligature-insensitive ([`crate::model::text::fold`]).
+//! Like Scryfall, extras (tokens, emblems, planes, memorabilia, …) and other
+//! languages are hidden unless the query asks for them ([`sql::visibility`]).
 
 pub mod ast;
+pub mod functions;
 mod lexer;
 mod parser;
+pub mod regex;
 mod sql;
 
+#[cfg(test)]
+mod parse_tests;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +26,7 @@ use rusqlite::Connection;
 pub use ast::Expr;
 pub use parser::{ParseError, parse};
 
+use crate::cards::{SUMMARY_COLUMNS, summary_row};
 use crate::model::CardSummary;
 
 #[derive(Debug, thiserror::Error)]
@@ -39,7 +43,8 @@ pub struct SearchOptions {
     /// Maximum number of results.
     pub limit: usize,
     /// `false`: one result per Oracle card (like Scryfall's default).
-    /// `true`: every matching printing.
+    /// `true`: every matching printing, as if the query said
+    /// `unique:prints` (a `unique:` keyword in the query still wins).
     pub all_prints: bool,
 }
 
@@ -52,45 +57,76 @@ impl Default for SearchOptions {
     }
 }
 
-const COLUMNS: &str = "cards.id, cards.oracle_id, cards.name, cards.mana_cost, cards.type_line, \
-                       cards.set_code, cards.collector_number, cards.rarity, card_images.normal";
+/// One page of search results.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchResults {
+    /// At most [`SearchOptions::limit`] cards.
+    pub cards: Vec<CardSummary>,
+    /// More cards matched than `limit`.
+    pub has_more: bool,
+    /// The query's `display:` keyword, if any (a hint for the UI).
+    pub display: Option<ast::DisplayMode>,
+}
 
 /// Run `query` against the local catalog. A blank query returns no results.
 pub fn search(
     conn: &Connection,
     query: &str,
     opts: &SearchOptions,
-) -> Result<Vec<CardSummary>, Error> {
+) -> Result<SearchResults, Error> {
     if query.trim().is_empty() || opts.limit == 0 {
-        return Ok(Vec::new());
+        return Ok(SearchResults::default());
     }
-    let (sql, params) = build_query(&parse(query)?, opts);
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
-        Ok(CardSummary {
-            id: r.get(0)?,
-            oracle_id: r.get(1)?,
-            name: r.get(2)?,
-            mana_cost: r.get(3)?,
-            type_line: r.get(4)?,
-            set_code: r.get(5)?,
-            collector_number: r.get(6)?,
-            rarity: r.get(7)?,
-            image_normal: r.get(8)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let built = build_query(&parse(query)?, opts);
+    let mut stmt = conn.prepare(&built.sql)?;
+    let mut cards = stmt
+        .query_map(rusqlite::params_from_iter(built.params), summary_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let has_more = cards.len() > opts.limit;
+    cards.truncate(opts.limit);
+    Ok(SearchResults {
+        cards,
+        has_more,
+        display: built.display,
+    })
 }
 
-/// Full SQL statement and its parameters for `expr`.
-fn build_query(expr: &Expr, opts: &SearchOptions) -> (String, Vec<rusqlite::types::Value>) {
-    let compiled = sql::compile(expr);
+struct Built {
+    sql: String,
+    params: Vec<rusqlite::types::Value>,
+    display: Option<ast::DisplayMode>,
+}
 
-    let mut conds = Vec::new();
-    if !compiled.include_extras {
-        conds.push(sql::DEFAULT_FILTER.to_string());
+/// Full SQL statement and its parameters for `expr`. Selects up to
+/// `opts.limit + 1` rows: the extra one tells whether there are more.
+///
+/// - `unique:cards` (default): one row per Oracle card, the matching
+///   printing ranked highest by [`sql::preference`] (`prefer:`, or
+///   Scryfall's default preference; `cheapest:` ranks by price and drops
+///   printings without one). `unique:art`: the same per illustration.
+///   `unique:prints`: every matching printing.
+/// - Sorted by the `order:` key (name by default) in its default direction
+///   or `direction:`, then by name, then by preference (so `unique:prints`
+///   lists a card's printings like Scryfall: regular, newest first).
+fn build_query(expr: &Expr, opts: &SearchOptions) -> Built {
+    use ast::Unique;
+    let compiled = sql::compile(expr);
+    let settings = &compiled.settings;
+
+    // The query's own conditions first: they're usually the most selective,
+    // and SQLite evaluates AND left to right.
+    let mut conds: Vec<String> = compiled.sql.into_iter().collect();
+    conds.extend(sql::visibility(settings));
+    if let Some(c) = settings.cheapest {
+        conds.push(format!(
+            "{} IS NOT NULL",
+            match c {
+                ast::Currency::Usd => "cards.usd",
+                ast::Currency::Eur => "cards.eur",
+                ast::Currency::Tix => "cards.tix",
+            }
+        ));
     }
-    conds.extend(compiled.sql);
     let where_clause = if conds.is_empty() {
         "1".to_string()
     } else {
@@ -98,36 +134,115 @@ fn build_query(expr: &Expr, opts: &SearchOptions) -> (String, Vec<rusqlite::type
     };
 
     let mut params = compiled.params;
-    params.push(i64::try_from(opts.limit).unwrap_or(i64::MAX).into());
+    let limit = opts.limit.saturating_add(1);
+    params.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
     let limit = format!("?{}", params.len());
 
-    // Both shapes pick the page of ids from narrow rows first, then join back
-    // to `cards` (and `card_images`, which may have no row) for the wide
-    // columns of just those rows.
-    let page = if opts.all_prints {
-        format!(
-            "SELECT cards.id AS pick, cards.name AS name, cards.released_at AS released_at \
-             FROM cards WHERE {where_clause} \
-             ORDER BY name COLLATE NOCASE, released_at DESC, pick LIMIT {limit}"
-        )
+    let unique = if settings.cheapest.is_some() {
+        Unique::Cards
     } else {
-        // One row per Oracle card. Among the *matching* printings prefer paper,
-        // then the most recent. Uses SQLite's documented bare-column rule: with a
-        // single max() aggregate, the other columns come from the max row. This
-        // measured ~2x faster than row_number() OVER (PARTITION BY …) on 120k rows.
-        format!(
-            "SELECT cards.id AS pick, cards.name AS name, cards.released_at AS released_at, \
-                    max((cards.digital = 0) || cards.released_at || cards.id) \
-             FROM cards WHERE {where_clause} \
-             GROUP BY coalesce(cards.oracle_id, cards.id) \
-             ORDER BY name COLLATE NOCASE, released_at DESC, pick LIMIT {limit}"
-        )
+        settings.unique.unwrap_or(if opts.all_prints {
+            Unique::Prints
+        } else {
+            Unique::Cards
+        })
+    };
+    let pref = sql::preference(settings);
+    let keys = sql::order_keys(settings);
+
+    // Sort keys are selected as columns (k0, k1, …) so that in the grouped
+    // shapes they are evaluated on the chosen printing.
+    let mut select = vec![
+        "cards.id AS pick".to_string(),
+        "cards.name_folded AS sort_name".to_string(),
+    ];
+    // (column, descending?), applied inside the page query and again outside.
+    let mut cols = Vec::new();
+    for (i, (k, desc)) in keys.iter().enumerate() {
+        select.push(format!("{k} AS k{i}"));
+        // Missing values sort last in either direction.
+        cols.push((format!("(k{i} IS NULL)"), false));
+        cols.push((format!("k{i}"), *desc));
+    }
+    cols.push(("sort_name".into(), false));
+    cols.push(("pref".into(), true));
+    cols.push(("pick".into(), false));
+    let order_by = |prefix: &str| -> String {
+        cols.iter()
+            .map(|(c, desc)| {
+                let c = match c.strip_prefix('(') {
+                    Some(inner) => format!("({prefix}{inner}"),
+                    None => format!("{prefix}{c}"),
+                };
+                if *desc { format!("{c} DESC") } else { c }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let order = order_by("");
+
+    // Pick the page of ids from narrow rows first, then join back to
+    // `cards` (and `card_images`, which may have no row) for the wide
+    // columns of just those rows.
+    // Sort keys that are the same on every printing of a card.
+    let card_level_order = matches!(
+        settings.order.unwrap_or(ast::OrderKey::Name),
+        ast::OrderKey::Name | ast::OrderKey::Cmc | ast::OrderKey::Edhrec | ast::OrderKey::Penny
+    );
+    let page = match unique {
+        Unique::Prints => format!(
+            "SELECT {}, {pref} AS pref FROM cards WHERE {where_clause} ORDER BY {order} LIMIT {limit}",
+            select.join(", ")
+        ),
+        // One row per card, sorted by a card-level key: find the page of
+        // cards first, then rank printings only for those cards. Ranking
+        // every matching printing is most of the cost of broad queries
+        // (`t:creature`: 90 → 50 ms).
+        Unique::Cards if card_level_order => {
+            const GROUP: &str = "coalesce(cards.oracle_id, cards.id)";
+            let ks: String = keys
+                .iter()
+                .enumerate()
+                .map(|(i, (k, _))| format!(", min({k}) AS k{i}"))
+                .collect();
+            let k_cols: String = (0..keys.len()).map(|i| format!(", g.k{i}")).collect();
+            format!(
+                "SELECT (SELECT cards.id FROM cards \
+                         WHERE (cards.oracle_id = g.pick OR (cards.oracle_id IS NULL AND cards.id = g.pick)) \
+                         AND {where_clause} ORDER BY {pref} DESC, cards.id LIMIT 1) AS pick, \
+                        g.sort_name AS sort_name{k_cols}, 0 AS pref \
+                 FROM (SELECT {GROUP} AS pick, min(cards.name_folded) AS sort_name{ks} \
+                       FROM cards WHERE {where_clause} GROUP BY {GROUP} \
+                       ORDER BY {} LIMIT {limit}) AS g",
+                order.replace(", pref DESC", "")
+            )
+        }
+        Unique::Cards | Unique::Art => {
+            let group = if unique == Unique::Cards {
+                "coalesce(cards.oracle_id, cards.id)"
+            } else {
+                "coalesce(cards.illustration_id, cards.id)"
+            };
+            // SQLite's documented bare-column rule: with a single max()
+            // aggregate, the other columns come from the max row. Measured
+            // ~2x faster than row_number() OVER (PARTITION BY …).
+            format!(
+                "SELECT {}, max({pref}) AS pref FROM cards WHERE {where_clause} \
+                 GROUP BY {group} ORDER BY {order} LIMIT {limit}",
+                select.join(", ")
+            )
+        }
     };
     let sql = format!(
-        "SELECT {COLUMNS} FROM ({page}) AS page JOIN cards ON cards.id = page.pick \
-         LEFT JOIN card_images ON card_images.card_id = page.pick \
-         ORDER BY page.name COLLATE NOCASE, page.released_at DESC, page.pick"
+        "SELECT {SUMMARY_COLUMNS} FROM ({page}) AS page JOIN cards c ON c.id = page.pick \
+         LEFT JOIN card_images i ON i.card_id = page.pick \
+         ORDER BY {}",
+        order_by("page.")
     );
 
-    (sql, params)
+    Built {
+        sql,
+        params,
+        display: settings.display,
+    }
 }

@@ -9,6 +9,9 @@ pub mod color {
     pub const R: u8 = 8;
     pub const G: u8 = 16;
     pub const ALL: u8 = W | U | B | R | G;
+    /// Colorless mana `{C}`; only used in `cards.produced_mana`, never in
+    /// `colors`/`color_identity`.
+    pub const C: u8 = 32;
 
     /// Bitmask from Scryfall color letters (`["W", "U"]`). Unknown letters are ignored.
     pub fn from_letters<'a>(letters: impl IntoIterator<Item = &'a str>) -> u8 {
@@ -37,7 +40,20 @@ pub struct CardSummary {
     pub set_code: String,
     pub collector_number: String,
     pub rarity: String,
+    pub set_name: String,
+    /// `YYYY-MM-DD`.
+    pub released_at: String,
+    pub prices: Prices,
     pub image_normal: Option<String>,
+}
+
+/// Market prices of one printing, from Scryfall at import time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Prices {
+    pub usd: Option<f64>,
+    pub usd_foil: Option<f64>,
+    pub eur: Option<f64>,
+    pub tix: Option<f64>,
 }
 
 /// Game formats and their legality bitmasks, as stored in
@@ -74,6 +90,49 @@ pub mod format {
         "tlr",
     ];
 
+    /// The main constructed and casual formats, in display order: what a
+    /// compact legality list shows.
+    pub const MAIN: &[&str] = &[
+        "standard",
+        "pioneer",
+        "modern",
+        "legacy",
+        "vintage",
+        "pauper",
+        "commander",
+    ];
+
+    /// Human-readable name for a Scryfall format key (case-insensitive), or
+    /// `None` if unknown.
+    pub fn display_name(key: &str) -> Option<&'static str> {
+        Some(match key.to_ascii_lowercase().as_str() {
+            "standard" => "Standard",
+            "future" => "Future Standard",
+            "historic" => "Historic",
+            "timeless" => "Timeless",
+            "gladiator" => "Gladiator",
+            "pioneer" => "Pioneer",
+            "modern" => "Modern",
+            "legacy" => "Legacy",
+            "pauper" => "Pauper",
+            "vintage" => "Vintage",
+            "penny" => "Penny Dreadful",
+            "commander" => "Commander",
+            "oathbreaker" => "Oathbreaker",
+            "standardbrawl" => "Standard Brawl",
+            "brawl" => "Brawl",
+            "alchemy" => "Alchemy",
+            "paupercommander" => "Pauper Commander",
+            "duel" => "Duel Commander",
+            "oldschool" => "Old School",
+            "premodern" => "Premodern",
+            "predh" => "PreDH",
+            "competitivebrawl" => "Competitive Brawl",
+            "tlr" => "Tiny Leaders",
+            _ => return None,
+        })
+    }
+
     /// Bit for a Scryfall format key (case-insensitive), or `None` if unknown.
     pub fn bit(name: &str) -> Option<u32> {
         ALL.iter()
@@ -105,6 +164,21 @@ pub mod format {
     #[cfg(test)]
     mod tests {
         #[test]
+        fn every_format_has_a_display_name() {
+            for f in super::ALL {
+                assert!(super::display_name(f).is_some(), "{f}");
+            }
+            assert_eq!(
+                super::display_name("PAUPERCOMMANDER"),
+                Some("Pauper Commander")
+            );
+            assert_eq!(super::display_name("nope"), None);
+            for f in super::MAIN {
+                assert!(super::ALL.contains(f), "{f}");
+            }
+        }
+
+        #[test]
         fn fits_in_u32_and_unique() {
             assert!(super::ALL.len() <= 32);
             let mut v = super::ALL.to_vec();
@@ -120,8 +194,13 @@ pub mod format {
 pub mod text {
     use unicode_normalization::UnicodeNormalization;
 
-    /// Lowercase, strip diacritics and expand ligatures: `"Æther Vial"` →
-    /// `"aether vial"`, `"Lim-Dûl"` → `"lim-dul"`. Punctuation is kept.
+    /// Search key for a name: lowercase letters and digits only. Diacritics
+    /// are stripped, ligatures expanded, and everything else (spaces,
+    /// apostrophes, hyphens, commas, `//`) dropped: `"All-Fates Scroll"` →
+    /// `"allfatesscroll"`, so `allfates`, `all fates` and `all-fates` all find it.
+    ///
+    /// Changing this changes stored `*_folded` values; append a
+    /// `Migration::Refold` in `crate::db` so existing catalogs follow.
     pub fn fold(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for c in s.nfkd() {
@@ -129,8 +208,8 @@ pub mod text {
                 'Æ' | 'æ' => out.push_str("ae"),
                 'Œ' | 'œ' => out.push_str("oe"),
                 'ß' => out.push_str("ss"),
-                c if unicode_normalization::char::is_combining_mark(c) => {}
-                c => out.extend(c.to_lowercase()),
+                c if c.is_alphanumeric() => out.extend(c.to_lowercase()),
+                _ => {}
             }
         }
         out
@@ -142,10 +221,15 @@ pub mod text {
 
         #[test]
         fn folds() {
-            assert_eq!(fold("Æther Vial"), "aether vial");
-            assert_eq!(fold("Lim-Dûl's Vault"), "lim-dul's vault");
-            assert_eq!(fold("Jötun Grunt"), "jotun grunt");
-            assert_eq!(fold("Fire // Ice"), "fire // ice");
+            assert_eq!(fold("Æther Vial"), "aethervial");
+            assert_eq!(fold("Lim-Dûl's Vault"), "limdulsvault");
+            assert_eq!(fold("Y’shtola, Night’s Blessed"), "yshtolanightsblessed");
+            assert_eq!(fold("All-Fates Scroll"), "allfatesscroll");
+            assert_eq!(fold("Jötun Grunt"), "jotungrunt");
+            assert_eq!(fold("Fire // Ice"), "fireice");
+            assert_eq!(fold("+2 Mace"), "2mace");
+            assert_eq!(fold("Borrowing 100,000 Arrows"), "borrowing100000arrows");
+            assert_eq!(fold(" -'// "), "");
         }
     }
 }

@@ -400,6 +400,9 @@ fn printings_order() {
             set_code: "m10".into(),
             collector_number: "146".into(),
             rarity: "common".into(),
+            set_name: "M10".into(),
+            released_at: "2009-07-17".into(),
+            prices: Prices::default(),
             image_normal: Some("img/m10/normal".into()),
         }
     );

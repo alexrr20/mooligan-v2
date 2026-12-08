@@ -95,8 +95,16 @@ impl Parser {
 
     fn and(&mut self) -> Result<Expr, ParseError> {
         let mut items = Vec::new();
+        // First bare word that had no letters or digits (e.g. the `//` in
+        // `fire // ice`). Such words are skipped, since names are matched on
+        // letters and digits only; they're an error only if nothing else is left.
+        let mut skipped: Option<Span> = None;
         loop {
             match self.peek().map(|t| &t.tok) {
+                Some(Tok::Word(w)) if text::fold(w).is_empty() => {
+                    skipped.get_or_insert(self.here());
+                    self.i += 1;
+                }
                 None | Some(Tok::RParen | Tok::Or) => break,
                 Some(Tok::And) => {
                     if items.is_empty() {
@@ -120,6 +128,7 @@ impl Parser {
             }
         }
         match items.len() {
+            0 if skipped.is_some() => Err(ParseError::at("empty phrase", skipped.unwrap())),
             0 => {
                 let what = match self.peek().map(|t| &t.tok) {
                     Some(Tok::Or) => "expected a search term before 'or'",
@@ -178,6 +187,7 @@ impl Parser {
                 w if w.is_empty() => Err(ParseError::at("empty card name", tok.span)),
                 w => Ok(Expr::Filter(Filter::ExactName(w))),
             },
+            Tok::Unique(u) => Ok(Expr::Filter(Filter::Option(QueryOption::Unique(u)))),
             Tok::Term {
                 key,
                 key_span,
@@ -185,6 +195,7 @@ impl Parser {
                 op_span,
                 value,
                 value_span,
+                regex,
             } => {
                 let term = Term {
                     key: &key,
@@ -193,11 +204,147 @@ impl Parser {
                     op_span,
                     value: &value,
                     value_span,
+                    regex,
                 };
                 term.expr()
             }
         }
     }
+}
+
+/// A search keyword, with its aliases resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Name,
+    Text(TextField),
+    Keyword,
+    Watermark,
+    Has,
+    Color(ColorField),
+    Produces,
+    Mana,
+    Devotion,
+    Num(NumField),
+    Year,
+    Date,
+    Rarity,
+    Set,
+    Block,
+    Group,
+    SetType,
+    In,
+    New,
+    CollectorNumber,
+    Format(Legality),
+    Lang,
+    Border,
+    Frame,
+    Stamp,
+    Game,
+    Is,
+    Not,
+    Include,
+    Unique,
+    Display,
+    Order,
+    Prefer,
+    Direction,
+    Cheapest,
+    /// Scryfall Tagger tags (`art:`, `otag:`, …): not in the bulk data.
+    Tagger,
+    /// `cube:`: cube lists aren't in the bulk data.
+    Cube,
+}
+
+/// Keyword (lowercase) → [`Key`].
+fn key(name: &str) -> Option<Key> {
+    use NumField as N;
+    Some(match name {
+        "name" => Key::Name,
+        "t" | "type" => Key::Text(TextField::Type),
+        "o" | "oracle" => Key::Text(TextField::Oracle),
+        "fo" | "fulloracle" => Key::Text(TextField::FullOracle),
+        "ft" | "flavor" => Key::Text(TextField::Flavor),
+        "a" | "artist" => Key::Text(TextField::Artist),
+        "kw" | "keyword" => Key::Keyword,
+        "wm" | "watermark" => Key::Watermark,
+        "has" => Key::Has,
+        "c" | "color" => Key::Color(ColorField::Colors),
+        "id" | "identity" | "ci" => Key::Color(ColorField::Identity),
+        "produces" => Key::Produces,
+        "m" | "mana" => Key::Mana,
+        "devotion" => Key::Devotion,
+        "cmc" | "mv" | "manavalue" => Key::Num(N::Cmc),
+        "pow" | "power" => Key::Num(N::Power),
+        "tou" | "toughness" => Key::Num(N::Toughness),
+        "pt" | "powtou" => Key::Num(N::PowTou),
+        "loy" | "loyalty" => Key::Num(N::Loyalty),
+        "def" | "defense" => Key::Num(N::Defense),
+        "usd" => Key::Num(N::Usd),
+        "eur" => Key::Num(N::Eur),
+        "tix" => Key::Num(N::Tix),
+        "edhrec" | "edhrecrank" => Key::Num(N::EdhrecRank),
+        "artists" => Key::Num(N::Artists),
+        "illustrations" => Key::Num(N::Illustrations),
+        "prints" => Key::Num(N::Prints),
+        "paperprints" => Key::Num(N::PaperPrints),
+        "sets" => Key::Num(N::Sets),
+        "papersets" => Key::Num(N::PaperSets),
+        "year" => Key::Year,
+        "date" => Key::Date,
+        "r" | "rarity" => Key::Rarity,
+        "s" | "e" | "set" | "edition" => Key::Set,
+        "b" | "block" => Key::Block,
+        "g" | "group" => Key::Group,
+        "st" => Key::SetType,
+        "in" => Key::In,
+        "new" => Key::New,
+        "cn" | "number" => Key::CollectorNumber,
+        "f" | "format" | "legal" => Key::Format(Legality::Legal),
+        "banned" => Key::Format(Legality::Banned),
+        "restricted" => Key::Format(Legality::Restricted),
+        "lang" | "language" => Key::Lang,
+        "border" => Key::Border,
+        "frame" => Key::Frame,
+        "stamp" => Key::Stamp,
+        "game" => Key::Game,
+        "is" => Key::Is,
+        "not" => Key::Not,
+        "include" => Key::Include,
+        "unique" => Key::Unique,
+        "display" => Key::Display,
+        "order" | "sort" => Key::Order,
+        "prefer" => Key::Prefer,
+        "direction" => Key::Direction,
+        "cheapest" => Key::Cheapest,
+        "art" | "atag" | "arttag" | "function" | "otag" | "oracletag" => Key::Tagger,
+        "cube" => Key::Cube,
+        _ => return None,
+    })
+}
+
+/// Card stats that can be compared with each other (`pow>tou`).
+fn stat_field(name: &str) -> Option<NumField> {
+    match key(&name.to_ascii_lowercase())? {
+        Key::Num(
+            f @ (NumField::Cmc
+            | NumField::Power
+            | NumField::Toughness
+            | NumField::PowTou
+            | NumField::Loyalty
+            | NumField::Defense),
+        ) => Some(f),
+        _ => None,
+    }
+}
+
+/// Lowercase without spaces, underscores and hyphens: `"Judge_Gift"` →
+/// `"judgegift"`, `"chinese simplified"` → `"chinesesimplified"`.
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 struct Term<'a> {
@@ -207,16 +354,46 @@ struct Term<'a> {
     op_span: Span,
     value: &'a str,
     value_span: Span,
+    regex: bool,
 }
 
 impl Term<'_> {
     fn expr(&self) -> Result<Expr, ParseError> {
+        let Some(key) = key(&self.key.to_ascii_lowercase()) else {
+            return Err(ParseError::at(
+                format!("unknown keyword '{}'", self.key),
+                self.key_span,
+            ));
+        };
+        match key {
+            Key::Tagger => {
+                return Err(ParseError::at(
+                    format!(
+                        "'{}:' searches Scryfall Tagger tags, which aren't part of Scryfall's \
+                         bulk data, so they can't be searched offline",
+                        self.key
+                    ),
+                    self.key_span,
+                ));
+            }
+            Key::Cube => {
+                return Err(ParseError::at(
+                    "'cube:' searches Scryfall's cube lists, which aren't part of Scryfall's \
+                     bulk data, so they can't be searched offline",
+                    self.key_span,
+                ));
+            }
+            _ => {}
+        }
+        if self.regex {
+            return self.regex(key);
+        }
         if self.value.is_empty() {
             return Err(ParseError::at("empty value", self.value_span));
         }
-        let key = self.key.to_ascii_lowercase();
-        let f = match key.as_str() {
-            "name" => {
+        let lower = self.value.to_lowercase();
+        let f = match key {
+            Key::Name => {
                 self.equality_only()?;
                 match text::fold(self.value) {
                     v if v.is_empty() => {
@@ -225,38 +402,86 @@ impl Term<'_> {
                     v => Filter::Name(v),
                 }
             }
-            "t" | "type" => self.text(TextField::Type)?,
-            "o" | "oracle" => self.text(TextField::Oracle)?,
-            "a" | "artist" => self.text(TextField::Artist)?,
-            "kw" | "keyword" => {
+            Key::Text(field) => {
+                self.equality_only()?;
+                Filter::Text {
+                    field,
+                    value: self.value.to_string(),
+                }
+            }
+            Key::Keyword => {
                 self.equality_only()?;
                 Filter::Keyword(self.value.to_string())
             }
-            "c" | "color" => self.color(ColorField::Colors)?,
-            "id" | "identity" | "ci" => self.color(ColorField::Identity)?,
-            "cmc" | "mv" | "manavalue" => self.number(NumField::Cmc)?,
-            "pow" | "power" => self.number(NumField::Power)?,
-            "tou" | "toughness" => self.number(NumField::Toughness)?,
-            "loy" | "loyalty" => self.number(NumField::Loyalty)?,
-            "def" | "defense" => self.number(NumField::Defense)?,
-            "usd" => self.number(NumField::Usd)?,
-            "eur" => self.number(NumField::Eur)?,
-            "tix" => self.number(NumField::Tix)?,
-            "year" => {
+            Key::Watermark => {
+                self.equality_only()?;
+                Filter::Watermark(lower)
+            }
+            Key::Has => {
+                self.equality_only()?;
+                Filter::Has(match squash(self.value).as_str() {
+                    "indicator" | "colorindicator" => HasFlag::Indicator,
+                    "watermark" | "wm" => HasFlag::Watermark,
+                    _ => return Err(self.bad_value("expected has:indicator or has:watermark")),
+                })
+            }
+            Key::Color(field) => self.color(field)?,
+            Key::Produces => self.produces()?,
+            Key::Mana => Filter::Mana {
+                op: self.op,
+                cost: self.mana_cost()?,
+            },
+            Key::Devotion => self.devotion()?,
+            Key::Num(field) => return self.number(field),
+            Key::Year => {
                 let value = self
                     .value
                     .parse::<i32>()
                     .ok()
                     .filter(|y| (0..=9998).contains(y))
-                    .ok_or_else(|| ParseError::at("expected a year like 2020", self.value_span))?;
+                    .ok_or_else(|| self.bad_value("expected a year like 2020"))?;
                 Filter::Year { op: self.op, value }
             }
-            "r" | "rarity" => self.rarity()?,
-            "s" | "set" | "e" | "edition" => {
+            Key::Date => Filter::Date {
+                op: self.op,
+                value: self.date()?,
+            },
+            Key::Rarity => Filter::Rarity {
+                op: self.op,
+                value: self.rarity()?,
+            },
+            Key::Set => Filter::Set(self.set_code()?),
+            Key::Block => Filter::Block(self.set_code()?),
+            Key::Group => Filter::Group(self.set_code()?),
+            Key::SetType => {
                 self.equality_only()?;
-                Filter::Set(self.value.to_lowercase())
+                Filter::SetType(set_type(self.value).ok_or_else(|| {
+                    self.bad_value(format!(
+                        "unknown set type '{}'; expected one of: {}",
+                        self.value,
+                        SET_TYPES.join(", ")
+                    ))
+                })?)
             }
-            "cn" | "number" => {
+            Key::In => Filter::In(self.in_value()?),
+            Key::New => {
+                self.equality_only()?;
+                Filter::New(match lower.as_str() {
+                    "rarity" => NewField::Rarity,
+                    "art" => NewField::Art,
+                    "artist" => NewField::Artist,
+                    "flavor" => NewField::Flavor,
+                    "frame" => NewField::Frame,
+                    "language" | "lang" => NewField::Language,
+                    _ => {
+                        return Err(self.bad_value(
+                            "expected new:rarity, new:art, new:artist, new:flavor, new:frame \
+                             or new:language",
+                        ));
+                    }
+                })
+            }
+            Key::CollectorNumber => {
                 if !matches!(self.op, Op::Colon | Op::Eq | Op::Ne)
                     && self.value.parse::<i64>().is_err()
                 {
@@ -270,33 +495,136 @@ impl Term<'_> {
                     value: self.value.to_string(),
                 }
             }
-            "lang" | "language" => {
+            Key::Format(legality) => self.format(legality)?,
+            Key::Lang => {
                 self.equality_only()?;
-                Filter::Lang(self.value.to_lowercase())
+                if lower == "any" {
+                    Filter::Lang(LangValue::Any)
+                } else {
+                    Filter::Lang(LangValue::Code(
+                        language(self.value)
+                            .ok_or_else(|| {
+                                self.bad_value(format!("unknown language '{}'", self.value))
+                            })?
+                            .to_string(),
+                    ))
+                }
             }
-            "f" | "format" | "legal" => self.format(Legality::Legal)?,
-            "banned" => self.format(Legality::Banned)?,
-            "restricted" => self.format(Legality::Restricted)?,
-            "is" => Filter::Is(self.is_flag()?),
-            "not" => {
+            Key::Border => {
+                self.equality_only()?;
+                match lower.as_str() {
+                    "black" | "white" | "silver" | "borderless" | "gold" | "yellow" => {
+                        Filter::Border(lower)
+                    }
+                    _ => {
+                        return Err(self.bad_value(
+                            "expected border:black, white, silver, borderless, gold or yellow",
+                        ));
+                    }
+                }
+            }
+            Key::Frame => {
+                self.equality_only()?;
+                let squashed = squash(self.value);
+                Filter::Frame(match squashed.as_str() {
+                    "1993" | "1997" | "2003" | "2015" | "future" => FrameValue::Edition(squashed),
+                    v if FRAME_EFFECTS.contains(&v) => FrameValue::Effect(squashed),
+                    _ => {
+                        return Err(self.bad_value(format!(
+                            "unknown frame '{}'; expected 1993, 1997, 2003, 2015, future or a \
+                             frame effect like legendary, showcase, extendedart",
+                            self.value
+                        )));
+                    }
+                })
+            }
+            Key::Stamp => {
+                self.equality_only()?;
+                match lower.as_str() {
+                    "oval" | "acorn" | "triangle" | "arena" | "circle" | "heart" => {
+                        Filter::Stamp(lower)
+                    }
+                    _ => {
+                        return Err(self.bad_value(
+                            "expected stamp:oval, acorn, triangle, arena, circle or heart",
+                        ));
+                    }
+                }
+            }
+            Key::Game => {
+                self.equality_only()?;
+                Filter::Game(
+                    game(&lower)
+                        .ok_or_else(|| self.bad_value("expected game:paper, mtgo or arena"))?,
+                )
+            }
+            Key::Is => Filter::Is(self.is_flag()?),
+            Key::Not => {
                 let flag = Expr::Filter(Filter::Is(self.is_flag()?));
                 return Ok(Expr::Not(Box::new(flag)));
             }
-            "include" => {
+            Key::Include => {
                 self.equality_only()?;
-                if !self.value.eq_ignore_ascii_case("extras") {
-                    return Err(ParseError::at("expected include:extras", self.value_span));
+                if lower != "extras" {
+                    return Err(self.bad_value("expected include:extras"));
                 }
                 Filter::IncludeExtras
             }
-            _ => {
-                return Err(ParseError::at(
-                    format!("unknown keyword '{}'", self.key),
-                    self.key_span,
-                ));
-            }
+            Key::Unique => Filter::Option(QueryOption::Unique(self.option(
+                &lower,
+                "unique:cards, unique:prints or unique:art",
+                |v| match v {
+                    "cards" => Some(Unique::Cards),
+                    "prints" => Some(Unique::Prints),
+                    "art" => Some(Unique::Art),
+                    _ => None,
+                },
+            )?)),
+            Key::Display => Filter::Option(QueryOption::Display(self.option(
+                &lower,
+                "display:grid, checklist, full or text",
+                |v| match v {
+                    "grid" => Some(DisplayMode::Grid),
+                    "checklist" => Some(DisplayMode::Checklist),
+                    "full" => Some(DisplayMode::Full),
+                    "text" => Some(DisplayMode::Text),
+                    _ => None,
+                },
+            )?)),
+            Key::Order => Filter::Option(QueryOption::Order(self.option(
+                &lower,
+                "order:artist, cmc, power, toughness, set, name, usd, tix, eur, rarity, color, \
+                 released, spoiled, edhrec, penny, review or imageupdated",
+                order_key,
+            )?)),
+            Key::Prefer => Filter::Option(QueryOption::Prefer(self.option(
+                &lower,
+                "prefer:oldest, newest, usd-low, usd-high, eur-low, eur-high, tix-low, \
+                 tix-high, promo, default, atypical, universesbeyond (ub) or \
+                 notuniversesbeyond (notub)",
+                prefer,
+            )?)),
+            Key::Direction => Filter::Option(QueryOption::Direction(self.option(
+                &lower,
+                "direction:asc or direction:desc",
+                |v| match v {
+                    "asc" | "ascending" => Some(Direction::Asc),
+                    "desc" | "descending" => Some(Direction::Desc),
+                    _ => None,
+                },
+            )?)),
+            Key::Cheapest => Filter::Option(QueryOption::Cheapest(self.option(
+                &lower,
+                "cheapest:usd, cheapest:eur or cheapest:tix",
+                currency,
+            )?)),
+            Key::Tagger | Key::Cube => unreachable!("handled above"),
         };
         Ok(Expr::Filter(f))
+    }
+
+    fn bad_value(&self, message: impl Into<String>) -> ParseError {
+        ParseError::at(message, self.value_span)
     }
 
     fn equality_only(&self) -> Result<(), ParseError> {
@@ -314,31 +642,80 @@ impl Term<'_> {
         }
     }
 
-    fn text(&self, field: TextField) -> Result<Filter, ParseError> {
+    fn regex(&self, key: Key) -> Result<Expr, ParseError> {
+        let field = match key {
+            Key::Name => RegexField::Name,
+            Key::Text(TextField::Type) => RegexField::Type,
+            Key::Text(TextField::Oracle) => RegexField::Oracle,
+            Key::Text(TextField::FullOracle) => RegexField::FullOracle,
+            Key::Text(TextField::Flavor) => RegexField::Flavor,
+            _ => {
+                return Err(self.bad_value(format!(
+                    "'{}:' doesn't support regular expressions; only name:, t:, o:, fo: and \
+                     ft: do (use quotes for a phrase)",
+                    self.key
+                )));
+            }
+        };
         self.equality_only()?;
-        Ok(Filter::Text {
+        super::regex::build(self.value, None).map_err(|e| self.bad_value(e))?;
+        Ok(Expr::Filter(Filter::Regex {
             field,
-            value: self.value.to_string(),
-        })
+            pattern: self.value.to_string(),
+        }))
     }
 
-    fn number(&self, field: NumField) -> Result<Filter, ParseError> {
-        let value = self
-            .value
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| ParseError::at("expected a number", self.value_span))?;
-        Ok(Filter::Number {
-            field,
-            op: self.op,
-            value,
-        })
+    fn number(&self, field: NumField) -> Result<Expr, ParseError> {
+        if field == NumField::Cmc {
+            let even = match self.value.to_ascii_lowercase().as_str() {
+                "even" => Some(true),
+                "odd" => Some(false),
+                _ => None,
+            };
+            if let Some(even) = even {
+                let f = Expr::Filter(Filter::ManaValueEven(even));
+                return match self.op {
+                    Op::Colon | Op::Eq => Ok(f),
+                    Op::Ne => Ok(Expr::Not(Box::new(f))),
+                    op => Err(ParseError::at(
+                        format!("'{}' can't be compared with '{}'", self.value, op.as_str()),
+                        self.op_span,
+                    )),
+                };
+            }
+        }
+        if let Ok(value) = self.value.parse::<f64>() {
+            if !value.is_finite() {
+                return Err(self.bad_value("expected a number"));
+            }
+            return Ok(Expr::Filter(Filter::Number {
+                field,
+                op: self.op,
+                value,
+            }));
+        }
+        let left_is_stat = stat_field(self.key).is_some();
+        match stat_field(self.value) {
+            Some(right) if left_is_stat => Ok(Expr::Filter(Filter::CompareFields {
+                left: field,
+                op: self.op,
+                right,
+            })),
+            _ if left_is_stat => {
+                Err(self
+                    .bad_value("expected a number or another field (mv, pow, tou, pt, loy, def)"))
+            }
+            _ => Err(self.bad_value("expected a number")),
+        }
     }
 
     fn color(&self, field: ColorField) -> Result<Filter, ParseError> {
         let value = parse_color(self.value).ok_or_else(|| {
-            ParseError::at(format!("unknown color '{}'", self.value), self.value_span)
+            self.bad_value(format!(
+                "unknown color '{}': use color letters (wubrg), names (blue, azorius, \
+                 esper, …), c (colorless), m (multicolor) or a number",
+                self.value
+            ))
         })?;
         if value == ColorValue::Multicolor
             && !matches!(self.op, Op::Colon | Op::Eq | Op::Ne | Op::Ge)
@@ -355,28 +732,128 @@ impl Term<'_> {
         })
     }
 
-    fn rarity(&self) -> Result<Filter, ParseError> {
-        let value = match self.value.to_ascii_lowercase().as_str() {
-            "c" | "common" => Rarity::Common,
-            "u" | "uncommon" => Rarity::Uncommon,
-            "r" | "rare" => Rarity::Rare,
-            "m" | "mythic" => Rarity::Mythic,
-            "s" | "special" => Rarity::Special,
-            "b" | "bonus" => Rarity::Bonus,
-            _ => {
-                return Err(ParseError::at(
-                    format!("unknown rarity '{}'", self.value),
-                    self.value_span,
-                ));
+    /// `produces:` — like colors, but `c` is colorless mana (`{C}`).
+    fn produces(&self) -> Result<Filter, ParseError> {
+        let lower = self.value.to_lowercase();
+        let mask = match lower.as_str() {
+            "c" | "colorless" => Some(color::C),
+            v if v.chars().all(|c| "wubrgc".contains(c)) => Some(v.chars().fold(0, |m, c| {
+                m | if c == 'c' {
+                    color::C
+                } else {
+                    color::from_letters([c.to_string().as_str()])
+                }
+            })),
+            _ => match parse_color(&lower) {
+                Some(ColorValue::Mask(m)) if !lower.chars().all(|c| c.is_ascii_digit()) => Some(m),
+                _ => None,
+            },
+        };
+        let mask = mask.ok_or_else(|| {
+            self.bad_value(format!(
+                "unknown mana '{}': use color letters, with c for colorless (produces:wuc)",
+                self.value
+            ))
+        })?;
+        Ok(Filter::Produces {
+            op: self.op,
+            value: ColorValue::Mask(mask),
+        })
+    }
+
+    fn mana_cost(&self) -> Result<ManaQuery, ParseError> {
+        crate::mana::ManaCost::parse_query(self.value).map_err(|e| self.bad_value(e))
+    }
+
+    fn devotion(&self) -> Result<Filter, ParseError> {
+        let cost = self.mana_cost()?;
+        let devotional = |s: &str| {
+            let parts: Vec<&str> = s.split('/').collect();
+            let color = |p: &str| matches!(p, "W" | "U" | "B" | "R" | "G");
+            match parts.as_slice() {
+                [c] => color(c),
+                [a, b] => color(a) && color(b),
+                _ => false,
             }
         };
+        if cost.generic > 0 || !cost.symbols.keys().all(|s| devotional(s)) {
+            return Err(self.bad_value(
+                "devotion counts colored mana symbols: use one color ({R}{R}, rr) or a \
+                 two-color hybrid ({u/b}{u/b})",
+            ));
+        }
+        Ok(Filter::Devotion { op: self.op, cost })
+    }
+
+    fn date(&self) -> Result<DateValue, ParseError> {
+        let v = self.value.to_ascii_lowercase();
+        if v == "now" || v == "today" {
+            return Ok(DateValue::Today);
+        }
+        let b = v.as_bytes();
+        let is_date = b.len() == 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit());
+        if is_date {
+            let month: u32 = v[5..7].parse().unwrap_or(0);
+            let day: u32 = v[8..10].parse().unwrap_or(0);
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                return Err(self.bad_value(format!("invalid date '{}'", self.value)));
+            }
+            return Ok(DateValue::Date(v));
+        }
+        if !v.is_empty()
+            && v.len() <= 8
+            && v.chars().all(|c| c.is_ascii_alphanumeric())
+            && !v.chars().all(|c| c.is_ascii_digit())
+        {
+            return Ok(DateValue::Set(v));
+        }
+        Err(self.bad_value("expected a date like 2015-08-18, a set code (date>ori) or now/today"))
+    }
+
+    fn rarity(&self) -> Result<Rarity, ParseError> {
+        let value = rarity(&self.value.to_ascii_lowercase(), true).ok_or_else(|| {
+            self.bad_value(format!(
+                "unknown rarity '{}': expected common, uncommon, rare, mythic, special or bonus",
+                self.value
+            ))
+        })?;
         if value.rank().is_none() && !matches!(self.op, Op::Colon | Op::Eq | Op::Ne) {
             return Err(ParseError::at(
                 format!("'{}' can only be compared with ':' or '!='", value.as_str()),
                 self.op_span,
             ));
         }
-        Ok(Filter::Rarity { op: self.op, value })
+        Ok(value)
+    }
+
+    fn set_code(&self) -> Result<String, ParseError> {
+        self.equality_only()?;
+        let v = self.value.to_lowercase();
+        if v.chars().all(|c| c.is_ascii_alphanumeric()) {
+            Ok(v)
+        } else {
+            Err(self.bad_value(format!("'{}' isn't a set code", self.value)))
+        }
+    }
+
+    /// `in:` — rarity, game, language, set type, else a set code. See
+    /// [`in_value`].
+    fn in_value(&self) -> Result<InValue, ParseError> {
+        self.equality_only()?;
+        if squash(self.value) == "booster" {
+            return Ok(InValue::Booster);
+        }
+        in_value(self.value).ok_or_else(|| {
+            self.bad_value(format!(
+                "'{}' isn't a set code, rarity, game, language or set type",
+                self.value
+            ))
+        })
     }
 
     fn format(&self, legality: Legality) -> Result<Filter, ParseError> {
@@ -392,33 +869,472 @@ impl Term<'_> {
         Ok(Filter::Format { legality, format })
     }
 
-    fn is_flag(&self) -> Result<IsFlag, ParseError> {
+    fn option<T>(
+        &self,
+        lower: &str,
+        expected: &str,
+        lookup: impl Fn(&str) -> Option<T>,
+    ) -> Result<T, ParseError> {
         self.equality_only()?;
-        Ok(match self.value.to_ascii_lowercase().as_str() {
-            "dfc" | "doublefaced" => IsFlag::Dfc,
-            "mdfc" => IsFlag::Mdfc,
-            "tdfc" | "transform" => IsFlag::Transform,
-            "meld" => IsFlag::Meld,
-            "split" => IsFlag::Split,
-            "flip" => IsFlag::Flip,
-            "adventure" => IsFlag::Adventure,
-            "commander" => IsFlag::Commander,
-            "digital" => IsFlag::Digital,
-            "permanent" => IsFlag::Permanent,
-            "vanilla" => IsFlag::Vanilla,
-            _ => {
-                return Err(ParseError::at(
-                    format!("unsupported '{}:' value '{}'", self.key, self.value),
-                    self.value_span,
-                ));
-            }
+        lookup(lower).ok_or_else(|| {
+            self.bad_value(format!(
+                "unknown '{}:' value '{}'; expected {expected}",
+                self.key, self.value
+            ))
         })
     }
+
+    fn is_flag(&self) -> Result<IsFlag, ParseError> {
+        self.equality_only()?;
+        is_flag(self.value).ok_or_else(|| {
+            self.bad_value(format!(
+                "unknown '{}:' value '{}'",
+                self.key.to_ascii_lowercase(),
+                self.value
+            ))
+        })
+    }
+}
+
+fn rarity(v: &str, letters: bool) -> Option<Rarity> {
+    Some(match v {
+        "common" => Rarity::Common,
+        "uncommon" => Rarity::Uncommon,
+        "rare" => Rarity::Rare,
+        "mythic" | "mythicrare" => Rarity::Mythic,
+        "special" => Rarity::Special,
+        "bonus" => Rarity::Bonus,
+        "c" if letters => Rarity::Common,
+        "u" if letters => Rarity::Uncommon,
+        "r" if letters => Rarity::Rare,
+        "m" if letters => Rarity::Mythic,
+        "s" if letters => Rarity::Special,
+        "b" if letters => Rarity::Bonus,
+        _ => return None,
+    })
+}
+
+fn game(v: &str) -> Option<Game> {
+    match v {
+        "paper" => Some(Game::Paper),
+        "mtgo" => Some(Game::Mtgo),
+        "arena" => Some(Game::Arena),
+        _ => None,
+    }
+}
+
+fn currency(v: &str) -> Option<Currency> {
+    match v {
+        "usd" => Some(Currency::Usd),
+        "eur" => Some(Currency::Eur),
+        "tix" => Some(Currency::Tix),
+        _ => None,
+    }
+}
+
+fn order_key(v: &str) -> Option<OrderKey> {
+    use OrderKey as O;
+    Some(match v {
+        "artist" => O::Artist,
+        "cmc" | "mv" | "manavalue" => O::Cmc,
+        "power" | "pow" => O::Power,
+        "toughness" | "tou" => O::Toughness,
+        "set" => O::Set,
+        "name" => O::Name,
+        "usd" => O::Usd,
+        "tix" => O::Tix,
+        "eur" => O::Eur,
+        "rarity" => O::Rarity,
+        "color" => O::Color,
+        "released" => O::Released,
+        "spoiled" => O::Spoiled,
+        "edhrec" => O::Edhrec,
+        "penny" => O::Penny,
+        "review" => O::Review,
+        "imageupdated" => O::ImageUpdated,
+        _ => return None,
+    })
+}
+
+fn prefer(v: &str) -> Option<Prefer> {
+    Some(match v {
+        "oldest" => Prefer::Oldest,
+        "newest" => Prefer::Newest,
+        "promo" => Prefer::Promo,
+        "default" => Prefer::Default,
+        "atypical" => Prefer::Atypical,
+        "universesbeyond" | "ub" => Prefer::UniversesBeyond,
+        "notuniversesbeyond" | "notub" => Prefer::NotUniversesBeyond,
+        _ => {
+            let (cur, dir) = v.split_once('-')?;
+            let cur = currency(cur)?;
+            match dir {
+                "low" => Prefer::PriceLow(cur),
+                "high" => Prefer::PriceHigh(cur),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// Scryfall set types, as stored in `set_type`.
+const SET_TYPES: &[&str] = &[
+    "core",
+    "expansion",
+    "masters",
+    "alchemy",
+    "masterpiece",
+    "arsenal",
+    "from_the_vault",
+    "spellbook",
+    "premium_deck",
+    "duel_deck",
+    "draft_innovation",
+    "treasure_chest",
+    "commander",
+    "planechase",
+    "archenemy",
+    "vanguard",
+    "funny",
+    "starter",
+    "box",
+    "promo",
+    "token",
+    "memorabilia",
+    "minigame",
+    "eternal",
+];
+
+/// A set type, with or without underscores (`draftinnovation` →
+/// `draft_innovation`).
+fn set_type(v: &str) -> Option<String> {
+    let squashed = squash(v);
+    SET_TYPES
+        .iter()
+        .find(|t| squash(t) == squashed)
+        .map(|t| t.to_string())
+}
+
+/// Scryfall language codes and the names (squashed, see [`squash`]) and
+/// alternative codes that stand for them.
+const LANGUAGES: &[(&str, &[&str])] = &[
+    ("en", &["english"]),
+    ("es", &["spanish", "espanol", "español"]),
+    ("fr", &["french", "francais", "français"]),
+    ("de", &["german", "deutsch"]),
+    ("it", &["italian", "italiano"]),
+    (
+        "pt",
+        &["portuguese", "brazilianportuguese", "portuguesebrazil"],
+    ),
+    ("ja", &["japanese", "jp"]),
+    ("ko", &["korean", "kr"]),
+    ("ru", &["russian"]),
+    (
+        "zhs",
+        &[
+            "chinesesimplified",
+            "simplifiedchinese",
+            "chinese",
+            "cs",
+            "zhhans",
+        ],
+    ),
+    (
+        "zht",
+        &["chinesetraditional", "traditionalchinese", "ct", "zhhant"],
+    ),
+    ("he", &["hebrew"]),
+    ("la", &["latin"]),
+    ("grc", &["ancientgreek", "greek"]),
+    ("ar", &["arabic"]),
+    ("sa", &["sanskrit"]),
+    ("ph", &["phyrexian"]),
+    ("qya", &["quenya"]),
+];
+
+/// Language code for a code or name (`ja`, `Japanese`, `chinese simplified`).
+fn language(v: &str) -> Option<&'static str> {
+    let squashed = squash(v);
+    LANGUAGES
+        .iter()
+        .find(|(code, names)| *code == squashed || names.contains(&squashed.as_str()))
+        .map(|(code, _)| *code)
+}
+
+/// `in:` values are told apart in this order: rarity names (`in:rare`, full
+/// words only), games (`paper`, `mtgo`, `arena`), language codes and names
+/// (`in:ru`, `in:japanese`), set types (`in:core`, `in:draftinnovation`),
+/// and anything else alphanumeric is a set code (`in:m15`, `in:lea`).
+fn in_value(v: &str) -> Option<InValue> {
+    let lower = v.to_lowercase();
+    if let Some(r) = rarity(&lower, false) {
+        return Some(InValue::Rarity(r));
+    }
+    if let Some(g) = game(&lower) {
+        return Some(InValue::Game(g));
+    }
+    if let Some(code) = language(&lower) {
+        return Some(InValue::Lang(code.to_string()));
+    }
+    if let Some(t) = set_type(&lower) {
+        return Some(InValue::SetType(t));
+    }
+    (!lower.is_empty() && lower.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then_some(InValue::Set(lower))
+}
+
+/// Every `promo_types` value in the catalog (Scryfall's own spelling, which
+/// has no underscores).
+const PROMO_TYPES: &[&str] = &[
+    "alchemy",
+    "arenaleague",
+    "beginnerbox",
+    "boosterfun",
+    "boxtopper",
+    "brawldeck",
+    "bringafriend",
+    "bundle",
+    "buyabox",
+    "chocobotrackfoil",
+    "commanderparty",
+    "commanderpromo",
+    "concept",
+    "confettifoil",
+    "convention",
+    "cosmicfoil",
+    "datestamped",
+    "dazzlefoil",
+    "dossier",
+    "doubleexposure",
+    "doublerainbow",
+    "draculaseries",
+    "draftweekend",
+    "dragonscalefoil",
+    "duels",
+    "embossed",
+    "event",
+    "facetfoil",
+    "ffi",
+    "ffii",
+    "ffiii",
+    "ffiv",
+    "ffix",
+    "ffv",
+    "ffvi",
+    "ffvii",
+    "ffviii",
+    "ffx",
+    "ffxi",
+    "ffxii",
+    "ffxiii",
+    "ffxiv",
+    "ffxv",
+    "ffxvi",
+    "firstplacefoil",
+    "fnm",
+    "fracturefoil",
+    "galaxyfoil",
+    "gameday",
+    "giftbox",
+    "gilded",
+    "gleaminggold",
+    "glossy",
+    "godzillaseries",
+    "halofoil",
+    "headliner",
+    "imagine",
+    "instore",
+    "intropack",
+    "invisibleink",
+    "japanshowcase",
+    "jpwalker",
+    "judgegift",
+    "league",
+    "magnified",
+    "manafoil",
+    "mediainsert",
+    "metal",
+    "moonlitland",
+    "neonink",
+    "oilslick",
+    "openhouse",
+    "planeswalkerdeck",
+    "plastic",
+    "playerrewards",
+    "playpromo",
+    "playtest",
+    "portrait",
+    "poster",
+    "premiereshop",
+    "prerelease",
+    "promopack",
+    "rainbowfoil",
+    "raisedfoil",
+    "ravnicacity",
+    "release",
+    "resale",
+    "ripplefoil",
+    "schinesealtart",
+    "scroll",
+    "serialized",
+    "setextension",
+    "setpromo",
+    "silverfoil",
+    "silverscroll",
+    "singularityfoil",
+    "sldbonus",
+    "sourcematerial",
+    "stamped",
+    "standardshowdown",
+    "startercollection",
+    "starterdeck",
+    "stepandcompleat",
+    "storechampionship",
+    "surgefoil",
+    "textured",
+    "themepack",
+    "thick",
+    "tourney",
+    "universesbeyond",
+    "upsidedown",
+    "upsidedownback",
+    "vault",
+    "wizardsplaynetwork",
+];
+
+/// Every `frame_effects` value in the catalog.
+const FRAME_EFFECTS: &[&str] = &[
+    "colorshifted",
+    "companion",
+    "compasslanddfc",
+    "convertdfc",
+    "devoid",
+    "draft",
+    "enchantment",
+    "etched",
+    "extendedart",
+    "fandfc",
+    "fullart",
+    "inverted",
+    "legendary",
+    "lesson",
+    "miracle",
+    "mooneldrazidfc",
+    "originpwdfc",
+    "shatteredglass",
+    "showcase",
+    "snow",
+    "spree",
+    "sunmoondfc",
+    "surgefoil",
+    "tombstone",
+    "translucent",
+    "upsidedowndfc",
+    "waxingandwaningmoondfc",
+];
+
+/// `is:` / `not:` value → flag. Named flags win over promo types and frame
+/// effects with the same name (`alchemy`, `glossy`, `universesbeyond`,
+/// `etched`, `fullart`, `companion`); then promo types (so `surgefoil`, both a
+/// promo type and a frame effect, is a promo type); then frame effects.
+/// Underscores, hyphens and spaces are ignored (`is:judge_gift`).
+fn is_flag(v: &str) -> Option<IsFlag> {
+    use IsFlag as I;
+    use LandCycle as L;
+    let v = squash(v);
+    Some(match v.as_str() {
+        // Multi-faced.
+        "dfc" | "doublefaced" => I::Dfc,
+        "mdfc" => I::Mdfc,
+        "tdfc" | "transform" => I::Transform,
+        "meld" => I::Meld,
+        "meldpart" => I::MeldPart,
+        "meldresult" => I::MeldResult,
+        "split" => I::Split,
+        "flip" => I::Flip,
+        "adventure" => I::Adventure,
+        "leveler" => I::Leveler,
+        // Spells, permanents, effects.
+        "spell" => I::Spell,
+        "permanent" => I::Permanent,
+        "historic" => I::Historic,
+        "party" => I::Party,
+        "outlaw" => I::Outlaw,
+        "modal" => I::Modal,
+        "vanilla" => I::Vanilla,
+        "frenchvanilla" => I::FrenchVanilla,
+        "bear" => I::Bear,
+        "manland" | "creatureland" => I::Manland,
+        "hybrid" => I::Hybrid,
+        "phyrexian" => I::Phyrexian,
+        "funny" => I::Funny,
+        // Formats and commanders.
+        "commander" => I::Commander,
+        "brawler" => I::Brawler,
+        "companion" => I::Companion,
+        "duelcommander" => I::DuelCommander,
+        "oathbreaker" => I::Oathbreaker,
+        "partner" => I::Partner,
+        "gamechanger" => I::GameChanger,
+        "reserved" => I::Reserved,
+        // Printing.
+        "full" | "fullart" => I::FullArt,
+        "foil" => I::Foil,
+        "nonfoil" => I::NonFoil,
+        "etched" => I::Etched,
+        "glossy" => I::Glossy,
+        "hires" => I::Hires,
+        "universesbeyond" | "ub" => I::UniversesBeyond,
+        "default" => I::Default,
+        "atypical" => I::Atypical,
+        "new" => I::NewFrame,
+        "old" => I::OldFrame,
+        "masterpiece" => I::Masterpiece,
+        // Games, promos.
+        "digital" => I::Digital,
+        "alchemy" => I::Alchemy,
+        "promo" => I::Promo,
+        "spotlight" => I::Spotlight,
+        "scryfallpreview" => I::ScryfallPreview,
+        "booster" => I::Booster,
+        // Reprints.
+        "reprint" => I::Reprint,
+        "unique" => I::Unique,
+        // Lands.
+        "bikeland" | "cycleland" | "bicycleland" => I::Land(L::Bikeland),
+        "bondland" | "crowdland" | "bbdland" | "battlebondland" => I::Land(L::Bondland),
+        "bounceland" | "karoo" => I::Land(L::Bounceland),
+        "canopyland" | "canland" => I::Land(L::Canopyland),
+        "checkland" => I::Land(L::Checkland),
+        "dual" => I::Land(L::Dual),
+        "fastland" => I::Land(L::Fastland),
+        "fetchland" => I::Land(L::Fetchland),
+        "filterland" => I::Land(L::Filterland),
+        "gainland" => I::Land(L::Gainland),
+        "painland" => I::Land(L::Painland),
+        "pathway" => I::Land(L::Pathway),
+        "scryland" => I::Land(L::Scryland),
+        "surveilland" => I::Land(L::Surveilland),
+        "shadowland" | "snarl" => I::Land(L::Shadowland),
+        "shockland" => I::Land(L::Shockland),
+        "slowland" => I::Land(L::Slowland),
+        "storageland" => I::Land(L::Storageland),
+        "tangoland" | "battleland" => I::Land(L::Tangoland),
+        "tricycleland" | "trikeland" | "triome" => I::Land(L::Triome),
+        "triland" => I::Land(L::Triland),
+        v if PROMO_TYPES.contains(&v) => I::PromoType(v.to_string()),
+        v if FRAME_EFFECTS.contains(&v) => I::FrameEffect(v.to_string()),
+        _ => return None,
+    })
 }
 
 fn parse_color(value: &str) -> Option<ColorValue> {
     use color::{B, G, R, U, W};
     let lower = value.to_ascii_lowercase();
+    if !lower.is_empty() && lower.chars().all(|c| c.is_ascii_digit()) {
+        return lower.parse().ok().map(ColorValue::Count);
+    }
     let mask = match lower.as_str() {
         "c" | "colorless" => 0,
         "m" | "multicolor" | "multicolored" => return Some(ColorValue::Multicolor),
@@ -456,6 +1372,12 @@ fn parse_color(value: &str) -> Option<ColorValue> {
         "witherbloom" => B | G,
         "lorehold" => R | W,
         "quandrix" => G | U,
+        // Four-color nicknames (named for the missing color's opposite).
+        "chaos" => U | B | R | G,
+        "aggression" => B | R | G | W,
+        "altruism" => R | G | W | U,
+        "growth" => G | W | U | B,
+        "artifice" => W | U | B | R,
         letters => {
             let mut mask = 0;
             for ch in letters.chars() {

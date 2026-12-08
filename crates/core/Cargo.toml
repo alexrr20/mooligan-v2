@@ -13,3 +13,4 @@ thiserror.workspace = true
 ureq.workspace = true
 flate2.workspace = true
 unicode-normalization.workspace = true
+fancy-regex.workspace = true

@@ -1,6 +1,6 @@
 //! Splits a query into tokens with byte spans.
 
-use super::ast::Op;
+use super::ast::{Op, Unique};
 use super::parser::ParseError;
 
 /// Byte range in the query string.
@@ -34,9 +34,16 @@ pub(crate) enum Tok {
         key_span: Span,
         op: Op,
         op_span: Span,
+        /// For a `/regex/` value: the pattern between the slashes, with `\/`
+        /// unescaped to `/` (other escapes kept as written).
         value: String,
+        /// Includes the quotes or slashes.
         value_span: Span,
+        /// The value was written as `/regex/`.
+        regex: bool,
     },
+    /// `++` (`unique:prints`) or `@@` (`unique:art`).
+    Unique(Unique),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +84,15 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
                 Tok::Exact(value)
             }
             '"' => Tok::Word(lx.quoted()?.0),
+            '+' | '@' if lx.peek_at(1) == Some(c) && lx.delimiter_at(2) => {
+                lx.bump();
+                lx.bump();
+                Tok::Unique(if c == '+' {
+                    Unique::Prints
+                } else {
+                    Unique::Art
+                })
+            }
             _ => lx.word_or_term()?,
         };
         out.push(Token {
@@ -117,6 +133,53 @@ impl Lexer<'_> {
     fn at_delimiter(&self) -> bool {
         self.peek()
             .is_none_or(|c| c.is_whitespace() || c == '(' || c == ')')
+    }
+
+    /// Whether the char `n` chars ahead is a delimiter (or the end).
+    fn delimiter_at(&self, n: usize) -> bool {
+        self.peek_at(n)
+            .is_none_or(|c| c.is_whitespace() || c == '(' || c == ')')
+    }
+
+    /// A `/regex/` starting at the current `/`. `\/` becomes `/`; other
+    /// backslash escapes are kept as written (so `\\/` is an escaped
+    /// backslash followed by the closing slash).
+    fn regex(&mut self) -> Result<(String, Span), ParseError> {
+        let start = self.pos;
+        self.bump();
+        let mut text = String::new();
+        loop {
+            match self.bump() {
+                None => {
+                    return Err(ParseError::new(
+                        "unterminated regular expression: add a closing '/' (write '\\/' for a literal slash)",
+                        start,
+                        self.src.len() - start,
+                    ));
+                }
+                Some('/') => break,
+                Some('\\') => match self.bump() {
+                    Some('/') => text.push('/'),
+                    Some(c) => {
+                        text.push('\\');
+                        text.push(c);
+                    }
+                    None => text.push('\\'),
+                },
+                Some(c) => text.push(c),
+            }
+        }
+        let span = Span::new(start, self.pos);
+        if !self.at_delimiter() {
+            let flags_start = self.pos;
+            self.bare();
+            return Err(ParseError::new(
+                "regular expressions can't have flags or trailing text after the closing '/' (they're always case-insensitive)",
+                flags_start,
+                self.pos - flags_start,
+            ));
+        }
+        Ok((text, span))
     }
 
     /// A quoted string starting at the current `"`. Supports `\"` and `\\`.
@@ -203,7 +266,8 @@ impl Lexer<'_> {
                         0,
                     ));
                 }
-                let (value, value_span) = self.value()?;
+                let regex = self.peek() == Some('/');
+                let (value, value_span) = if regex { self.regex()? } else { self.value()? };
                 return Ok(Tok::Term {
                     key: key.to_string(),
                     key_span: Span::new(start, key_end),
@@ -211,6 +275,7 @@ impl Lexer<'_> {
                     op_span,
                     value,
                     value_span,
+                    regex,
                 });
             }
         }
@@ -248,6 +313,7 @@ mod tests {
                     op_span: Span::new(7, 8),
                     value: "legendary creature".into(),
                     value_span: Span::new(8, 28),
+                    regex: false,
                 },
                 Tok::LParen,
                 Tok::Word("a".into()),
@@ -302,5 +368,70 @@ mod tests {
                 Tok::Word("hans,".into())
             ]
         );
+    }
+
+    #[test]
+    fn regex_values() {
+        let one = |q: &str| match tokenize(q).unwrap().remove(0).tok {
+            Tok::Term {
+                value,
+                value_span,
+                regex,
+                ..
+            } => (value, value_span, regex),
+            t => panic!("{q}: {t:?}"),
+        };
+        assert_eq!(
+            one(r"o:/^{T}:/"),
+            (r"^{T}:".to_string(), Span::new(2, 9), true)
+        );
+        // Spaces and parentheses are part of the pattern.
+        assert_eq!(
+            one(r"o:/artifact (\w* )?token/").0,
+            r"artifact (\w* )?token"
+        );
+        // `\/` is unescaped, other escapes kept, `\\` before the closing slash.
+        assert_eq!(one(r"o:/1\/1 \b\\/").0, r"1/1 \b\\");
+        assert!(!one(r#"o:"/a/""#).2);
+        assert_eq!(
+            toks(r"(name:/a b/)"),
+            vec![
+                Tok::LParen,
+                Tok::Term {
+                    key: "name".into(),
+                    key_span: Span::new(1, 5),
+                    op: Op::Colon,
+                    op_span: Span::new(5, 6),
+                    value: "a b".into(),
+                    value_span: Span::new(6, 11),
+                    regex: true,
+                },
+                Tok::RParen,
+            ]
+        );
+    }
+
+    #[test]
+    fn regex_errors() {
+        let e = tokenize(r"t:elf o:/abc\/").unwrap_err();
+        assert_eq!((e.offset, e.len), (8, 6), "{e}");
+        let e = tokenize(r"o:/tap/gi").unwrap_err();
+        assert_eq!((e.offset, e.len), (7, 2), "{e}");
+    }
+
+    #[test]
+    fn unique_shortcuts() {
+        assert_eq!(
+            toks("bolt ++ @@"),
+            vec![
+                Tok::Word("bolt".into()),
+                Tok::Unique(Unique::Prints),
+                Tok::Unique(Unique::Art)
+            ]
+        );
+        assert_eq!(toks("(++)")[1], Tok::Unique(Unique::Prints));
+        // Only standalone.
+        assert_eq!(toks("a++"), vec![Tok::Word("a++".into())]);
+        assert_eq!(toks("+++"), vec![Tok::Word("+++".into())]);
     }
 }

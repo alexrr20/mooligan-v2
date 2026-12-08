@@ -204,7 +204,7 @@ fn normal_card() {
     let c = card(&conn, 1);
     assert_eq!(c.oracle_id, s("10000000-0000-0000-0000-000000000001"));
     assert_eq!(c.name, "Lightning Bolt");
-    assert_eq!(c.name_folded, "lightning bolt");
+    assert_eq!(c.name_folded, "lightningbolt");
     assert_eq!(c.layout, "normal");
     assert_eq!(c.mana_cost, s("{R}"));
     assert_eq!(c.cmc, 1.0);
@@ -281,7 +281,7 @@ fn transform_dfc() {
         vec![
             FaceRow {
                 name: "Delver of Secrets".into(),
-                name_folded: "delver of secrets".into(),
+                name_folded: "delverofsecrets".into(),
                 mana_cost: s("{U}"),
                 type_line: s("Creature — Human Wizard"),
                 power: s("1"),
@@ -293,7 +293,7 @@ fn transform_dfc() {
             },
             FaceRow {
                 name: "Insectile Aberration".into(),
-                name_folded: "insectile aberration".into(),
+                name_folded: "insectileaberration".into(),
                 mana_cost: s(""),
                 type_line: s("Creature — Human Insect"),
                 power: s("3"),
@@ -323,7 +323,7 @@ fn split_card() {
     );
     assert_eq!(c.colors, R | U);
     assert_eq!(c.edhrec_rank, None);
-    assert_eq!(c.name_folded, "fire // ice");
+    assert_eq!(c.name_folded, "fireice");
     assert_eq!(
         image_normal(&conn, 3),
         s("https://img.example/normal/fireice.jpg")
@@ -644,7 +644,7 @@ fn battle_defense() {
     assert_eq!((c.power, c.toughness), (None, None));
     assert_eq!(c.mana_cost, s("{3}{G}"));
     assert_eq!(c.colors, G);
-    assert_eq!(c.name_folded, "invasion of zendikar // awakened skyclave");
+    assert_eq!(c.name_folded, "invasionofzendikarawakenedskyclave");
     assert_eq!(
         image_normal(&conn, 8),
         s("https://img.example/normal/front/zendikar.jpg")
@@ -654,7 +654,7 @@ fn battle_defense() {
     assert_eq!(f.len(), 2);
     assert_eq!(
         (f[0].name_folded.as_str(), f[0].defense.as_deref()),
-        ("invasion of zendikar", Some("3"))
+        ("invasionofzendikar", Some("3"))
     );
     assert_eq!(
         (f[1].defense.as_deref(), f[1].power.as_deref()),
@@ -681,7 +681,7 @@ fn accented_name_is_folded() {
     let conn = imported();
     let c = card(&conn, 9);
     assert_eq!(c.name, "Lim-Dûl's Vault");
-    assert_eq!(c.name_folded, "lim-dul's vault");
+    assert_eq!(c.name_folded, "limdulsvault");
     let id: String = conn
         .query_row(
             "SELECT id FROM cards WHERE name_folded = ?1",
@@ -736,6 +736,633 @@ fn all_null_images_and_no_unknown_formats() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(folded, "aether vial");
+    assert_eq!(folded, "aethervial");
     assert_eq!(meta(&conn, "catalog.unknown_formats"), s(""));
+}
+
+// ---------------------------------------------------------------------------
+// Schema V3 fields, derived data and sets.
+
+/// Import `cards` (JSON objects) as a JSON Lines file into a fresh database.
+fn import_json(cards: &[serde_json::Value]) -> Connection {
+    let mut conn = db::open_in_memory().unwrap();
+    reimport_json(&mut conn, cards);
+    conn
+}
+
+fn reimport_json(conn: &mut Connection, cards: &[serde_json::Value]) {
+    let p = temp_path(&format!("v3-{}.jsonl", rand_suffix()));
+    let body: String = cards.iter().map(|c| format!("{c}\n")).collect();
+    std::fs::write(&p, body).unwrap();
+    let stats = import_file(conn, &p);
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(stats.unwrap().cards, cards.len());
+}
+
+/// Distinguishes temp files of tests running in parallel.
+fn rand_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A minimal valid card; `extra` fields are merged over it.
+fn mk(id: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut c = serde_json::json!({
+        "id": id, "oracle_id": format!("o-{id}"), "name": format!("Card {id}"),
+        "lang": "en", "layout": "normal", "set": "SET", "set_name": "Set",
+        "collector_number": "1", "rarity": "common", "released_at": "2020-01-01",
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    c
+}
+
+/// One column of one card.
+fn col<T: rusqlite::types::FromSql>(conn: &Connection, id: &str, column: &str) -> T {
+    conn.query_row(
+        &format!("SELECT {column} FROM cards WHERE id = ?1"),
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn face_col<T: rusqlite::types::FromSql>(
+    conn: &Connection,
+    id: &str,
+    face: usize,
+    column: &str,
+) -> T {
+    conn.query_row(
+        &format!("SELECT {column} FROM card_faces WHERE card_id = ?1 AND face_index = ?2"),
+        rusqlite::params![id, face],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn v3_card_fields() {
+    use crate::model::color::C;
+    let conn = import_json(&[mk(
+        "a",
+        serde_json::json!({
+            "oracle_text": "Flying (This creature can't be blocked except by creatures with flying or reach.)\n{T}: Add {C} or {G}.",
+            "flavor_text": "Roar.",
+            "watermark": "phyrexian",
+            "frame": "2015",
+            "frame_effects": ["legendary", "showcase"],
+            "border_color": "borderless",
+            "security_stamp": "oval",
+            "finishes": ["nonfoil", "foil"],
+            "games": ["paper", "mtgo"],
+            "promo_types": ["prerelease", "datestamped"],
+            "produced_mana": ["G", "C", "T"],
+            "color_indicator": ["G"],
+            "set_type": "expansion",
+            "full_art": true, "textless": true, "oversized": true, "highres_image": true,
+            "promo": true, "reprint": true, "reserved": true, "game_changer": true,
+            "booster": true, "story_spotlight": true, "variation": true, "content_warning": true,
+            "illustration_id": "ill-a",
+            "artist": "A & B",
+            "artist_ids": ["x", "y", "x"],
+            "penny_rank": 123,
+            "preview": {"source": "Some Site", "source_uri": "https://example.com", "previewed_at": "2020-01-02"},
+            "image_updated_at": "2026-07-13T02:46:16Z",
+            "all_parts": [
+                {"object": "related_card", "id": "tok", "component": "token", "name": "Saproling"},
+                {"object": "related_card", "id": "a", "component": "combo_piece", "name": "Card a"}
+            ],
+        }),
+    )]);
+    let text = |c: &str| col::<Option<String>>(&conn, "a", c);
+    let int = |c: &str| col::<i64>(&conn, "a", c);
+    assert_eq!(text("oracle_text_plain"), s("Flying\n{T}: Add {C} or {G}."));
+    assert_eq!(text("flavor_text"), s("Roar."));
+    assert_eq!(text("watermark"), s("phyrexian"));
+    assert_eq!(text("frame"), s("2015"));
+    assert_eq!(text("frame_effects"), s(r#"["legendary","showcase"]"#));
+    assert_eq!(text("border_color"), s("borderless"));
+    assert_eq!(text("security_stamp"), s("oval"));
+    assert_eq!(text("finishes"), s(r#"["nonfoil","foil"]"#));
+    assert_eq!(text("games"), s(r#"["paper","mtgo"]"#));
+    assert_eq!(text("promo_types"), s(r#"["prerelease","datestamped"]"#));
+    // Unknown symbols ("T") are ignored.
+    assert_eq!(int("produced_mana"), i64::from(G | C));
+    assert_eq!(int("color_indicator"), i64::from(G));
+    assert_eq!(text("set_type"), s("expansion"));
+    for flag in [
+        "full_art",
+        "textless",
+        "oversized",
+        "highres_image",
+        "promo",
+        "reprint",
+        "reserved",
+        "game_changer",
+        "booster",
+        "story_spotlight",
+        "variation",
+        "content_warning",
+    ] {
+        assert_eq!(int(flag), 1, "{flag}");
+    }
+    assert_eq!(text("illustration_id"), s("ill-a"));
+    assert_eq!(int("artist_count"), 2, "distinct artist ids");
+    assert_eq!(int("penny_rank"), 123);
+    assert_eq!(text("preview_source"), s("Some Site"));
+    assert_eq!(text("previewed_at"), s("2020-01-02"));
+    assert_eq!(text("image_updated_at"), s("2026-07-13T02:46:16Z"));
+    // In all_parts, but not as a meld piece.
+    assert_eq!(text("meld_role"), None);
+    assert_eq!(int("is_default"), 1);
+}
+
+#[test]
+fn v3_defaults_for_missing_fields() {
+    let conn = import_json(&[
+        mk("bare", serde_json::json!({})),
+        mk(
+            "solo",
+            serde_json::json!({"artist": "Solo Artist", "oracle_text": "Draw a card."}),
+        ),
+    ]);
+    let text = |id: &str, c: &str| col::<Option<String>>(&conn, id, c);
+    let int = |id: &str, c: &str| col::<Option<i64>>(&conn, id, c);
+    for c in [
+        "oracle_text_plain",
+        "flavor_text",
+        "watermark",
+        "security_stamp",
+        "illustration_id",
+        "preview_source",
+        "previewed_at",
+        "image_updated_at",
+        "meld_role",
+    ] {
+        assert_eq!(text("bare", c), None, "{c}");
+    }
+    for c in ["frame", "border_color", "set_type"] {
+        assert_eq!(text("bare", c), s(""), "{c}");
+    }
+    for c in ["frame_effects", "finishes", "games", "promo_types"] {
+        assert_eq!(text("bare", c), s("[]"), "{c}");
+    }
+    assert_eq!(int("bare", "produced_mana"), Some(0));
+    assert_eq!(int("bare", "color_indicator"), None);
+    assert_eq!(int("bare", "penny_rank"), None);
+    assert_eq!(int("bare", "full_art"), Some(0));
+    assert_eq!(int("bare", "artist_count"), Some(0), "no artist");
+    // No artist_ids: one artist if the name is there.
+    assert_eq!(int("solo", "artist_count"), Some(1));
+    assert_eq!(text("solo", "oracle_text_plain"), s("Draw a card."));
+}
+
+#[test]
+fn v3_multi_faced_fields() {
+    use crate::model::color::C;
+    let face = |name: &str, extra: serde_json::Value| {
+        let mut f = serde_json::json!({"object": "card_face", "name": name, "mana_cost": ""});
+        for (k, v) in extra.as_object().unwrap() {
+            f[k] = v.clone();
+        }
+        f
+    };
+    let conn = import_json(&[mk(
+        "dfc",
+        serde_json::json!({
+            "layout": "transform",
+            "artist": "Front Artist",
+            "artist_ids": ["f", "b"],
+            "produced_mana": ["C"],
+            "card_faces": [
+                face("Front", serde_json::json!({
+                    "oracle_text": "Transform (Turn it over.)",
+                    "flavor_text": "Front flavor.",
+                    "artist": "Front Artist",
+                    "illustration_id": "ill-front",
+                })),
+                face("Back", serde_json::json!({
+                    "oracle_text": "(Reminder only.)",
+                    "flavor_text": "Back flavor.",
+                    "artist": "Back Artist",
+                    "watermark": "selesnya",
+                    "color_indicator": ["G", "W"],
+                    "illustration_id": "ill-back",
+                })),
+            ],
+        }),
+    )]);
+    let text = |c: &str| col::<Option<String>>(&conn, "dfc", c);
+    // Full text joined like V1; the plain text skips the empty back face.
+    assert_eq!(
+        text("oracle_text"),
+        s("Transform (Turn it over.)\n//\n(Reminder only.)")
+    );
+    assert_eq!(text("oracle_text_plain"), s("Transform"));
+    assert_eq!(text("flavor_text"), s("Front flavor.\n//\nBack flavor."));
+    assert_eq!(
+        text("watermark"),
+        s("selesnya"),
+        "from the face that has one"
+    );
+    assert_eq!(text("illustration_id"), s("ill-front"), "front face's");
+    assert_eq!(col::<i64>(&conn, "dfc", "produced_mana"), i64::from(C));
+    assert_eq!(
+        col::<i64>(&conn, "dfc", "color_indicator"),
+        i64::from(G | W)
+    );
+    assert_eq!(col::<i64>(&conn, "dfc", "artist_count"), 2);
+
+    let ftext = |i: usize, c: &str| face_col::<Option<String>>(&conn, "dfc", i, c);
+    assert_eq!(ftext(0, "oracle_text_plain"), s("Transform"));
+    assert_eq!(ftext(1, "oracle_text_plain"), s(""));
+    assert_eq!(ftext(0, "flavor_text"), s("Front flavor."));
+    assert_eq!(
+        (ftext(0, "artist"), ftext(1, "artist")),
+        (s("Front Artist"), s("Back Artist"))
+    );
+    assert_eq!(
+        (ftext(0, "watermark"), ftext(1, "watermark")),
+        (None, s("selesnya"))
+    );
+    assert_eq!(
+        face_col::<Option<i64>>(&conn, "dfc", 0, "color_indicator"),
+        None
+    );
+    assert_eq!(
+        face_col::<Option<i64>>(&conn, "dfc", 1, "color_indicator"),
+        Some(i64::from(G | W))
+    );
+}
+
+#[test]
+fn v3_fixture_cards() {
+    let conn = imported();
+    let id = card_id(1);
+    // Fixture's all_parts entry has no component: ignored.
+    assert_eq!(col::<Option<String>>(&conn, &id, "meld_role"), None);
+    assert_eq!(col::<String>(&conn, &id, "games"), r#"["paper"]"#);
+    assert_eq!(
+        col::<Option<String>>(&conn, &id, "oracle_text_plain"),
+        s("Lightning Bolt deals 3 damage to any target.")
+    );
+    // Every fixture row is in the default universe (one is Japanese-only).
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM cards WHERE is_default = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 9);
+}
+
+#[test]
+fn meld_roles() {
+    let parts = serde_json::json!([
+        {"object": "related_card", "id": "bruna", "component": "meld_part", "name": "Bruna"},
+        {"object": "related_card", "id": "gisela", "component": "meld_part", "name": "Gisela"},
+        {"object": "related_card", "id": "brisela", "component": "meld_result", "name": "Brisela"},
+        {"object": "related_card", "id": "tok", "component": "token", "name": "Spirit"},
+    ]);
+    let conn = import_json(&[
+        mk("bruna", serde_json::json!({ "all_parts": parts })),
+        mk("gisela", serde_json::json!({ "all_parts": parts })),
+        mk("brisela", serde_json::json!({ "all_parts": parts })),
+        mk("other", serde_json::json!({ "all_parts": parts })),
+        mk("null", serde_json::json!({ "all_parts": null })),
+    ]);
+    let role = |id: &str| col::<Option<String>>(&conn, id, "meld_role");
+    assert_eq!(role("bruna"), s("meld_part"));
+    assert_eq!(role("gisela"), s("meld_part"));
+    assert_eq!(role("brisela"), s("meld_result"));
+    assert_eq!(
+        role("other"),
+        None,
+        "only the entry for the card itself counts"
+    );
+    assert_eq!(role("null"), None);
+}
+
+/// A printing of Oracle card `oracle` for the derived-data tests.
+#[allow(clippy::too_many_arguments)]
+fn print(
+    id: &str,
+    oracle: &str,
+    lang: &str,
+    set: &str,
+    cn: &str,
+    released: &str,
+    rarity: &str,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut c = mk(
+        id,
+        serde_json::json!({
+            "oracle_id": oracle, "name": oracle, "lang": lang, "set": set,
+            "collector_number": cn, "released_at": released, "rarity": rarity,
+        }),
+    );
+    for (k, v) in extra.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    c
+}
+
+/// A small multi-language catalog, as an `all_cards` file would have it.
+fn derived_catalog() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        // Bolt: first printed in "aaa" (two collector numbers, same day).
+        print(
+            "b1",
+            "bolt",
+            "en",
+            "aaa",
+            "10",
+            "1993-08-05",
+            "common",
+            json!({"illustration_id": "i1", "artist": "Rush", "frame": "1993", "games": ["paper"]}),
+        ),
+        print(
+            "b2",
+            "bolt",
+            "en",
+            "aaa",
+            "9",
+            "1993-08-05",
+            "common",
+            json!({"illustration_id": "i1", "artist": "Rush", "frame": "1993", "games": ["paper"]}),
+        ),
+        // Its translation shares the English set + collector number.
+        print(
+            "b1-de",
+            "bolt",
+            "de",
+            "aaa",
+            "9",
+            "1993-08-05",
+            "common",
+            json!({"illustration_id": "i1", "artist": "Rush", "frame": "1993", "games": ["paper"]}),
+        ),
+        // A reprint with new art, artist, flavor, frame and rarity.
+        print(
+            "b3",
+            "bolt",
+            "en",
+            "bbb",
+            "1",
+            "2009-07-17",
+            "uncommon",
+            json!({"illustration_id": "i2", "artist": "Moeller", "flavor_text": "Zap.",
+                     "frame": "2003", "games": ["paper", "mtgo"]}),
+        ),
+        print(
+            "b3-ja",
+            "bolt",
+            "ja",
+            "bbb",
+            "1",
+            "2009-07-17",
+            "uncommon",
+            json!({"illustration_id": "i2", "artist": "Moeller", "flavor_text": "ザップ",
+                     "frame": "2003", "games": ["paper", "mtgo"]}),
+        ),
+        // Digital-only reprint, no illustration id, same flavor.
+        print(
+            "b4",
+            "bolt",
+            "en",
+            "ccc",
+            "1",
+            "2010-01-01",
+            "common",
+            json!({"artist": "Moeller", "flavor_text": "Zap.", "frame": "2003", "games": ["mtgo"]}),
+        ),
+        // Japanese-only printing: default, and Bolt's first Japanese row
+        // is b3-ja (earlier), so this is not new_language.
+        print(
+            "b5-ja",
+            "bolt",
+            "ja",
+            "jpn",
+            "1",
+            "2021-04-23",
+            "rare",
+            json!({"illustration_id": "i3", "artist": "Ezoi", "frame": "2015", "games": ["paper"]}),
+        ),
+    ]
+}
+
+#[test]
+fn derived_is_default() {
+    let conn = import_json(&derived_catalog());
+    let default = |id: &str| col::<i64>(&conn, id, "is_default");
+    for id in ["b1", "b2", "b3", "b4", "b5-ja"] {
+        assert_eq!(default(id), 1, "{id}");
+    }
+    for id in ["b1-de", "b3-ja"] {
+        assert_eq!(default(id), 0, "{id}");
+    }
+}
+
+#[test]
+fn derived_new_flags() {
+    let conn = import_json(&derived_catalog());
+    let flags = |id: &str| -> [i64; 6] {
+        conn.query_row(
+            "SELECT new_rarity, new_art, new_artist, new_flavor, new_frame, new_language
+             FROM cards WHERE id = ?1",
+            [id],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .unwrap()
+    };
+    //                         rarity art artist flavor frame lang
+    // "9" sorts before "10" (numeric collector numbers); no flavor text yet.
+    assert_eq!(flags("b2"), [1, 1, 1, 0, 1, 1]);
+    assert_eq!(flags("b1"), [0, 0, 0, 0, 0, 0]);
+    // Translation: copies its English printing's flags; first German row.
+    assert_eq!(flags("b1-de"), [1, 1, 1, 0, 1, 1]);
+    assert_eq!(flags("b3"), [1, 1, 1, 1, 1, 0]);
+    assert_eq!(flags("b3-ja"), [1, 1, 1, 1, 1, 1]);
+    // Same flavor and artist as b3, no illustration id (never "new art").
+    assert_eq!(flags("b4"), [0, 0, 0, 0, 0, 0]);
+    assert_eq!(flags("b5-ja"), [1, 1, 1, 0, 1, 0]);
+}
+
+#[test]
+fn derived_oracle_stats() {
+    let conn = import_json(&derived_catalog());
+    let row: (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT prints, paper_prints, sets, paper_sets, illustrations
+             FROM oracle_stats WHERE oracle_id = 'bolt'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    // Default printings b1 b2 b3 b4 b5-ja; b4 is digital only and has no
+    // illustration id.
+    assert_eq!(row, (5, 4, 4, 3, 3));
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM oracle_stats", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn derived_data_is_rebuilt_on_reimport() {
+    let mut conn = import_json(&derived_catalog());
+    reimport_json(
+        &mut conn,
+        &[print(
+            "x",
+            "other",
+            "en",
+            "zzz",
+            "1",
+            "2000-01-01",
+            "rare",
+            serde_json::json!({}),
+        )],
+    );
+    let ids: Vec<String> = conn
+        .prepare("SELECT oracle_id FROM oracle_stats")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids, ["other"]);
+    assert_eq!(col::<i64>(&conn, "x", "new_rarity"), 1);
+}
+
+const SETS_JSON: &str = r#"{
+  "object": "list", "has_more": false,
+  "data": [
+    {"object": "set", "id": "1", "code": "MH3", "name": "Modern Horizons 3",
+     "set_type": "draft_innovation", "released_at": "2024-06-14", "card_count": 303,
+     "digital": false, "block_code": null, "parent_set_code": null},
+    {"object": "set", "id": "2", "code": "tmh3", "name": "Modern Horizons 3 Tokens",
+     "set_type": "token", "released_at": "2024-06-14", "card_count": 40,
+     "digital": false, "parent_set_code": "MH3"},
+    {"object": "set", "id": "3", "code": "ktk", "name": "Khans of Tarkir",
+     "set_type": "expansion", "released_at": "2014-09-26", "block_code": "KTK",
+     "block": "Khans of Tarkir", "card_count": 269, "digital": false},
+    {"object": "set", "id": "4", "code": "ha1", "name": "Historic Anthology 1",
+     "set_type": "box", "card_count": 20, "digital": true}
+  ]
+}"#;
+
+#[test]
+fn sets_import() {
+    let mut conn = imported();
+    let p = temp_path("sets-20261207.json");
+    std::fs::write(&p, SETS_JSON).unwrap();
+    let n = import_sets(&mut conn, &p).unwrap();
+    assert_eq!(n, 4);
+
+    type SetRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+        i64,
+    );
+    let set = |code: &str| -> SetRow {
+        conn.query_row(
+            "SELECT name, set_type, released_at, block_code, parent_set_code, digital, card_count
+             FROM sets WHERE code = ?1",
+            [code],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        set("mh3"),
+        (
+            "Modern Horizons 3".into(),
+            "draft_innovation".into(),
+            s("2024-06-14"),
+            None,
+            None,
+            false,
+            303
+        )
+    );
+    assert_eq!(set("tmh3").4, s("mh3"), "parent code lowercased");
+    assert_eq!(set("ktk").3, s("ktk"), "block code lowercased");
+    assert_eq!((set("ha1").2, set("ha1").5), (None, true));
+    assert_eq!(
+        meta(&conn, "catalog.sets_source_file"),
+        s(p.file_name().unwrap().to_str().unwrap())
+    );
+
+    // Importing cards keeps the sets, and importing sets keeps the cards.
+    import_file(&mut conn, &fixture()).unwrap();
+    let count = |conn: &Connection, table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&conn, "sets"), 4);
+    import_sets(&mut conn, &p).unwrap();
+    assert_eq!((count(&conn, "cards"), count(&conn, "sets")), (9, 4));
+    std::fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn sets_import_rejects_bad_file() {
+    let mut conn = db::open_in_memory().unwrap();
+    let p = temp_path("sets-bad.json");
+    std::fs::write(&p, r#"{"data": [{"code": "x"}]}"#).unwrap();
+    let err = import_sets(&mut conn, &p).unwrap_err();
+    std::fs::remove_file(&p).unwrap();
+    assert!(matches!(err, Error::Json(_)), "{err}");
+}
+
+#[test]
+fn newest_sets_file_picks_latest_date() {
+    let dir = temp_path("sets-dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(newest_sets_file(&dir), None);
+    for name in [
+        "sets-20261101.json",
+        "sets-20261207.json",
+        "sets-20260101.json",
+        "sets-20270101.json.part",
+        "default_cards-20261207T100620.jsonl.gz",
+    ] {
+        std::fs::write(dir.join(name), "{}").unwrap();
+    }
+    assert_eq!(newest_sets_file(&dir), Some(dir.join("sets-20261207.json")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn all_cards_kind() {
+    assert_eq!(BulkKind::AllCards.scryfall_type(), "all_cards");
 }

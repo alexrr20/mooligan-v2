@@ -1,319 +1,7 @@
-use super::ast::*;
 use super::*;
 use crate::db;
 use crate::model::color::{B, G, R, U, W};
 use crate::model::{format, text};
-
-fn f(filter: Filter) -> Expr {
-    Expr::Filter(filter)
-}
-
-fn name(s: &str) -> Expr {
-    f(Filter::Name(s.into()))
-}
-
-fn not(e: Expr) -> Expr {
-    Expr::Not(Box::new(e))
-}
-
-fn err(q: &str) -> ParseError {
-    match parse(q) {
-        Err(e) => e,
-        Ok(e) => panic!("{q:?} parsed as {e:?}"),
-    }
-}
-
-mod parse_tests {
-    use super::*;
-
-    #[test]
-    fn implicit_and_binds_tighter_than_or() {
-        assert_eq!(
-            parse("a b or c").unwrap(),
-            Expr::Or(vec![Expr::And(vec![name("a"), name("b")]), name("c")])
-        );
-        assert_eq!(
-            parse("a OR b c").unwrap(),
-            Expr::Or(vec![name("a"), Expr::And(vec![name("b"), name("c")])])
-        );
-        assert_eq!(
-            parse("a or b or c").unwrap(),
-            Expr::Or(vec![name("a"), name("b"), name("c")])
-        );
-        assert_eq!(
-            parse("a and b").unwrap(),
-            Expr::And(vec![name("a"), name("b")])
-        );
-    }
-
-    #[test]
-    fn parentheses_override_precedence() {
-        assert_eq!(
-            parse("a (b or c)").unwrap(),
-            Expr::And(vec![name("a"), Expr::Or(vec![name("b"), name("c")])])
-        );
-        assert_eq!(parse("((a))").unwrap(), name("a"));
-    }
-
-    #[test]
-    fn negation() {
-        assert_eq!(parse("-a").unwrap(), not(name("a")));
-        assert_eq!(parse("--a").unwrap(), not(not(name("a"))));
-        assert_eq!(
-            parse("-(a or b) c").unwrap(),
-            Expr::And(vec![not(Expr::Or(vec![name("a"), name("b")])), name("c")])
-        );
-        assert_eq!(
-            parse("-t:elf").unwrap(),
-            not(f(Filter::Text {
-                field: TextField::Type,
-                value: "elf".into()
-            }))
-        );
-        // `not:` is negated `is:`.
-        assert_eq!(parse("not:dfc").unwrap(), not(f(Filter::Is(IsFlag::Dfc))));
-        // A dash inside a word is not negation.
-        assert_eq!(parse("half-elf").unwrap(), name("half-elf"));
-    }
-
-    #[test]
-    fn quoting_and_exact_names() {
-        assert_eq!(
-            parse(r#""lightning bolt""#).unwrap(),
-            name("lightning bolt")
-        );
-        assert_eq!(
-            parse(r#"!"Fire // Ice""#).unwrap(),
-            f(Filter::ExactName("fire // ice".into()))
-        );
-        assert_eq!(
-            parse("!fire ice").unwrap(),
-            Expr::And(vec![f(Filter::ExactName("fire".into())), name("ice")])
-        );
-        assert_eq!(
-            parse(r#"o:"draw a card""#).unwrap(),
-            f(Filter::Text {
-                field: TextField::Oracle,
-                value: "draw a card".into()
-            })
-        );
-        // Quoted `or` is a word.
-        assert_eq!(
-            parse(r#"a "or" b"#).unwrap(),
-            Expr::And(vec![name("a"), name("or"), name("b")])
-        );
-    }
-
-    #[test]
-    fn keys_and_values_are_case_insensitive() {
-        assert_eq!(
-            parse("T:Elf").unwrap(),
-            f(Filter::Text {
-                field: TextField::Type,
-                value: "Elf".into()
-            })
-        );
-        assert_eq!(
-            parse("C:WU").unwrap(),
-            f(Filter::Color {
-                field: ColorField::Colors,
-                op: Op::Colon,
-                value: ColorValue::Mask(W | U)
-            })
-        );
-        assert_eq!(parse("S:LEA").unwrap(), f(Filter::Set("lea".into())));
-        assert_eq!(
-            parse("R:Mythic").unwrap(),
-            f(Filter::Rarity {
-                op: Op::Colon,
-                value: Rarity::Mythic
-            })
-        );
-        assert_eq!(
-            parse("F:EDH").unwrap(),
-            f(Filter::Format {
-                legality: Legality::Legal,
-                format: format::bit("commander").unwrap()
-            })
-        );
-        assert_eq!(parse("IS:DFC").unwrap(), f(Filter::Is(IsFlag::Dfc)));
-    }
-
-    #[test]
-    fn names_are_folded() {
-        assert_eq!(parse("ÆTHER").unwrap(), name("aether"));
-        assert_eq!(parse(r#""Lim-Dûl's""#).unwrap(), name("lim-dul's"));
-        assert_eq!(parse("name:Jötun").unwrap(), name("jotun"));
-        assert_eq!(
-            parse("!Æther").unwrap(),
-            f(Filter::ExactName("aether".into()))
-        );
-        // A lone combining mark folds to nothing.
-        assert_eq!(err("\u{301}").offset, 0);
-        assert_eq!(err("!\u{301}").offset, 0);
-    }
-
-    #[test]
-    fn formats_come_from_the_model() {
-        for (i, key) in format::ALL.iter().enumerate() {
-            assert_eq!(
-                parse(&format!("banned:{key}")).unwrap(),
-                f(Filter::Format {
-                    legality: Legality::Banned,
-                    format: 1 << i
-                }),
-            );
-        }
-        assert_eq!(
-            parse("restricted:PDH").unwrap(),
-            f(Filter::Format {
-                legality: Legality::Restricted,
-                format: format::bit("paupercommander").unwrap()
-            })
-        );
-        let e = err("t:elf legal:vintge");
-        assert_eq!((e.offset, e.len), (12, 6), "{e}");
-        assert!(e.message.contains("vintge"), "{e}");
-    }
-
-    #[test]
-    fn comparators() {
-        let num = |field, op, value| f(Filter::Number { field, op, value });
-        assert_eq!(parse("cmc>=3").unwrap(), num(NumField::Cmc, Op::Ge, 3.0));
-        assert_eq!(parse("mv<2").unwrap(), num(NumField::Cmc, Op::Lt, 2.0));
-        assert_eq!(
-            parse("pow!=1.5").unwrap(),
-            num(NumField::Power, Op::Ne, 1.5)
-        );
-        assert_eq!(
-            parse("tou>-1").unwrap(),
-            num(NumField::Toughness, Op::Gt, -1.0)
-        );
-        assert_eq!(parse("usd<=0.5").unwrap(), num(NumField::Usd, Op::Le, 0.5));
-        assert_eq!(parse("loy=3").unwrap(), num(NumField::Loyalty, Op::Eq, 3.0));
-        assert_eq!(
-            parse("def>=5").unwrap(),
-            num(NumField::Defense, Op::Ge, 5.0)
-        );
-        assert_eq!(
-            parse("defense<4").unwrap(),
-            num(NumField::Defense, Op::Lt, 4.0)
-        );
-        assert_eq!(
-            parse("year>2019").unwrap(),
-            f(Filter::Year {
-                op: Op::Gt,
-                value: 2019
-            })
-        );
-        assert_eq!(
-            parse("r>=r").unwrap(),
-            f(Filter::Rarity {
-                op: Op::Ge,
-                value: Rarity::Rare
-            })
-        );
-        assert_eq!(
-            parse("id<=esper").unwrap(),
-            f(Filter::Color {
-                field: ColorField::Identity,
-                op: Op::Le,
-                value: ColorValue::Mask(W | U | B)
-            })
-        );
-        assert_eq!(
-            parse("c:m").unwrap(),
-            f(Filter::Color {
-                field: ColorField::Colors,
-                op: Op::Colon,
-                value: ColorValue::Multicolor
-            })
-        );
-        assert_eq!(
-            parse("ci:colorless").unwrap(),
-            f(Filter::Color {
-                field: ColorField::Identity,
-                op: Op::Colon,
-                value: ColorValue::Mask(0)
-            })
-        );
-    }
-
-    #[test]
-    fn error_offsets() {
-        // Missing value: points just past the operator.
-        let e = err("t:elf cmc>=");
-        assert_eq!((e.offset, e.len), (11, 0), "{e}");
-        assert!(e.message.contains("cmc>="), "{e}");
-
-        let e = err("cmc>=x");
-        assert_eq!((e.offset, e.len), (5, 1), "{e}");
-
-        let e = err("t:elf c:xyz");
-        assert_eq!((e.offset, e.len), (8, 3), "{e}");
-        assert!(e.message.contains("xyz"));
-
-        let e = err(r#"bolt "lightning"#);
-        assert_eq!((e.offset, e.len), (5, 10), "{e}");
-        assert!(e.message.contains("quote"));
-
-        let e = err(r#"o:"draw"#);
-        assert_eq!(e.offset, 2, "{e}");
-
-        let e = err("a (b or c");
-        assert_eq!((e.offset, e.len), (2, 1), "{e}");
-        assert!(e.message.contains("unclosed"));
-
-        let e = err("a b)");
-        assert_eq!((e.offset, e.len), (3, 1), "{e}");
-
-        let e = err("t:elf foo:bar");
-        assert_eq!((e.offset, e.len), (6, 3), "{e}");
-        assert!(e.message.contains("foo"));
-
-        let e = err("is:banana");
-        assert_eq!((e.offset, e.len), (3, 6), "{e}");
-
-        let e = err("f:notaformat");
-        assert_eq!(e.offset, 2, "{e}");
-
-        let e = err("t>elf");
-        assert_eq!((e.offset, e.len), (1, 1), "{e}");
-
-        let e = err("r>special");
-        assert_eq!(e.offset, 1, "{e}");
-
-        let e = err("c<m");
-        assert_eq!(e.offset, 1, "{e}");
-
-        let e = err("include:everything");
-        assert_eq!(e.offset, 8, "{e}");
-    }
-
-    #[test]
-    fn structural_errors() {
-        assert_eq!(err("").offset, 0);
-        assert_eq!(err("   ").offset, 0);
-        assert_eq!(err("or a").offset, 0);
-        assert_eq!(err("a or").offset, 4);
-        assert_eq!(err("a or or b").offset, 5);
-        assert_eq!(err("a ()").offset, 2);
-        assert_eq!(err("a -").offset, 2);
-        assert_eq!(err("a - b").offset, 2);
-        assert_eq!(err("!").offset, 0);
-        assert_eq!(err(r#""""#).offset, 0);
-        assert_eq!(err("year:abc").offset, 5);
-        assert_eq!(err("cmc:inf").offset, 4);
-        assert_eq!(err("cn>12a").offset, 3);
-    }
-
-    #[test]
-    fn error_offsets_are_bytes() {
-        // "Æ" is two bytes.
-        let e = err("Æther c:q");
-        assert_eq!(e.offset, 9);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Integration tests against an in-memory catalog.
@@ -351,6 +39,37 @@ struct Card {
     /// Whether the card has a `card_images` row.
     image: bool,
     faces: Vec<Face>,
+    /// Any other `cards` columns, set after the insert (V3 columns).
+    extra: Vec<(&'static str, Value)>,
+}
+
+use rusqlite::types::Value;
+
+/// Shorthand for `extra` values.
+fn t(s: &str) -> Value {
+    Value::Text(s.to_string())
+}
+fn n(i: i64) -> Value {
+    Value::Integer(i)
+}
+
+/// Reminder text removed, like the importer's `oracle_text_plain`.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(" \n", "\n")
 }
 
 /// (name, type_line, oracle_text, power, toughness, defense, colors)
@@ -404,6 +123,7 @@ impl Default for Card {
             lang: "en",
             image: true,
             faces: vec![],
+            extra: vec![],
         }
     }
 }
@@ -449,6 +169,27 @@ fn insert(conn: &rusqlite::Connection, c: &Card) {
         ],
     )
     .unwrap();
+    conn.execute(
+        "UPDATE cards SET oracle_text_plain = ?2, finishes = '[\"nonfoil\"]', games = '[\"paper\"]',
+            frame = '2015', border_color = 'black', set_type = 'expansion', highres_image = 1
+         WHERE id = ?1",
+        rusqlite::params![c.id, c.oracle_text.map(plain)],
+    )
+    .unwrap();
+    if c.digital {
+        conn.execute(
+            "UPDATE cards SET games = '[\"arena\"]' WHERE id = ?1",
+            [c.id],
+        )
+        .unwrap();
+    }
+    for (col, v) in &c.extra {
+        conn.execute(
+            &format!("UPDATE cards SET {col} = ?2 WHERE id = ?1"),
+            rusqlite::params![c.id, v],
+        )
+        .unwrap();
+    }
     if c.image {
         conn.execute(
             "INSERT INTO card_images (card_id, small, normal, large, art_crop)
@@ -468,8 +209,8 @@ fn insert(conn: &rusqlite::Connection, c: &Card) {
     {
         conn.execute(
             "INSERT INTO card_faces (card_id, face_index, name, name_folded, type_line, oracle_text,
-                power, toughness, defense, colors)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                power, toughness, defense, colors, oracle_text_plain)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 c.id,
                 i,
@@ -480,7 +221,8 @@ fn insert(conn: &rusqlite::Connection, c: &Card) {
                 power,
                 toughness,
                 defense,
-                colors
+                colors,
+                plain(oracle)
             ],
         )
         .unwrap();
@@ -957,6 +699,7 @@ fn catalog() -> rusqlite::Connection {
 fn names_with(conn: &rusqlite::Connection, q: &str, opts: &SearchOptions) -> Vec<String> {
     search(conn, q, opts)
         .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .cards
         .into_iter()
         .map(|c| c.name)
         .collect()
@@ -1143,10 +886,18 @@ fn colors_superset_by_default() {
 #[test]
 fn colorless_and_multicolor() {
     let db = catalog();
+    // Emeria's back face is a colorless land: per-face colors, like
+    // Scryfall (`mv=3 c=c` counts such DFCs).
     check(
         &db,
         "c:c",
-        &["Sol Ring", "Wurmcoil Engine", "Japanese Thing", VIAL],
+        &[
+            "Sol Ring",
+            "Wurmcoil Engine",
+            "Japanese Thing",
+            VIAL,
+            EMERIA,
+        ],
     );
     check(
         &db,
@@ -1213,7 +964,6 @@ fn identity_subset_by_default() {
             DARETTI,
             ALESHA,
             "Liliana of the Veil",
-            EMERIA,
             INVASION,
         ],
     );
@@ -1225,7 +975,6 @@ fn identity_subset_by_default() {
             DARETTI,
             ALESHA,
             "Liliana of the Veil",
-            EMERIA,
             INVASION,
         ],
     );
@@ -1344,18 +1093,23 @@ fn images_from_card_images() {
         limit: 100,
         all_prints: true,
     };
-    let r = search(&db, "aether or bolt", &opts).unwrap();
+    let r = search(&db, "aether or bolt", &opts).unwrap().cards;
     let images: Vec<_> = r
         .iter()
         .map(|c| (c.id.as_str(), c.image_normal.as_deref()))
         .collect();
     assert_eq!(
         images,
-        [("bolt", Some("https://img/bolt.jpg")), ("vial", None)]
+        // Names sort on their folded form ("aethervial").
+        [("vial", None), ("bolt", Some("https://img/bolt.jpg"))]
     );
-    let r = search(&db, "!aether", &SearchOptions::default()).unwrap();
+    let r = search(&db, "!aether", &SearchOptions::default())
+        .unwrap()
+        .cards;
     assert!(r.is_empty());
-    let r = search(&db, r#"!"aether vial""#, &SearchOptions::default()).unwrap();
+    let r = search(&db, r#"!"aether vial""#, &SearchOptions::default())
+        .unwrap()
+        .cards;
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].image_normal, None);
 }
@@ -1470,10 +1224,16 @@ fn oracle_type_keyword() {
 fn like_wildcards_are_literal() {
     let db = catalog();
     check(&db, "o:%", &[]);
-    check(&db, "_", &[]);
-    check(&db, "%", &[]);
-    check(&db, "!%", &[]);
-    check(&db, "!_", &[]);
+    // Names match on letters and digits, so these have nothing to search.
+    for q in ["_", "%", "!%", "!_"] {
+        assert!(
+            matches!(
+                search(&db, q, &SearchOptions::default()),
+                Err(Error::Parse(_))
+            ),
+            "{q}"
+        );
+    }
     check(&db, r#"o:"'; DROP TABLE cards; --""#, &[]);
     check(&db, "bolt", &["Lightning Bolt"]);
 }
@@ -1558,7 +1318,9 @@ fn extras_hidden_by_default() {
 #[test]
 fn one_row_per_oracle_card_prefers_paper_then_newest() {
     let db = catalog();
-    let r = search(&db, "!\"llanowar elves\"", &SearchOptions::default()).unwrap();
+    let r = search(&db, "!\"llanowar elves\"", &SearchOptions::default())
+        .unwrap()
+        .cards;
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].id, "elves-m19");
     assert_eq!(r[0].set_code, "m19");
@@ -1572,12 +1334,16 @@ fn one_row_per_oracle_card_prefers_paper_then_newest() {
     );
 
     // The representative printing is chosen among *matching* printings.
-    let r = search(&db, "elves s:lea", &SearchOptions::default()).unwrap();
+    let r = search(&db, "elves s:lea", &SearchOptions::default())
+        .unwrap()
+        .cards;
     assert_eq!(
         r.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
         ["elves-lea"]
     );
-    let r = search(&db, "elves is:digital", &SearchOptions::default()).unwrap();
+    let r = search(&db, "elves is:digital", &SearchOptions::default())
+        .unwrap()
+        .cards;
     assert_eq!(
         r.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
         ["elves-j21"]
@@ -1585,16 +1351,18 @@ fn one_row_per_oracle_card_prefers_paper_then_newest() {
 }
 
 #[test]
-fn all_prints_ordered_by_name_then_newest() {
+fn all_prints_ordered_by_name_then_preference() {
     let db = catalog();
     let opts = SearchOptions {
         limit: 100,
         all_prints: true,
     };
-    let r = search(&db, "elves or bears", &opts).unwrap();
+    let r = search(&db, "elves or bears", &opts).unwrap().cards;
     assert_eq!(
         r.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-        ["bears", "elves-j21", "elves-m19", "elves-lea"]
+        // Within a name: Scryfall's default preference (paper before
+        // digital), then newest.
+        ["bears", "elves-m19", "elves-lea", "elves-j21"]
     );
 }
 
@@ -1634,6 +1402,7 @@ fn blank_query_and_errors() {
     assert!(
         search(&db, "  ", &SearchOptions::default())
             .unwrap()
+            .cards
             .is_empty()
     );
     match search(&db, "t:elf c:xyz", &SearchOptions::default()) {
@@ -1647,12 +1416,16 @@ fn blank_query_and_errors() {
 #[test]
 #[ignore]
 fn real_db_bench() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite");
+    let path = std::env::var("MOOLIGAN_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite")
+        });
     if !path.exists() {
         eprintln!("no database at {}", path.display());
         return;
     }
-    let conn = db::open(&path).unwrap();
+    let conn = db::open_read_only(&path).unwrap();
     let queries = std::env::var("BENCH_QUERIES").unwrap_or_else(|_| {
         [
             "bolt",
@@ -1683,7 +1456,7 @@ fn real_db_bench() {
         let mut n = 0;
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            n = search(&conn, q, &opts).unwrap().len();
+            n = search(&conn, q, &opts).unwrap().cards.len();
             times.push(t.elapsed());
         }
         times.sort();
@@ -1692,7 +1465,7 @@ fn real_db_bench() {
             times[2], times[0]
         );
         if std::env::var("BENCH_PLAN").is_ok() {
-            let (sql, params) = build_query(&parse(q).unwrap(), &opts);
+            let Built { sql, params, .. } = build_query(&parse(q).unwrap(), &opts);
             eprintln!("{sql}\n{params:?}");
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let rows = stmt
@@ -1705,4 +1478,671 @@ fn real_db_bench() {
             }
         }
     }
+}
+
+#[test]
+fn names_match_on_letters_and_digits_only() {
+    let db = db::open_in_memory().unwrap();
+    for (id, name) in [
+        ("ysh", "Y'shtola, Night's Blessed"),
+        ("ysh2", "Y’shtola Rhul"),
+        ("jhoira", "Jhoira's Familiar"),
+        ("scroll", "All-Fates Scroll"),
+        ("arrows", "Borrowing 100,000 Arrows"),
+    ] {
+        insert(
+            &db,
+            &Card {
+                id,
+                name,
+                ..Card::default()
+            },
+        );
+    }
+    let both = ["Y'shtola, Night's Blessed", "Y’shtola Rhul"];
+    check(&db, "yshtola", &both);
+    check(&db, "y'shtola", &both);
+    check(&db, "y’shtola", &both);
+    check(&db, "Y'SHTOLA", &both);
+    check(&db, "nights blessed", &["Y'shtola, Night's Blessed"]);
+    check(
+        &db,
+        r#"!"yshtola, nights blessed""#,
+        &["Y'shtola, Night's Blessed"],
+    );
+    check(
+        &db,
+        r#"!"Y’shtola, Night’s Blessed""#,
+        &["Y'shtola, Night's Blessed"],
+    );
+    check(&db, "jhoiras", &["Jhoira's Familiar"]);
+    check(&db, "name:jhoira's", &["Jhoira's Familiar"]);
+    // Hyphens, spaces and other punctuation are skipped on both sides.
+    check(&db, "allfates", &["All-Fates Scroll"]);
+    check(&db, "all-fates", &["All-Fates Scroll"]);
+    check(&db, r#""all fates""#, &["All-Fates Scroll"]);
+    check(&db, "fatesscroll", &["All-Fates Scroll"]);
+    check(&db, r#"!allfatesscroll"#, &["All-Fates Scroll"]);
+    check(&db, "100000", &["Borrowing 100,000 Arrows"]);
+    check(&db, "100,000", &["Borrowing 100,000 Arrows"]);
+    // Words with no letters or digits are skipped.
+    check(&db, "all // fates", &["All-Fates Scroll"]);
+    // Word order still matters inside one term.
+    check(&db, "scrollfates", &[]);
+}
+
+#[test]
+fn has_more_flag() {
+    let db = catalog();
+    let all = search(&db, "c:c", &SearchOptions::default()).unwrap();
+    let n = all.cards.len();
+    assert!(n >= 2 && !all.has_more, "{all:?}");
+    let opts = |limit| SearchOptions {
+        limit,
+        all_prints: false,
+    };
+    let exact = search(&db, "c:c", &opts(n)).unwrap();
+    assert_eq!((exact.cards.len(), exact.has_more), (n, false));
+    let short = search(&db, "c:c", &opts(n - 1)).unwrap();
+    assert_eq!((short.cards.len(), short.has_more), (n - 1, true));
+    assert_eq!(short.cards[..], all.cards[..n - 1]);
+    let none = search(&db, "c:c", &opts(0)).unwrap();
+    assert_eq!(none, SearchResults::default());
+}
+
+#[test]
+fn summary_has_set_date_and_prices() {
+    let db = db::open_in_memory().unwrap();
+    insert(
+        &db,
+        &Card {
+            id: "bolt",
+            name: "Lightning Bolt",
+            set: "m10",
+            released: "2009-07-17",
+            usd: Some(1.5),
+            eur: Some(1.25),
+            ..Card::default()
+        },
+    );
+    let r = search(&db, "bolt", &SearchOptions::default()).unwrap();
+    let c = &r.cards[0];
+    assert_eq!(c.set_name, "M10");
+    assert_eq!(c.released_at, "2009-07-17");
+    assert_eq!(
+        c.prices,
+        crate::model::Prices {
+            usd: Some(1.5),
+            usd_foil: None,
+            eur: Some(1.25),
+            tix: None,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Full syntax: a second, smaller catalog using the V3 columns.
+// ---------------------------------------------------------------------------
+
+fn card(id: &'static str, name: &'static str, type_line: &'static str) -> Card {
+    Card {
+        id,
+        name,
+        type_line,
+        ..Default::default()
+    }
+}
+
+fn full_catalog() -> rusqlite::Connection {
+    let conn = db::open_in_memory().unwrap();
+    let cards = vec![
+        Card {
+            oracle_id: Some("o-visionary"),
+            mana_cost: Some("{2}{G}"),
+            cmc: 3.0,
+            oracle_text: Some("When this creature enters, draw a card.\n{T}: Add {G}."),
+            power: Some("2"),
+            toughness: Some("2"),
+            colors: G,
+            identity: G,
+            usd: Some(0.5),
+            released: "2017-01-01",
+            set: "dom",
+            extra: vec![
+                ("produced_mana", n(G.into())),
+                ("illustration_id", t("ill-vis")),
+            ],
+            ..card("visionary", "Llanowar Visionary", "Creature — Elf Druid")
+        },
+        // A reprint with the same art, plus a showcase printing.
+        Card {
+            oracle_id: Some("o-visionary"),
+            mana_cost: Some("{2}{G}"),
+            cmc: 3.0,
+            oracle_text: Some("When this creature enters, draw a card.\n{T}: Add {G}."),
+            power: Some("2"),
+            toughness: Some("2"),
+            colors: G,
+            identity: G,
+            usd: Some(0.1),
+            released: "2023-01-01",
+            set: "j25",
+            extra: vec![
+                ("produced_mana", n(G.into())),
+                ("illustration_id", t("ill-vis")),
+                ("reprint", n(1)),
+            ],
+            ..card("visionary-2", "Llanowar Visionary", "Creature — Elf Druid")
+        },
+        Card {
+            oracle_id: Some("o-visionary"),
+            mana_cost: Some("{2}{G}"),
+            cmc: 3.0,
+            oracle_text: Some("When this creature enters, draw a card.\n{T}: Add {G}."),
+            power: Some("2"),
+            toughness: Some("2"),
+            colors: G,
+            identity: G,
+            usd: Some(3.0),
+            released: "2024-01-01",
+            set: "j25",
+            cn: "400",
+            extra: vec![
+                ("produced_mana", n(G.into())),
+                ("illustration_id", t("ill-vis-2")),
+                ("frame_effects", t(r#"["showcase"]"#)),
+                ("reprint", n(1)),
+            ],
+            ..card("visionary-3", "Llanowar Visionary", "Creature — Elf Druid")
+        },
+        Card {
+            mana_cost: Some("{2}{R}{R}"),
+            cmc: 4.0,
+            oracle_text: Some(
+                "Flying (This creature can't be blocked except by creatures with flying or reach.)\nWhenever Alesha attacks, Alesha deals 1 damage.",
+            ),
+            power: Some("4"),
+            toughness: Some("3"),
+            colors: R,
+            identity: R,
+            keywords: r#"["Flying"]"#,
+            rarity: "mythic",
+            extra: vec![
+                ("flavor_text", t("Fire and blood.")),
+                ("watermark", t("Mirran")),
+            ],
+            ..card(
+                "alesha",
+                "Alesha, Sky Terror",
+                "Legendary Creature — Human Warrior",
+            )
+        },
+        Card {
+            mana_cost: Some("{1}{W}{W}"),
+            cmc: 3.0,
+            oracle_text: Some("Flying, protection from red\nVigilance"),
+            power: Some("3"),
+            toughness: Some("3"),
+            colors: W,
+            identity: W,
+            keywords: r#"["Flying","Protection","Vigilance"]"#,
+            ..card("angel", "Stern Angel", "Creature — Angel")
+        },
+        Card {
+            mana_cost: Some("{1}{G}"),
+            cmc: 2.0,
+            oracle_text: Some("Rampage 2 (Whenever this creature becomes blocked, it gets +2/+2.)"),
+            power: Some("2"),
+            toughness: Some("2"),
+            colors: G,
+            identity: G,
+            keywords: r#"["Rampage"]"#,
+            ..card("bear", "Rampaging Bear", "Creature — Bear")
+        },
+        Card {
+            mana_cost: Some("{1}{W/U}{W/U}"),
+            cmc: 3.0,
+            oracle_text: Some("Choose one —\n• Draw a card.\n• Gain 3 life."),
+            colors: W | U,
+            identity: W | U,
+            ..card("charm", "Hybrid Charm", "Instant")
+        },
+        Card {
+            mana_cost: Some("{3}{G/P}"),
+            cmc: 4.0,
+            oracle_text: Some("{1}{U/P}: Draw a card."),
+            colors: G,
+            identity: G | U,
+            ..card("pod", "Phyrexian Pod", "Artifact")
+        },
+        Card {
+            mana_cost: Some(""),
+            oracle_text: Some("({T}: Add {W} or {U}.)\nThis land enters tapped."),
+            identity: W | U,
+            extra: vec![("produced_mana", n((W | U).into()))],
+            ..card("tundra", "Tundra", "Land — Plains Island")
+        },
+        Card {
+            oracle_text: Some(
+                "{1}: This land becomes a 2/2 Elemental creature until end of turn. It's still a land.",
+            ),
+            extra: vec![("produced_mana", n(i64::from(crate::model::color::C)))],
+            ..card("manland", "Mutating Mesa", "Land")
+        },
+        Card {
+            mana_cost: Some("{3}"),
+            cmc: 3.0,
+            oracle_text: Some("Crew 1"),
+            power: Some("5"),
+            toughness: Some("5"),
+            ..card("ship", "The Flagship", "Legendary Artifact — Vehicle")
+        },
+        Card {
+            mana_cost: Some("{1}{R}"),
+            cmc: 2.0,
+            oracle_text: Some("Partner"),
+            power: Some("2"),
+            toughness: Some("1"),
+            colors: R,
+            identity: R,
+            keywords: r#"["Partner"]"#,
+            ..card("partner", "Pia, Partner", "Legendary Creature — Human")
+        },
+        // Extras and funny cards.
+        Card {
+            oracle_text: Some("Whenever you roll the planar die, draw."),
+            layout: "planar",
+            ..card("plane", "Agyrem", "Plane — Ravnica")
+        },
+        Card {
+            mana_cost: Some("{4}"),
+            cmc: 4.0,
+            extra: vec![("set_type", t("memorabilia"))],
+            set: "pcel",
+            ..card("chicken", "Robot Chicken", "Artifact Creature — Chicken")
+        },
+        Card {
+            mana_cost: Some("{G}"),
+            cmc: 1.0,
+            colors: G,
+            legal: &[],
+            set: "ugl",
+            extra: vec![("set_type", t("funny")), ("border_color", t("silver"))],
+            ..card("egg", "Chicken Egg", "Creature — Egg")
+        },
+        Card {
+            mana_cost: Some("{B}"),
+            cmc: 1.0,
+            colors: B,
+            legal: &[],
+            set: "unk",
+            extra: vec![
+                ("set_type", t("funny")),
+                ("promo_types", t(r#"["playtest"]"#)),
+            ],
+            ..card("bin", "Bin Chicken", "Creature — Bird")
+        },
+        // A French printing that only an all_cards import has.
+        Card {
+            oracle_id: Some("o-visionary"),
+            lang: "fr",
+            mana_cost: Some("{2}{G}"),
+            cmc: 3.0,
+            colors: G,
+            set: "dom",
+            extra: vec![("is_default", n(0))],
+            ..card("visionary-fr", "Llanowar Visionary", "Creature — Elf Druid")
+        },
+    ];
+    for c in cards {
+        insert(&conn, &c);
+    }
+    conn.execute_batch(
+        "INSERT INTO sets (code, name, set_type, released_at, block_code, parent_set_code) VALUES
+            ('dom', 'Dominaria', 'expansion', '2017-01-01', NULL, NULL),
+            ('j25', 'Jumpstart', 'draft_innovation', '2023-01-01', NULL, 'dom'),
+            ('tst', 'Test', 'expansion', '2020-01-01', 'blk', NULL),
+            ('tst2', 'Test 2', 'expansion', '2021-01-01', 'blk', NULL);
+         INSERT INTO oracle_stats (oracle_id, prints, paper_prints, sets, paper_sets, illustrations)
+         SELECT coalesce(oracle_id, id), count(*), count(*), count(DISTINCT set_code),
+                count(DISTINCT set_code), count(DISTINCT illustration_id)
+         FROM cards WHERE is_default = 1 GROUP BY coalesce(oracle_id, id);",
+    )
+    .unwrap();
+    conn
+}
+
+const VISIONARY: &str = "Llanowar Visionary";
+
+#[test]
+fn oracle_text_without_reminder_and_self_references() {
+    let db = full_catalog();
+    // o: ignores reminder text, fo: doesn't.
+    check(&db, "o:blocked", &[]);
+    check(&db, "fo:blocked", &["Alesha, Sky Terror", "Rampaging Bear"]);
+    check(&db, r#"o:"when ~ enters""#, &[VISIONARY]);
+    check(
+        &db,
+        r#"o:"whenever ~ attacks, ~ deals""#,
+        &["Alesha, Sky Terror"],
+    );
+    check(&db, r#"o:"~ enters tapped""#, &["Tundra"]);
+    check(&db, r#"fo:"~ enters tapped""#, &["Tundra"]);
+    check(&db, "ft:blood", &["Alesha, Sky Terror"]);
+    check(&db, "wm:mirran", &["Alesha, Sky Terror"]);
+}
+
+#[test]
+fn regexes() {
+    let db = full_catalog();
+    check(&db, r"o:/^{T}: add/", &[VISIONARY]);
+    check(&db, r"o:/^when ~ enters/", &[VISIONARY]);
+    check(&db, r"name:/^stern/", &["Stern Angel"]);
+    check(
+        &db,
+        r"t:/^legendary.*human/",
+        &["Alesha, Sky Terror", "Pia, Partner"],
+    );
+    check(&db, r"t:/human$/", &["Pia, Partner"]);
+    check(&db, r"-o:/./ t:creature", &["Chicken Egg"]);
+}
+
+#[test]
+fn mana_costs_devotion_and_produces() {
+    let db = full_catalog();
+    check(&db, "m:{W/U}{W/U}", &["Hybrid Charm"]);
+    check(&db, "m:W t:creature", &["Stern Angel"]);
+    check(&db, "m>=2G", &[VISIONARY]);
+    check(&db, "m=2G", &[VISIONARY]);
+    check(
+        &db,
+        "m<3G t:creature",
+        &["Chicken Egg", VISIONARY, "Rampaging Bear"],
+    );
+    check(
+        &db,
+        "devotion:{g}",
+        &["Chicken Egg", VISIONARY, "Phyrexian Pod", "Rampaging Bear"],
+    );
+    check(&db, "devotion>={w}{w}", &["Stern Angel"]);
+    check(&db, "devotion={g}{g}", &[]);
+    check(&db, "produces=wu", &["Tundra"]);
+    check(&db, "produces:w", &["Tundra"]);
+    check(&db, "produces:c", &["Mutating Mesa"]);
+    check(&db, "is:hybrid", &["Hybrid Charm"]);
+    check(&db, "is:phyrexian", &["Phyrexian Pod"]);
+}
+
+#[test]
+fn numbers_counts_and_comparisons() {
+    let db = full_catalog();
+    check(&db, "pow>tou", &["Alesha, Sky Terror", "Pia, Partner"]);
+    check(&db, "pt>=10", &["The Flagship"]);
+    check(
+        &db,
+        "mv:even t:creature",
+        &["Alesha, Sky Terror", "Rampaging Bear", "Pia, Partner"],
+    );
+    check(&db, "c=2", &["Hybrid Charm"]);
+    check(&db, "prints>=3", &[VISIONARY]);
+    check(&db, "illustrations=2", &[VISIONARY]);
+    check(&db, "sets=2", &[VISIONARY]);
+    check(
+        &db,
+        "is:unique t:legendary",
+        &["Alesha, Sky Terror", "Pia, Partner", "The Flagship"],
+    );
+}
+
+#[test]
+fn flags() {
+    let db = full_catalog();
+    check(&db, "is:bear", &["Rampaging Bear"]);
+    check(&db, "is:frenchvanilla", &["Pia, Partner", "Stern Angel"]);
+    check(&db, "is:modal", &["Hybrid Charm"]);
+    check(&db, "is:manland", &["Mutating Mesa"]);
+    check(
+        &db,
+        "is:commander",
+        &["Alesha, Sky Terror", "The Flagship", "Pia, Partner"],
+    );
+    check(&db, "is:partner", &["Pia, Partner"]);
+    check(
+        &db,
+        "is:spell t:artifact",
+        &["Phyrexian Pod", "The Flagship"],
+    );
+    check(
+        &db,
+        "is:permanent -t:creature -t:land",
+        &["Phyrexian Pod", "The Flagship"],
+    );
+    check(
+        &db,
+        "is:historic",
+        &[
+            "Alesha, Sky Terror",
+            "Phyrexian Pod",
+            "The Flagship",
+            "Pia, Partner",
+        ],
+    );
+    check(&db, "is:party", &["Alesha, Sky Terror"]);
+    check(&db, "is:dual", &["Tundra"]);
+    check(&db, "is:showcase", &[VISIONARY]);
+    check(&db, "is:atypical", &[VISIONARY]);
+    check(&db, "not:reprint e:j25", &[]);
+}
+
+#[test]
+fn default_visibility() {
+    let db = full_catalog();
+    // Planes only with their type or a set term.
+    check(&db, "agyrem", &[]);
+    check(&db, "agyrem t:plane", &["Agyrem"]);
+    check(&db, "agyrem t:planeswalker", &[]);
+    check(&db, "agyrem include:extras", &["Agyrem"]);
+    // Memorabilia: revealed by any set term, even negated.
+    check(&db, "chicken", &["Chicken Egg"]);
+    check(&db, "robot -e:lea", &["Robot Chicken"]);
+    // Playtest cards only with is:funny.
+    check(&db, "is:funny", &["Chicken Egg", "Bin Chicken"]);
+    check(&db, "bin chicken", &[]);
+    // Other languages only with lang:.
+    let ids = |q: &str| -> Vec<String> {
+        let opts = SearchOptions {
+            limit: 100,
+            all_prints: true,
+        };
+        let mut v: Vec<String> = search(&db, q, &opts)
+            .unwrap()
+            .cards
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ids("visionary e:dom"), ["visionary"]);
+    assert_eq!(ids("visionary lang:fr"), ["visionary-fr"]);
+    assert_eq!(
+        ids("visionary e:dom lang:any"),
+        ["visionary", "visionary-fr"]
+    );
+}
+
+#[test]
+fn unique_prefer_order_and_display() {
+    let db = full_catalog();
+    let ids = |q: &str| -> Vec<String> {
+        search(&db, q, &SearchOptions::default())
+            .unwrap()
+            .cards
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    };
+    // Default: the newest typical printing (not the showcase one).
+    assert_eq!(ids("visionary"), ["visionary-2"]);
+    assert_eq!(ids("visionary prefer:oldest"), ["visionary"]);
+    assert_eq!(ids("visionary prefer:newest"), ["visionary-3"]);
+    assert_eq!(ids("visionary prefer:usd-high"), ["visionary-3"]);
+    assert_eq!(ids("visionary cheapest:usd"), ["visionary-2"]);
+    assert_eq!(ids("visionary prefer:atypical"), ["visionary-3"]);
+    assert_eq!(
+        ids("visionary unique:prints"),
+        ["visionary-2", "visionary", "visionary-3"]
+    );
+    assert_eq!(ids("visionary ++").len(), 3);
+    assert_eq!(ids("visionary unique:art"), ["visionary-2", "visionary-3"]);
+    assert_eq!(
+        ids("visionary unique:prints order:usd"),
+        ["visionary-3", "visionary", "visionary-2"]
+    );
+    assert_eq!(
+        ids("visionary unique:prints order:usd direction:asc"),
+        ["visionary-2", "visionary", "visionary-3"]
+    );
+    assert_eq!(
+        ids("visionary unique:prints order:released"),
+        ["visionary-3", "visionary-2", "visionary"]
+    );
+    // Order keys: missing values last, ties by name.
+    let names = |q: &str| names_with(&db, q, &SearchOptions::default());
+    assert_eq!(
+        names("t:creature order:cmc"),
+        [
+            "Chicken Egg",
+            "Pia, Partner",
+            "Rampaging Bear",
+            VISIONARY,
+            "Stern Angel",
+            "Alesha, Sky Terror"
+        ]
+    );
+    assert_eq!(names("t:legendary order:power")[0], "Pia, Partner");
+    assert_eq!(
+        names("t:legendary order:power direction:desc")[0],
+        "The Flagship"
+    );
+    assert_eq!(names("t:creature order:rarity")[0], "Alesha, Sky Terror");
+    let r = search(&db, "visionary display:text", &SearchOptions::default()).unwrap();
+    assert_eq!(r.display, Some(ast::DisplayMode::Text));
+    // all_prints is overridden by an explicit unique:.
+    let opts = SearchOptions {
+        limit: 100,
+        all_prints: true,
+    };
+    assert_eq!(search(&db, "visionary", &opts).unwrap().cards.len(), 3);
+    assert_eq!(
+        search(&db, "visionary unique:cards", &opts)
+            .unwrap()
+            .cards
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn sets_blocks_groups_dates_and_in() {
+    let db = full_catalog();
+    check(
+        &db,
+        "b:tst2 t:legendary",
+        &["Alesha, Sky Terror", "Pia, Partner", "The Flagship"],
+    );
+    check(&db, "g:j25", &[VISIONARY]);
+    check(&db, "date>dom t:elf", &[VISIONARY]);
+    check(&db, "date>=2024-01-01", &[VISIONARY]);
+    check(&db, "in:j25 e:dom", &[VISIONARY]);
+    check(&db, "in:fr", &[VISIONARY]);
+    check(&db, "st:expansion e:j25", &[VISIONARY]);
+    check(&db, "st:draft_innovation", &[]);
+    check(&db, "year>=2023 -is:reprint", &[]);
+}
+
+/// Result counts and names for parity checks against Scryfall. Reads one
+/// query per line from `PARITY_QUERIES` (a file), prints
+/// `query\tcount\tid|set|cn|name;…` (all results, in order) per line.
+/// `cargo test --release -p mooligan-core parity_dump -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn parity_dump() {
+    let Ok(db) = std::env::var("MOOLIGAN_DB") else {
+        return;
+    };
+    let conn = db::open_read_only(&db).unwrap();
+    let file = std::env::var("PARITY_QUERIES").unwrap();
+    let out = std::env::var("PARITY_OUT").unwrap();
+    let mut lines = Vec::new();
+    for q in std::fs::read_to_string(file).unwrap().lines() {
+        if q.trim().is_empty() {
+            continue;
+        }
+        let opts = SearchOptions {
+            limit: 200_000,
+            all_prints: false,
+        };
+        let t = std::time::Instant::now();
+        let line = match search(&conn, q, &opts) {
+            Ok(r) => {
+                let cards: Vec<String> = r
+                    .cards
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}|{}|{}|{}",
+                            c.oracle_id.clone().unwrap_or_default(),
+                            c.set_code,
+                            c.collector_number,
+                            c.name
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{q}\t{}\t{:.1}\t{}",
+                    r.cards.len(),
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    cards.join(";;")
+                )
+            }
+            Err(e) => format!("{q}\tERR\t0\t{e}"),
+        };
+        lines.push(line);
+    }
+    std::fs::write(out, lines.join("\n")).unwrap();
+}
+
+#[test]
+fn in_booster() {
+    let db = db::open_in_memory().unwrap();
+    let mut boosted = card("relic", "Booster Relic", "Legendary Artifact");
+    boosted.oracle_id = Some("o-relic");
+    boosted.extra = vec![("booster", n(1))];
+    let mut reprint = card("relic-promo", "Booster Relic", "Legendary Artifact");
+    reprint.oracle_id = Some("o-relic");
+    reprint.set = "prm";
+    let mut never = card("gift", "Gift Box Relic", "Legendary Artifact");
+    never.oracle_id = Some("o-gift");
+    for c in [boosted, reprint, never] {
+        insert(&db, &c);
+    }
+    check(&db, "in:booster", &["Booster Relic"]);
+    check(&db, "t:legendary -in:booster", &["Gift Box Relic"]);
+    check(&db, "is:booster", &["Booster Relic"]);
+    // `in:` looks across printings: the promo matches through its sibling.
+    let ids: Vec<String> = search(
+        &db,
+        "in:booster -is:booster",
+        &SearchOptions {
+            limit: 10,
+            all_prints: true,
+        },
+    )
+    .unwrap()
+    .cards
+    .into_iter()
+    .map(|c| c.id)
+    .collect();
+    assert_eq!(ids, ["relic-promo"]);
 }

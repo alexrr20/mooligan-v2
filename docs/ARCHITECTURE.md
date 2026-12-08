@@ -59,7 +59,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 
 - Source: [Scryfall bulk data](https://scryfall.com/docs/api/bulk-data), not the per-request API.
 - Imported into local SQLite on each device and refreshed periodically. Not synced through Postgres.
-- Searchable fully offline with a subset of Scryfall's syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`.
+- Searchable fully offline with Scryfall's full search syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`. Some results still differ slightly from scryfall.com; see [SEARCH_PARITY.md](SEARCH_PARITY.md).
 - Card images are fetched on demand from Scryfall's image CDN and cached on disk.
 
 ### User data (synced)

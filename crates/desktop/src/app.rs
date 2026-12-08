@@ -1,10 +1,12 @@
-//! The main window's root view: search bar on top, results grid below, and
-//! the card detail panel on the right when a card is open.
+//! The main window's root view: a custom title bar holding the search box,
+//! the results grid below, and the card detail panel on the right when a
+//! card is open.
 
-use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, TitlebarOptions, Window,
+    WindowOptions, div, point, px,
 };
 
 use crate::card_detail::{CardDetailView, DetailEvent, PANEL_WIDTH};
@@ -16,6 +18,68 @@ use crate::search_view::{SearchEvent, SearchView};
 /// Decoded images kept in memory: a screenful of grid rows plus the detail
 /// panel, with room to scroll back without re-decoding.
 const DECODED_IMAGES: usize = 160;
+
+/// Height of the title bar, which doubles as the search toolbar.
+const TITLE_BAR_HEIGHT: f32 = 44.;
+/// Width of the title bar's side slots (the app name and the search summary).
+/// Equal widths keep the search box centered in the window.
+const TITLE_BAR_SIDE: f32 = 170.;
+/// macOS traffic light buttons are this tall; they're centered in the bar.
+const TRAFFIC_LIGHT_SIZE: f32 = 14.;
+
+/// Window options for a window whose root view draws [`title_bar`] instead of
+/// the system's title bar.
+pub fn window_options() -> WindowOptions {
+    let inset = (TITLE_BAR_HEIGHT - TRAFFIC_LIGHT_SIZE) / 2.;
+    let base = TitleBar::window_options();
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Mooligan".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(inset), px(inset))),
+        }),
+        ..base
+    }
+}
+
+/// The window's title bar: the app name, `center` (the search box), and
+/// `end` (the search summary). It drags the window, zooms it on double click,
+/// and draws the window buttons on Windows and Linux.
+fn title_bar(center: Option<AnyElement>, end: Option<AnyElement>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let side = px(TITLE_BAR_SIDE);
+    let bar = TitleBar::new().h(px(TITLE_BAR_HEIGHT));
+    // Clear the traffic lights, which sit further in than in a stock bar.
+    #[cfg(target_os = "macos")]
+    let bar = bar.pl(px(TITLE_BAR_HEIGHT - TRAFFIC_LIGHT_SIZE + 60.));
+    bar
+        .bg(theme.background)
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .w(side)
+                .flex_shrink_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child("Mooligan"),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .justify_center()
+                .children(center.map(|c| div().w_full().max_w(px(640.)).child(c))),
+        )
+        .child(
+            h_flex()
+                .w(side)
+                .flex_shrink_0()
+                .justify_end()
+                .pr_3()
+                .children(end),
+        )
+}
 
 /// What to show at launch (from the command line).
 #[derive(Default)]
@@ -60,6 +124,8 @@ impl MooliganApp {
                 let decoded = cx.new(|cx| LruImageCache::new(DECODED_IMAGES, cx));
                 let search = cx.new(|cx| SearchView::new(catalog.clone(), window, cx));
                 let grid = cx.new(|cx| CardGrid::new(decoded.clone(), cx));
+                // The title bar shows the search box and its status.
+                subscriptions.push(cx.observe(&search, |_, _, cx| cx.notify()));
                 subscriptions.push(cx.subscribe(&search, |this, _, event, cx| match event {
                     SearchEvent::Results(cards) => {
                         if let Some(ready) = this.ready() {
@@ -160,19 +226,24 @@ impl Render for MooliganApp {
         let grid_width = window.viewport_size().width - panel;
         ready.grid.update(cx, |grid, _| grid.set_width(grid_width));
 
+        let search = ready.search.read(cx);
+        let input = search.render_input().into_any_element();
+        let summary = search.render_summary(cx).into_any_element();
+        let problem = search.render_problem(cx).map(|problem| {
+            div()
+                .px_4()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(problem)
+        });
+
         let theme = cx.theme();
         v_flex()
             .size_full()
             .bg(theme.background)
-            .child(
-                div()
-                    .px_4()
-                    .pt_3()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(ready.search.clone()),
-            )
+            .child(title_bar(Some(input), Some(summary), cx))
+            .children(problem)
             .child(
                 h_flex()
                     .flex_1()
@@ -201,12 +272,11 @@ fn no_catalog(error: &OpenError, cx: &Context<MooliganApp>) -> impl IntoElement 
             format!("{}: {e}", path.display()),
         ),
     };
-    v_flex()
-        .size_full()
+    let message = v_flex()
+        .flex_1()
         .items_center()
         .justify_center()
         .gap_3()
-        .bg(theme.background)
         .child(
             div()
                 .text_xl()
@@ -234,5 +304,10 @@ fn no_catalog(error: &OpenError, cx: &Context<MooliganApp>) -> impl IntoElement 
         )
         .child(div().text_sm().text_color(theme.muted_foreground).child(
             "Then restart Mooligan, or point it at a catalog with --db <path> or MOOLIGAN_DB.",
-        ))
+        ));
+    v_flex()
+        .size_full()
+        .bg(theme.background)
+        .child(title_bar(None, None, cx))
+        .child(message)
 }
