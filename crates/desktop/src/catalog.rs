@@ -88,6 +88,7 @@ impl Catalog {
         let opts = SearchOptions {
             limit: RESULT_LIMIT,
             all_prints: false,
+            ..Default::default()
         };
         let conn = self.lock();
         let results = guard(|| search::search(&conn, query, &opts)).map_err(|e| match e {

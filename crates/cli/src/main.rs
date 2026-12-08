@@ -105,6 +105,7 @@ fn main() -> Result<()> {
             let opts = search::SearchOptions {
                 limit,
                 all_prints: prints,
+                ..Default::default()
             };
             let started = std::time::Instant::now();
             let results = search::search(&conn, &query, &opts)?;

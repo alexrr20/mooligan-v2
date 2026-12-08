@@ -46,6 +46,9 @@ pub struct SearchOptions {
     /// `true`: every matching printing, as if the query said
     /// `unique:prints` (a `unique:` keyword in the query still wins).
     pub all_prints: bool,
+    /// Only printings in the user's collection (`collection_cards`). Needs a
+    /// user connection ([`crate::db::open_user`]).
+    pub owned_only: bool,
 }
 
 impl Default for SearchOptions {
@@ -53,6 +56,7 @@ impl Default for SearchOptions {
         Self {
             limit: 100,
             all_prints: false,
+            owned_only: false,
         }
     }
 }
@@ -91,6 +95,22 @@ pub fn search(
     })
 }
 
+/// The printing that represents an Oracle card when no printing is given
+/// (what `unique:cards` shows): Scryfall's default preference among the
+/// default-language printings, falling back to any printing. `None` if the
+/// catalog has no printing of `oracle_id` (`coalesce(oracle_id, id)`).
+pub fn default_printing(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    let pref = sql::preference(&sql::Settings::default());
+    conn.prepare_cached(&format!(
+        "SELECT cards.id FROM cards
+         WHERE cards.oracle_id = ?1 OR (cards.oracle_id IS NULL AND cards.id = ?1)
+         ORDER BY cards.is_default DESC, {pref} DESC, cards.id LIMIT 1"
+    ))?
+    .query_row([oracle_id], |r| r.get(0))
+    .optional()
+}
+
 struct Built {
     sql: String,
     params: Vec<rusqlite::types::Value>,
@@ -117,6 +137,11 @@ fn build_query(expr: &Expr, opts: &SearchOptions) -> Built {
     // and SQLite evaluates AND left to right.
     let mut conds: Vec<String> = compiled.sql.into_iter().collect();
     conds.extend(sql::visibility(settings));
+    if opts.owned_only {
+        conds.push(
+            "cards.id IN (SELECT card_id FROM collection_cards WHERE deleted_at IS NULL)".into(),
+        );
+    }
     if let Some(c) = settings.cheapest {
         conds.push(format!(
             "{} IS NOT NULL",

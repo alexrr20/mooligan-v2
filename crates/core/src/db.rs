@@ -221,6 +221,203 @@ CREATE TABLE sets (
 ) WITHOUT ROWID;
 "#;
 
+/// User data: decks and the collection. Lives in its own database file
+/// (see [`open_user`]), separate from the catalog, so rebuilding or deleting
+/// the catalog never touches it. Applied in order; the user database's own
+/// `PRAGMA user_version` counts them. Append only.
+const USER_MIGRATIONS: &[&str] = &[USER_SCHEMA_V1];
+
+/// Schema version of a fully migrated user database.
+pub const USER_SCHEMA_VERSION: usize = USER_MIGRATIONS.len();
+
+/// Decks and collection.
+///
+/// Sync-ready conventions (see docs/ARCHITECTURE.md), on every table:
+/// - `id` is a client-generated UUIDv7 ([`crate::ids::new_id`]).
+/// - `created_at` / `updated_at` / `deleted_at` are Unix milliseconds
+///   ([`crate::ids::now_ms`]). Every write sets `updated_at`.
+/// - Deletes are soft: set `deleted_at` (and `updated_at`). Every read
+///   filters `deleted_at IS NULL`. A soft-deleted slot row is revived (not
+///   re-inserted) when the same card is added again, so the unique indexes
+///   below can cover deleted rows too.
+/// - No foreign keys into the catalog: cards are referenced by Scryfall
+///   printing id (`card_id`) plus `oracle_id` (the card regardless of
+///   printing; `coalesce(cards.oracle_id, cards.id)` from the catalog), so a
+///   row stays meaningful if its printing disappears from a future catalog.
+/// - Quantities are always > 0; a quantity set to 0 soft-deletes the row.
+///
+/// `decks.format` is a key of [`crate::model::format::ALL`] or NULL (no
+/// format). `deck_cards.board` is a [`crate::model::Board`] key;
+/// `collection_cards.finish` / `condition` are [`crate::model::Finish`] /
+/// [`crate::model::Condition`] keys and `lang` a Scryfall language code.
+const USER_SCHEMA_V1: &str = r#"
+CREATE TABLE user_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE decks (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    format      TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    deleted_at  INTEGER
+);
+
+CREATE TABLE deck_cards (
+    id         TEXT PRIMARY KEY,
+    deck_id    TEXT NOT NULL REFERENCES decks (id),
+    board      TEXT NOT NULL,
+    card_id    TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    quantity   INTEGER NOT NULL CHECK (quantity > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE UNIQUE INDEX deck_cards_slot ON deck_cards (deck_id, board, card_id);
+
+CREATE TABLE collection_cards (
+    id         TEXT PRIMARY KEY,
+    card_id    TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    finish     TEXT NOT NULL DEFAULT 'nonfoil',
+    condition  TEXT NOT NULL DEFAULT 'nm',
+    lang       TEXT NOT NULL DEFAULT 'en',
+    quantity   INTEGER NOT NULL CHECK (quantity > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE UNIQUE INDEX collection_slot ON collection_cards (card_id, finish, condition, lang);
+CREATE INDEX collection_oracle ON collection_cards (oracle_id);
+"#;
+
+/// Why [`open_user`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum UserOpenError {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    /// The catalog to attach doesn't exist (run `mooligan import` first).
+    #[error("card catalog not found at {0}")]
+    CatalogMissing(std::path::PathBuf),
+    #[error("catalog schema is version {found}, this build needs {expected}")]
+    CatalogSchemaVersion { found: usize, expected: usize },
+    #[error("user data schema is version {found}, newer than this build's {expected}")]
+    UserSchemaTooNew { found: usize, expected: usize },
+}
+
+/// Open (creating if needed) the user database at `user_path`, run its
+/// migrations, and attach the card catalog at `catalog_path` read-only as
+/// schema `catalog`.
+///
+/// Catalog tables are **not** in `main`, so SQL on this connection names
+/// them unqualified (`cards`, `card_images`, …) and SQLite finds them in the
+/// attached catalog; user tables are unqualified too. Writing that way also
+/// works on [`open_user_in_memory`], where both live in `main`. Never write
+/// `catalog.cards`. Everything that works on a catalog connection (search,
+/// [`crate::cards`]) works on this one.
+///
+/// The catalog must exist and be at [`SCHEMA_VERSION`]. The search SQL
+/// functions are registered.
+pub fn open_user(
+    user_path: impl AsRef<Path>,
+    catalog_path: impl AsRef<Path>,
+) -> Result<Connection, UserOpenError> {
+    let catalog_path = catalog_path.as_ref();
+    if !catalog_path.is_file() {
+        return Err(UserOpenError::CatalogMissing(catalog_path.to_path_buf()));
+    }
+    let mut conn = Connection::open(user_path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    crate::search::functions::register(&conn)?;
+    migrate_user(&mut conn)?;
+
+    // A URI so the attachment itself is read-only.
+    let uri = format!("file:{}?mode=ro", uri_path(catalog_path));
+    conn.execute("ATTACH DATABASE ?1 AS catalog", [uri])?;
+    let found: usize = conn.query_row("PRAGMA catalog.user_version", [], |r| r.get(0))?;
+    if found != SCHEMA_VERSION {
+        return Err(UserOpenError::CatalogSchemaVersion {
+            found,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    Ok(conn)
+}
+
+/// In-memory database with both the catalog and the user schema in `main`,
+/// for tests: insert catalog rows like in a catalog test, then call the user
+/// data APIs on the same connection.
+pub fn open_user_in_memory() -> Result<Connection, UserOpenError> {
+    let mut conn = open_in_memory()?;
+    migrate_user(&mut conn)?;
+    Ok(conn)
+}
+
+/// Percent-encode the characters that are special in an SQLite URI path.
+fn uri_path(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = String::new();
+    for c in abs.to_string_lossy().chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Run the user migrations. The user schema's version lives in
+/// `user_meta.schema_version`, not `PRAGMA user_version`, so the user
+/// schema can share a database with the catalog in tests.
+fn migrate_user(conn: &mut Connection) -> Result<(), UserOpenError> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_master WHERE name = 'user_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    let current: usize = if has_meta {
+        conn.query_row(
+            "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM user_meta
+                              WHERE key = 'schema_version'), 0)",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    if current > USER_SCHEMA_VERSION {
+        return Err(UserOpenError::UserSchemaTooNew {
+            found: current,
+            expected: USER_SCHEMA_VERSION,
+        });
+    }
+    for (i, sql) in USER_MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO user_meta (key, value) VALUES ('schema_version', ?1)",
+            [(i + 1).to_string()],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     #[error("database error: {0}")]
@@ -372,6 +569,52 @@ mod tests {
             Err(OpenError::SchemaVersion { found: 1, .. })
         ));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn user_db_attaches_catalog() {
+        let cat = temp_db("user");
+        let user = cat.with_file_name("user.sqlite");
+        assert!(matches!(
+            open_user(&user, &cat),
+            Err(UserOpenError::CatalogMissing(_))
+        ));
+        open(&cat)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO cards (id, oracle_id, name, name_folded, lang, layout, set_code,
+                                    set_name, collector_number, rarity, released_at)
+                 VALUES ('c', 'o', 'Opt', 'opt', 'en', 'normal', 'xln', 'Ixalan', '65',
+                         'common', '2017-09-29')",
+            )
+            .unwrap();
+        let conn = open_user(&user, &cat).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM cards WHERE id = 'c'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Opt");
+        conn.execute(
+            "INSERT INTO decks (id, name, created_at, updated_at) VALUES ('d', 'D', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(conn.execute("DELETE FROM cards", []).is_err(), "catalog is read-only");
+        drop(conn);
+        // Reopening keeps the data and doesn't re-run migrations.
+        let conn = open_user(&user, &cat).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM decks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    #[test]
+    fn user_in_memory_has_both_schemas() {
+        let conn = open_user_in_memory().unwrap();
+        for t in ["cards", "decks", "deck_cards", "collection_cards"] {
+            conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+        }
     }
 
     #[test]
