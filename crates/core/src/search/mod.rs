@@ -111,6 +111,32 @@ pub fn default_printing(conn: &Connection, oracle_id: &str) -> rusqlite::Result<
     .optional()
 }
 
+/// `query`'s conditions as an SQL boolean over one row of a table named
+/// `cards`, with its bound parameters (numbered `?1`, `?2`, …), for
+/// filtering other tables by a search (e.g. the collection:
+/// `card_id IN (SELECT cards.id FROM cards WHERE <filter>)`).
+///
+/// Search's default visibility rules ([`sql::visibility`]) are included, so
+/// a filter hides what a search would (other-language printings without a
+/// `lang:` term, tokens without `t:token`, …). Display keywords (`unique:`,
+/// `order:`, `prefer:`, `cheapest:`, `display:`) are ignored. A blank
+/// query is a parse error; callers decide what blank means.
+pub(crate) fn card_filter(query: &str) -> Result<(String, Vec<rusqlite::types::Value>), Error> {
+    let compiled = sql::compile(&parse(query)?);
+    let conds: Vec<String> = compiled
+        .sql
+        .into_iter()
+        .chain(sql::visibility(&compiled.settings))
+        .map(|c| format!("({c})"))
+        .collect();
+    let sql = if conds.is_empty() {
+        "1".to_string()
+    } else {
+        conds.join(" AND ")
+    };
+    Ok((sql, compiled.params))
+}
+
 struct Built {
     sql: String,
     params: Vec<rusqlite::types::Value>,

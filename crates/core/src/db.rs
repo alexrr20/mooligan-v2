@@ -598,7 +598,10 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(conn.execute("DELETE FROM cards", []).is_err(), "catalog is read-only");
+        assert!(
+            conn.execute("DELETE FROM cards", []).is_err(),
+            "catalog is read-only"
+        );
         drop(conn);
         // Reopening keeps the data and doesn't re-run migrations.
         let conn = open_user(&user, &cat).unwrap();

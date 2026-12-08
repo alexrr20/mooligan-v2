@@ -28,10 +28,46 @@
 //! quantities, `(SET) 123` printings, `*F*`/`*E*` finish markers, `//` and
 //! `#` comments. Without any header, a blank line after main-deck cards
 //! starts the sideboard (MTGO).
+//!
+//! Also accepted: `// Sideboard`-style comment headers (Moxfield),
+//! `Creatures (20)` category headings, `4 x` quantities and a missing
+//! quantity (1), TappedOut's `*CMDR*`, Archidekt's `[Category]` (a board
+//! when it names one) and `^Tag^` suffixes. A blank line right after a
+//! `Commander`/`Companion` block returns to the main deck.
+
+mod exporter;
+mod parser;
+mod resolver;
+#[cfg(test)]
+mod tests;
 
 use rusqlite::Connection;
 
 use crate::model::{Board, Finish};
+
+pub use parser::MAX_QUANTITY;
+
+/// MTG Arena set codes that differ from Scryfall's, as (Arena, Scryfall),
+/// lowercase. Arena calls Dominaria `DAR`; Alchemy's yearly codes (`Y22`,
+/// …) span several Scryfall sets and aren't mapped: lines naming them fall
+/// back to the card's default printing.
+const ARENA_SET_CODES: &[(&str, &str)] = &[("dar", "dom")];
+
+/// Scryfall's code for a set code as written in a list (lowercase).
+fn scryfall_set_code(code: &str) -> &str {
+    ARENA_SET_CODES
+        .iter()
+        .find(|(arena, _)| *arena == code)
+        .map_or(code, |(_, scryfall)| scryfall)
+}
+
+/// Arena's code for a Scryfall set code (lowercase).
+fn arena_set_code(code: &str) -> &str {
+    ARENA_SET_CODES
+        .iter()
+        .find(|(_, scryfall)| *scryfall == code)
+        .map_or(code, |(arena, _)| arena)
+}
 
 /// Which text format to export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +117,7 @@ pub struct ParsedList {
 /// Parse a deck list in any of the supported formats. Never fails: lines it
 /// can't read go to [`ParsedList::errors`].
 pub fn parse(text: &str) -> ParsedList {
-    let _ = text;
-    todo!("decklist::parse")
+    parser::parse(text)
 }
 
 /// A parsed line matched to a printing in the catalog.
@@ -96,7 +131,9 @@ pub struct ResolvedEntry {
     /// The card's canonical name in the catalog.
     pub name: String,
     /// `false` when the line named a printing (`(SET) 123`) that isn't in
-    /// the catalog and the card's default printing was used instead.
+    /// the catalog and the card's default printing was used instead. (When
+    /// only the number is unknown, the set's preferred printing is used,
+    /// still `false`.)
     pub printing_matched: bool,
 }
 
@@ -116,9 +153,14 @@ pub struct Resolved {
 /// `(SET)`, the preferred printing in that set; otherwise the card's default
 /// printing ([`crate::search::default_printing`]). Tokens and other extras
 /// only match when nothing else does.
+///
+/// Arena's own set codes are understood (`DAR` is Scryfall's `dom`), and
+/// Alchemy's `A-Name` falls back to `Name` when the catalog lacks the
+/// rebalanced card. Same-named cards (folding drops punctuation, so "Lava
+/// Axe" meets the playtest "Lava, Axe") prefer the one printed in the named
+/// set, then the one written exactly so, then one legal somewhere.
 pub fn resolve(conn: &Connection, list: &ParsedList) -> rusqlite::Result<Resolved> {
-    let _ = (conn, list);
-    todo!("decklist::resolve")
+    resolver::resolve(conn, list)
 }
 
 /// A line to export.
@@ -147,6 +189,8 @@ pub struct Exported {
 /// Write `entries` as a deck list in `style`, boards in the order the
 /// format expects, cards within a board in the given order (callers sort).
 /// `name` adds an Arena `About`/`Name` header (ignored for MTGO).
+/// Lines that come out identical are merged (MTGO lists two printings of a
+/// card as one line); entries with quantity 0 are skipped.
 /// [`Board::Maybe`] is only written in Arena style (as `Maybeboard`).
 pub fn export(
     conn: &Connection,
@@ -154,8 +198,7 @@ pub fn export(
     entries: &[ExportEntry],
     style: Style,
 ) -> rusqlite::Result<Exported> {
-    let _ = (conn, name, entries, style);
-    todo!("decklist::export")
+    exporter::export(conn, name, entries, style)
 }
 
 /// What an import into a deck or the collection did.

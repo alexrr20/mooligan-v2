@@ -1,0 +1,643 @@
+use rusqlite::{Connection, params};
+
+use super::*;
+use crate::decks::tests::catalog;
+
+fn slot(card: &str, finish: Finish, condition: Condition, lang: Option<&str>) -> Slot {
+    Slot {
+        card_id: card.into(),
+        finish,
+        condition,
+        lang: lang.map(Into::into),
+    }
+}
+
+fn foil(card: &str) -> Slot {
+    slot(card, Finish::Foil, Condition::NearMint, None)
+}
+
+fn all(conn: &Connection) -> Vec<CollectionEntry> {
+    list(
+        conn,
+        &ListOptions {
+            limit: 1000,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .entries
+}
+
+/// `(card_id, finish, condition, lang, quantity)` of the live entries, by name.
+fn summary(conn: &Connection) -> Vec<(String, Finish, Condition, String, u32)> {
+    all(conn)
+        .into_iter()
+        .map(|e| (e.card_id, e.finish, e.condition, e.lang, e.quantity))
+        .collect()
+}
+
+fn entry(
+    card: &str,
+    finish: Finish,
+    condition: Condition,
+    lang: &str,
+    n: u32,
+) -> (String, Finish, Condition, String, u32) {
+    (card.into(), finish, condition, lang.into(), n)
+}
+
+/// Every row, deleted ones too: `(card_id, finish, quantity, deleted)`.
+fn raw_rows(conn: &Connection) -> Vec<(String, String, String, String, u32, bool)> {
+    conn.prepare(
+        "SELECT card_id, finish, condition, lang, quantity, deleted_at IS NOT NULL
+         FROM collection_cards ORDER BY card_id, finish, condition, lang",
+    )
+    .unwrap()
+    .query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn ids(page: &CollectionPage) -> Vec<&str> {
+    page.entries.iter().map(|e| e.card_id.as_str()).collect()
+}
+
+use Condition::{LightlyPlayed as Lp, NearMint as Nm};
+use Finish::{Foil, Nonfoil};
+
+// ---------------------------------------------------------------------------
+// Writes
+
+#[test]
+fn add_and_remove_copies() {
+    let conn = catalog();
+    assert_eq!(add(&conn, &Slot::new("bolt-m10"), 2).unwrap(), 2);
+    assert_eq!(add(&conn, &Slot::new("bolt-m10"), 1).unwrap(), 3);
+    let row_id = all(&conn)[0].id.clone();
+    assert_eq!(add(&conn, &Slot::new("bolt-m10"), -5).unwrap(), 0);
+    assert!(all(&conn).is_empty());
+    assert_eq!(
+        raw_rows(&conn),
+        [(
+            "bolt-m10".into(),
+            "nonfoil".into(),
+            "nm".into(),
+            "en".into(),
+            3,
+            true
+        )]
+    );
+    assert_eq!(add(&conn, &Slot::new("bolt-m10"), -1).unwrap(), 0);
+    // Revived, not re-inserted.
+    assert_eq!(add(&conn, &Slot::new("bolt-m10"), 1).unwrap(), 1);
+    let e = &all(&conn)[0];
+    assert_eq!(e.id, row_id);
+    assert_eq!(e.quantity, 1);
+    assert_eq!(raw_rows(&conn).len(), 1);
+}
+
+#[test]
+fn slots_are_distinct_by_finish_condition_and_language() {
+    let conn = catalog();
+    add(&conn, &Slot::new("bolt-m10"), 1).unwrap();
+    add(&conn, &foil("bolt-m10"), 2).unwrap();
+    add(&conn, &slot("bolt-m10", Nonfoil, Lp, None), 3).unwrap();
+    add(&conn, &slot("bolt-m10", Nonfoil, Nm, Some(" JA ")), 4).unwrap();
+    // `None` is the printing's own language.
+    add(&conn, &slot("bolt-m10", Nonfoil, Nm, Some("en")), 10).unwrap();
+    assert_eq!(
+        summary(&conn),
+        [
+            entry("bolt-m10", Nonfoil, Nm, "en", 11),
+            entry("bolt-m10", Nonfoil, Nm, "ja", 4),
+            entry("bolt-m10", Nonfoil, Lp, "en", 3),
+            entry("bolt-m10", Foil, Nm, "en", 2),
+        ],
+        "finish, then condition, then language"
+    );
+}
+
+#[test]
+fn writes_validate_and_store_oracle_ids() {
+    let conn = catalog();
+    assert!(matches!(
+        add(&conn, &Slot::new("nope"), 1),
+        Err(Error::UnknownCard(id)) if id == "nope"
+    ));
+    assert!(matches!(
+        set_quantity(&conn, &slot("nope", Nonfoil, Nm, Some("en")), 1),
+        Err(Error::UnknownCard(_))
+    ));
+    add(&conn, &Slot::new("nooracle"), 1).unwrap();
+    add(&conn, &Slot::new("bolt-2xm"), 1).unwrap();
+    let oracle: Vec<(String, String)> = all(&conn)
+        .into_iter()
+        .map(|e| (e.card_id, e.oracle_id))
+        .collect();
+    assert!(oracle.contains(&("nooracle".into(), "nooracle".into())));
+    assert!(oracle.contains(&("bolt-2xm".into(), "o-bolt".into())));
+}
+
+#[test]
+fn set_quantity_sets_deletes_and_skips_unchanged() {
+    let conn = catalog();
+    set_quantity(&conn, &Slot::new("cs"), 4).unwrap();
+    let before = all(&conn)[0].updated_at;
+    set_quantity(&conn, &Slot::new("cs"), 4).unwrap();
+    assert_eq!(all(&conn)[0].updated_at, before, "unchanged: not rewritten");
+    set_quantity(&conn, &Slot::new("cs"), 2).unwrap();
+    let after = all(&conn)[0].clone();
+    assert_eq!(after.quantity, 2);
+    assert!(after.updated_at > before);
+    set_quantity(&conn, &Slot::new("cs"), 0).unwrap();
+    assert!(all(&conn).is_empty());
+    set_quantity(&conn, &Slot::new("cs"), 0).unwrap();
+    assert_eq!(raw_rows(&conn).len(), 1);
+}
+
+#[test]
+fn printing_missing_from_catalog() {
+    let conn = catalog();
+    conn.execute(
+        "INSERT INTO collection_cards (id, card_id, oracle_id, finish, condition, lang,
+                                       quantity, created_at, updated_at)
+         VALUES ('row', 'old', 'o-bolt', 'nonfoil', 'nm', 'en', 2, 1, 1)",
+        [],
+    )
+    .unwrap();
+    let e = &all(&conn)[0];
+    assert_eq!(e.card, None);
+    assert_eq!(e.oracle_id, "o-bolt");
+    assert_eq!(e.unit_usd(), None);
+    // Changeable with an explicit language, not without.
+    assert!(matches!(
+        add(&conn, &Slot::new("old"), 1),
+        Err(Error::UnknownCard(_))
+    ));
+    let s = slot("old", Nonfoil, Nm, Some("en"));
+    assert_eq!(add(&conn, &s, 1).unwrap(), 3);
+    assert_eq!(add(&conn, &s, -3).unwrap(), 0);
+    assert!(matches!(add(&conn, &s, 1), Err(Error::UnknownCard(_))));
+}
+
+#[test]
+fn update_entry_in_place() {
+    let conn = catalog();
+    add(&conn, &Slot::new("bolt-m10"), 3).unwrap();
+    let e = all(&conn)[0].clone();
+    update_entry(&conn, &e.id, &slot("bolt-2xm", Foil, Lp, Some("de"))).unwrap();
+    let u = all(&conn)[0].clone();
+    assert_eq!(u.id, e.id, "same row");
+    assert_eq!(
+        (
+            u.card_id.as_str(),
+            u.finish,
+            u.condition,
+            u.lang.as_str(),
+            u.quantity
+        ),
+        ("bolt-2xm", Foil, Lp, "de", 3)
+    );
+    assert!(u.updated_at > e.updated_at);
+    // Same slot: nothing to do.
+    update_entry(&conn, &e.id, &slot("bolt-2xm", Foil, Lp, Some("de"))).unwrap();
+    assert_eq!(all(&conn)[0], u);
+}
+
+#[test]
+fn update_entry_merges() {
+    let conn = catalog();
+    add(&conn, &Slot::new("bolt-m10"), 3).unwrap();
+    add(&conn, &foil("bolt-m10"), 1).unwrap();
+    let nonfoil = all(&conn)
+        .into_iter()
+        .find(|e| e.finish == Nonfoil)
+        .unwrap();
+    update_entry(&conn, &nonfoil.id, &foil("bolt-m10")).unwrap();
+    assert_eq!(summary(&conn), [entry("bolt-m10", Foil, Nm, "en", 4)]);
+    assert_eq!(raw_rows(&conn).len(), 2, "the old row is soft-deleted");
+
+    // Into a soft-deleted row: revived with the entry's copies.
+    let foil_entry = all(&conn)[0].clone();
+    update_entry(&conn, &foil_entry.id, &Slot::new("bolt-m10")).unwrap();
+    assert_eq!(summary(&conn), [entry("bolt-m10", Nonfoil, Nm, "en", 4)]);
+    assert_eq!(all(&conn)[0].id, nonfoil.id);
+    assert_eq!(raw_rows(&conn).len(), 2);
+}
+
+#[test]
+fn update_entry_validates() {
+    let conn = catalog();
+    add(&conn, &Slot::new("bolt-m10"), 1).unwrap();
+    let e = all(&conn)[0].clone();
+    assert!(matches!(
+        update_entry(&conn, "nope", &Slot::new("bolt-m10")),
+        Err(Error::NotFound(id)) if id == "nope"
+    ));
+    assert!(matches!(
+        update_entry(&conn, &e.id, &Slot::new("nope")),
+        Err(Error::UnknownCard(_))
+    ));
+    add(&conn, &Slot::new("bolt-m10"), -1).unwrap();
+    assert!(matches!(
+        update_entry(&conn, &e.id, &foil("bolt-m10")),
+        Err(Error::NotFound(_))
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+
+/// bolt-m10 ×4 ($2), bolt-2xm foil ×1 ($5), guide ×1 ($3), cs ×2 ($1),
+/// elf ×1 (no price), mountain ×10 (no price).
+fn sample(conn: &Connection) {
+    add(conn, &Slot::new("bolt-m10"), 4).unwrap();
+    add(conn, &foil("bolt-2xm"), 1).unwrap();
+    add(conn, &Slot::new("guide"), 1).unwrap();
+    add(conn, &Slot::new("cs"), 2).unwrap();
+    add(conn, &Slot::new("elf"), 1).unwrap();
+    add(conn, &Slot::new("mountain"), 10).unwrap();
+}
+
+#[test]
+fn list_sorts() {
+    let conn = catalog();
+    sample(&conn);
+    let page = |sort| {
+        list(
+            &conn,
+            &ListOptions {
+                sort,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let by_name = page(Sort::Name);
+    assert_eq!(by_name.total, 6);
+    assert_eq!(
+        ids(&by_name),
+        ["cs", "guide", "bolt-2xm", "bolt-m10", "elf", "mountain"],
+        "by name, then newest printing"
+    );
+    assert_eq!(
+        ids(&page(Sort::Value)),
+        ["bolt-m10", "bolt-2xm", "guide", "cs", "elf", "mountain"],
+        "8, 5, 3, 2, then unpriced by name"
+    );
+    assert_eq!(
+        ids(&page(Sort::Set)),
+        ["cs", "bolt-2xm", "elf", "guide", "bolt-m10", "mountain"],
+        "newest set first, then collector number"
+    );
+    add(&conn, &Slot::new("elf"), 1).unwrap();
+    assert_eq!(ids(&page(Sort::Updated))[0], "elf");
+    assert_eq!(ids(&page(Sort::Updated))[1], "mountain");
+
+    let e = &by_name.entries[2];
+    assert_eq!(e.card.as_ref().unwrap().name, "Lightning Bolt");
+    assert_eq!(e.unit_usd(), Some(5.0), "foil price");
+    assert_eq!(by_name.entries[3].unit_usd(), Some(2.0));
+}
+
+#[test]
+fn list_pages() {
+    let conn = catalog();
+    sample(&conn);
+    let page = |limit, offset| {
+        list(
+            &conn,
+            &ListOptions {
+                limit,
+                offset,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let p = page(2, 0);
+    assert_eq!((ids(&p), p.total), (vec!["cs", "guide"], 6));
+    let p = page(2, 4);
+    assert_eq!((ids(&p), p.total), (vec!["elf", "mountain"], 6));
+    let p = page(2, 6);
+    assert_eq!((p.entries.len(), p.total), (0, 6));
+    let p = page(0, 0);
+    assert_eq!((p.entries.len(), p.total), (0, 6));
+}
+
+#[test]
+fn list_filters_with_search_syntax() {
+    let conn = catalog();
+    sample(&conn);
+    let query = |q: &str| {
+        list(
+            &conn,
+            &ListOptions {
+                query: q.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let p = query("t:instant");
+    assert_eq!(ids(&p), ["cs", "bolt-2xm", "bolt-m10"]);
+    assert_eq!(p.total, 3);
+    // Every printing matches, not one per card.
+    assert_eq!(ids(&query("lightning")), ["bolt-2xm", "bolt-m10"]);
+    assert_eq!(ids(&query("c:r -t:land e:2xm")), ["bolt-2xm"]);
+    assert_eq!(ids(&query("  ")).len(), 6, "blank lists everything");
+    assert_eq!(query("t:planeswalker").total, 0);
+    assert!(matches!(
+        list(
+            &conn,
+            &ListOptions {
+                query: "function:removal".into(),
+                ..Default::default()
+            }
+        ),
+        Err(Error::Search(_))
+    ));
+}
+
+#[test]
+fn list_query_follows_search_visibility() {
+    let conn = catalog();
+    sample(&conn);
+    // A Japanese printing, as an `all_cards` import stores it.
+    conn.execute(
+        "INSERT INTO cards (id, oracle_id, name, name_folded, lang, layout, set_code, set_name,
+                            collector_number, rarity, released_at, type_line, is_default)
+         VALUES ('bolt-ja', 'o-bolt', 'Lightning Bolt', 'lightningbolt', 'ja', 'normal',
+                 'm10', 'M10', '146', 'common', '2009-07-17', 'Instant', 0)",
+        [],
+    )
+    .unwrap();
+    add(&conn, &Slot::new("bolt-ja"), 1).unwrap();
+    let query = |q: &str| {
+        list(
+            &conn,
+            &ListOptions {
+                query: q.into(),
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        all(&conn)
+            .iter()
+            .find(|e| e.card_id == "bolt-ja")
+            .unwrap()
+            .lang,
+        "ja"
+    );
+    assert!(!ids(&query("lightning")).contains(&"bolt-ja"));
+    assert!(ids(&query("lightning lang:ja")).contains(&"bolt-ja"));
+    assert_eq!(query("").total, 7);
+}
+
+#[test]
+fn stats_totals() {
+    let conn = catalog();
+    assert_eq!(stats(&conn).unwrap(), Stats::default());
+    sample(&conn);
+    add(&conn, &slot("cs", Nonfoil, Lp, None), 1).unwrap();
+    let s = stats(&conn).unwrap();
+    assert_eq!(s.cards, 5, "bolt, guide, cs, elf, mountain");
+    assert_eq!(s.printings, 6);
+    assert_eq!(s.copies, 4 + 1 + 1 + 2 + 1 + 10 + 1);
+    // 4×2 + 1×5 (foil) + 3 + 3×1; elf and mountain have no price.
+    assert!((s.value_usd - 19.0).abs() < 1e-9, "{}", s.value_usd);
+    // Nonfoil EUR only: 4×1.5.
+    assert!((s.value_eur - 6.0).abs() < 1e-9, "{}", s.value_eur);
+    // Deleted entries don't count.
+    set_quantity(&conn, &Slot::new("mountain"), 0).unwrap();
+    assert_eq!(stats(&conn).unwrap().copies, 10);
+}
+
+#[test]
+fn owned_counts_by_oracle() {
+    let conn = catalog();
+    sample(&conn);
+    add(&conn, &slot("bolt-m10", Nonfoil, Lp, Some("ja")), 2).unwrap();
+    let counts = owned_counts(&conn, &["o-bolt", "o-cs", "o-krenko", "nope"]).unwrap();
+    assert_eq!(
+        counts,
+        HashMap::from([("o-bolt".to_string(), 7), ("o-cs".to_string(), 2)])
+    );
+    assert!(owned_counts(&conn, &[]).unwrap().is_empty());
+}
+
+#[test]
+fn entries_for_card_lists_every_printing() {
+    let conn = catalog();
+    sample(&conn);
+    add(&conn, &slot("bolt-m10", Nonfoil, Lp, None), 1).unwrap();
+    add(&conn, &foil("bolt-m10"), 1).unwrap();
+    let got: Vec<(String, Finish, Condition)> = entries_for_card(&conn, "o-bolt")
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.card_id, e.finish, e.condition))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("bolt-2xm".into(), Foil, Nm),
+            ("bolt-m10".into(), Nonfoil, Nm),
+            ("bolt-m10".into(), Nonfoil, Lp),
+            ("bolt-m10".into(), Foil, Nm),
+        ]
+    );
+    assert!(entries_for_card(&conn, "o-krenko").unwrap().is_empty());
+}
+
+#[test]
+fn unknown_finish_keys_are_skipped() {
+    let conn = catalog();
+    add(&conn, &Slot::new("cs"), 1).unwrap();
+    conn.execute(
+        "INSERT INTO collection_cards (id, card_id, oracle_id, finish, condition, lang,
+                                       quantity, created_at, updated_at)
+         VALUES ('future', 'cs', 'o-cs', 'galaxy', 'nm', 'en', 1, 1, 1)",
+        params![],
+    )
+    .unwrap();
+    let page = list(&conn, &ListOptions::default()).unwrap();
+    assert_eq!((page.entries.len(), page.total), (1, 1));
+    assert_eq!(entries_for_card(&conn, "o-cs").unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Text import / export (use `decklist`)
+
+#[test]
+fn import_adds() {
+    let conn = catalog();
+    add(&conn, &Slot::new("bolt-m10"), 1).unwrap();
+    let report = import_text(
+        &conn,
+        "4 Lightning Bolt (M10) 146\n\
+         1 Lightning Bolt (M10) 146 *F*\n\
+         2 Lightning Bolt (M10) 146\n\
+         Sideboard\n\
+         2 Counterspell\n\
+         1 Not A Card\n",
+        ImportMode::Add,
+    )
+    .unwrap();
+    assert_eq!(report.cards_added, 9);
+    assert_eq!(report.unresolved.len(), 1);
+    assert_eq!(
+        summary(&conn),
+        [
+            entry("cs", Nonfoil, Nm, "en", 2),
+            entry("bolt-m10", Nonfoil, Nm, "en", 7),
+            entry("bolt-m10", Foil, Nm, "en", 1),
+        ]
+    );
+}
+
+#[test]
+fn import_replaces() {
+    let conn = catalog();
+    sample(&conn);
+    add(&conn, &slot("bolt-m10", Nonfoil, Lp, None), 1).unwrap();
+    let report = import_text(
+        &conn,
+        "3 Lightning Bolt (M10) 146\n1 Goblin Guide *E*\n",
+        ImportMode::Replace,
+    )
+    .unwrap();
+    assert_eq!(report.cards_added, 4);
+    assert_eq!(
+        summary(&conn),
+        [
+            entry("guide", Finish::Etched, Nm, "en", 1),
+            entry("bolt-m10", Nonfoil, Nm, "en", 3),
+        ]
+    );
+    // Others soft-deleted, kept slot updated in place.
+    assert_eq!(raw_rows(&conn).iter().filter(|r| r.5).count(), 6);
+}
+
+#[test]
+fn export_lists_printings_and_finishes() {
+    let conn = catalog();
+    sample(&conn);
+    add(&conn, &slot("bolt-m10", Nonfoil, Lp, Some("ja")), 2).unwrap();
+    let out = export_text(&conn, Style::Arena).unwrap();
+    assert!(out.missing.is_empty());
+    let text = &out.text;
+    let pos = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} in {text}"));
+    assert!(pos("Counterspell") < pos("Goblin Guide"));
+    assert!(pos("Goblin Guide") < pos("Lightning Bolt"));
+    assert!(pos("Llanowar Elves") < pos("Mountain"));
+    assert!(text.contains("*F*"), "{text}");
+
+    // Round trip: conditions and languages merge, finishes survive.
+    let fresh = catalog();
+    import_text(&fresh, text, ImportMode::Add).unwrap();
+    assert_eq!(stats(&fresh).unwrap().copies, stats(&conn).unwrap().copies);
+    let finishes = |c: &Connection| -> Vec<(String, Finish, u32)> {
+        let mut v: Vec<_> = all(c)
+            .into_iter()
+            .map(|e| (e.card_id, e.finish, e.quantity))
+            .collect();
+        v.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        v
+    };
+    let mut expected = finishes(&conn);
+    // The two bolt-m10 nonfoil piles (NM en ×4, LP ja ×2) become one.
+    expected.retain(|e| !(e.0 == "bolt-m10" && e.2 == 2));
+    for e in &mut expected {
+        if e.0 == "bolt-m10" && e.1 == Nonfoil {
+            e.2 = 6;
+        }
+    }
+    assert_eq!(finishes(&fresh), expected);
+}
+
+/// Smoke test on the real catalog with a scratch user database:
+/// `cargo test --release -p mooligan-core collection_real_db -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn collection_real_db() {
+    let catalog = std::env::var("MOOLIGAN_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite")
+        });
+    if !catalog.exists() {
+        eprintln!("no database at {}", catalog.display());
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mooligan-coll-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = crate::db::open_user(dir.join("user.sqlite"), &catalog).unwrap();
+
+    let ids: Vec<String> = conn
+        .prepare("SELECT id FROM cards WHERE is_default = 1 ORDER BY id LIMIT 5000")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let t = std::time::Instant::now();
+    for id in &ids {
+        add(&conn, &Slot::new(id.as_str()), 2).unwrap();
+    }
+    eprintln!("5000 add calls: {:?}", t.elapsed());
+
+    let time = |label: &str, f: &mut dyn FnMut()| {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            f();
+            times.push(t.elapsed());
+        }
+        times.sort();
+        eprintln!("{label}: median {:?} (min {:?})", times[2], times[0]);
+    };
+    for sort in [Sort::Name, Sort::Updated, Sort::Value, Sort::Set] {
+        time(&format!("list {sort:?} 200"), &mut || {
+            let p = list(
+                &conn,
+                &ListOptions {
+                    sort,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p.total, 5000);
+        });
+    }
+    for q in ["t:creature", "c:g cmc<=3", r#"o:"draw a card""#, "bolt"] {
+        time(&format!("list query {q}"), &mut || {
+            let p = list(
+                &conn,
+                &ListOptions {
+                    query: q.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(p.total <= 5000);
+        });
+    }
+    time("stats", &mut || {
+        stats(&conn).unwrap();
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
