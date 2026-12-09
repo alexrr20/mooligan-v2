@@ -95,17 +95,22 @@ pub fn search(
     })
 }
 
-/// The printing that represents an Oracle card when no printing is given
-/// (what `unique:cards` shows): Scryfall's default preference among the
-/// default-language printings, falling back to any printing. `None` if the
-/// catalog has no printing of `oracle_id` (`coalesce(oracle_id, id)`).
+/// The printing to use for an Oracle card when a deck list or collection
+/// names none: Scryfall's default preference (what `unique:cards` shows)
+/// among the default-language printings, except that printings you can't
+/// play in a sanctioned event (memorabilia such as 30th Anniversary or
+/// gold-bordered cards, box sets like Secret Lair, Un-sets) only win when
+/// there's nothing else. Falls back to any printing. `None` if the catalog
+/// has no printing of `oracle_id` (`coalesce(oracle_id, id)`).
 pub fn default_printing(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension as _;
     let pref = sql::preference(&sql::Settings::default());
     conn.prepare_cached(&format!(
         "SELECT cards.id FROM cards
          WHERE cards.oracle_id = ?1 OR (cards.oracle_id IS NULL AND cards.id = ?1)
-         ORDER BY cards.is_default DESC, {pref} DESC, cards.id LIMIT 1"
+         ORDER BY cards.is_default DESC,
+                  cards.set_type NOT IN ('memorabilia', 'box', 'funny') DESC,
+                  {pref} DESC, cards.id LIMIT 1"
     ))?
     .query_row([oracle_id], |r| r.get(0))
     .optional()
