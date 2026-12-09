@@ -46,6 +46,9 @@ pub struct SearchOptions {
     /// `true`: every matching printing, as if the query said
     /// `unique:prints` (a `unique:` keyword in the query still wins).
     pub all_prints: bool,
+    /// Only printings in the user's collection (`collection_cards`). Needs a
+    /// user connection ([`crate::db::open_user`]).
+    pub owned_only: bool,
 }
 
 impl Default for SearchOptions {
@@ -53,6 +56,7 @@ impl Default for SearchOptions {
         Self {
             limit: 100,
             all_prints: false,
+            owned_only: false,
         }
     }
 }
@@ -91,6 +95,53 @@ pub fn search(
     })
 }
 
+/// The printing to use for an Oracle card when a deck list or collection
+/// names none: Scryfall's default preference (what `unique:cards` shows)
+/// among the default-language printings, except that printings you can't
+/// play in a sanctioned event (memorabilia such as 30th Anniversary or
+/// gold-bordered cards, box sets like Secret Lair, Un-sets) only win when
+/// there's nothing else. Falls back to any printing. `None` if the catalog
+/// has no printing of `oracle_id` (`coalesce(oracle_id, id)`).
+pub fn default_printing(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    let pref = sql::preference(&sql::Settings::default());
+    conn.prepare_cached(&format!(
+        "SELECT cards.id FROM cards
+         WHERE cards.oracle_id = ?1 OR (cards.oracle_id IS NULL AND cards.id = ?1)
+         ORDER BY cards.is_default DESC,
+                  cards.set_type NOT IN ('memorabilia', 'box', 'funny') DESC,
+                  {pref} DESC, cards.id LIMIT 1"
+    ))?
+    .query_row([oracle_id], |r| r.get(0))
+    .optional()
+}
+
+/// `query`'s conditions as an SQL boolean over one row of a table named
+/// `cards`, with its bound parameters (numbered `?1`, `?2`, …), for
+/// filtering other tables by a search (e.g. the collection:
+/// `card_id IN (SELECT cards.id FROM cards WHERE <filter>)`).
+///
+/// Search's default visibility rules ([`sql::visibility`]) are included, so
+/// a filter hides what a search would (other-language printings without a
+/// `lang:` term, tokens without `t:token`, …). Display keywords (`unique:`,
+/// `order:`, `prefer:`, `cheapest:`, `display:`) are ignored. A blank
+/// query is a parse error; callers decide what blank means.
+pub(crate) fn card_filter(query: &str) -> Result<(String, Vec<rusqlite::types::Value>), Error> {
+    let compiled = sql::compile(&parse(query)?);
+    let conds: Vec<String> = compiled
+        .sql
+        .into_iter()
+        .chain(sql::visibility(&compiled.settings))
+        .map(|c| format!("({c})"))
+        .collect();
+    let sql = if conds.is_empty() {
+        "1".to_string()
+    } else {
+        conds.join(" AND ")
+    };
+    Ok((sql, compiled.params))
+}
+
 struct Built {
     sql: String,
     params: Vec<rusqlite::types::Value>,
@@ -117,6 +168,11 @@ fn build_query(expr: &Expr, opts: &SearchOptions) -> Built {
     // and SQLite evaluates AND left to right.
     let mut conds: Vec<String> = compiled.sql.into_iter().collect();
     conds.extend(sql::visibility(settings));
+    if opts.owned_only {
+        conds.push(
+            "cards.id IN (SELECT card_id FROM collection_cards WHERE deleted_at IS NULL)".into(),
+        );
+    }
     if let Some(c) = settings.cheapest {
         conds.push(format!(
             "{} IS NOT NULL",

@@ -102,6 +102,11 @@ pub(super) fn import_file(conn: &mut Connection, path: &Path) -> Result<ImportSt
         meta.execute(params!["catalog.unknown_formats", unknown])?;
     }
     tx.commit()?;
+    // An import rewrites the whole catalog through the WAL; fold it back
+    // into the database file now instead of leaving a WAL as large as the
+    // catalog until some later checkpoint. Best effort: a reader holding
+    // the WAL open just makes this a partial checkpoint.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     Ok(stats)
 }
 

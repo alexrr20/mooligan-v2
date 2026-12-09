@@ -40,7 +40,8 @@ impl ParseError {
 
 /// Parse a query into an expression tree.
 pub fn parse(query: &str) -> Result<Expr, ParseError> {
-    let toks = tokenize(query)?;
+    let mut toks = tokenize(query)?;
+    dangling_operators_as_words(&mut toks, query);
     let mut p = Parser {
         toks,
         i: 0,
@@ -55,6 +56,27 @@ pub fn parse(query: &str) -> Result<Expr, ParseError> {
         return Err(ParseError::at("unmatched ')'", t.span));
     }
     Ok(expr)
+}
+
+/// `and` / `or` with no term on one side (`rin and`, `or a`, `(a or)`)
+/// is read as a name word instead of an operator. Lots of card names
+/// contain "and" (Rin and Seri, Order and Chaos), and a query typed one
+/// word at a time (as-you-type search) passes through `rin and` on the way
+/// to `rin and seri`; an error there is just noise. Left to right, so in
+/// `a or or b` the second `or` (whose left side is an operator) is the word.
+fn dangling_operators_as_words(toks: &mut [Token], query: &str) {
+    for i in 0..toks.len() {
+        if !matches!(toks[i].tok, Tok::And | Tok::Or) {
+            continue;
+        }
+        let no_left =
+            i == 0 || matches!(toks[i - 1].tok, Tok::LParen | Tok::Neg | Tok::And | Tok::Or);
+        let no_right = toks.get(i + 1).is_none_or(|t| matches!(t.tok, Tok::RParen));
+        if no_left || no_right {
+            let span = toks[i].span;
+            toks[i].tok = Tok::Word(query[span.start..span.end].to_string());
+        }
+    }
 }
 
 struct Parser {

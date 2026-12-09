@@ -1,0 +1,288 @@
+//! Blocking access to the user's data (decks and collection), shared by the
+//! views, plus a revision counter that tells views when that data changed.
+//!
+//! Like [`crate::catalog`]: every method does SQLite work and must run off
+//! the UI thread (inside `cx.background_spawn`, see [`run`]). The connection
+//! is the user database with the catalog attached read-only
+//! ([`db::open_user`]), behind a mutex, and every core call is guarded so a
+//! panic becomes an error message.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task, Window};
+use mooligan_core::collection::{
+    self, CollectionEntry, CollectionPage, ImportMode, ListOptions, Slot, Stats,
+};
+use mooligan_core::db;
+use mooligan_core::decklist::{Exported, ImportReport, Style};
+use mooligan_core::decks::{self, Deck, DeckList, DeckSummary, DeckUpdate};
+use mooligan_core::legality::Issue;
+use mooligan_core::model::Board;
+use rusqlite::Connection;
+
+use crate::catalog::guard;
+
+#[derive(Clone)]
+pub struct UserData {
+    conn: Arc<Mutex<Connection>>,
+}
+
+/// Everything the deck editor shows about one deck.
+pub struct DeckPage {
+    pub list: DeckList,
+    /// Empty when the deck is legal or has no format.
+    pub issues: Vec<Issue>,
+    /// Copies owned per Oracle id (any printing).
+    pub owned: HashMap<String, u32>,
+}
+
+/// One page of the collection plus its totals.
+pub struct CollectionView {
+    pub page: CollectionPage,
+    pub stats: Stats,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+/// Run a core call under the lock, turning errors and panics into a message.
+macro_rules! call {
+    ($self:ident, |$conn:ident| $body:expr) => {{
+        let $conn = $self.lock();
+        let $conn: &Connection = &$conn;
+        guard(|| $body).map_err(|e| e.to_string())
+    }};
+}
+
+impl UserData {
+    /// Open (creating if needed) the user database at `path`, attaching the
+    /// catalog at `catalog`.
+    pub fn open(path: &Path, catalog: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            return Err(format!("can't create {}: {e}", dir.display()));
+        }
+        let conn = db::open_user(path, catalog).map_err(|e| e.to_string())?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Decks.
+
+    pub fn list_decks(&self) -> Result<Vec<DeckSummary>> {
+        call!(self, |c| decks::list_decks(c))
+    }
+
+    pub fn create_deck(&self, name: &str, format: Option<&str>) -> Result<Deck> {
+        call!(self, |c| decks::create_deck(c, name, format))
+    }
+
+    pub fn rename_deck(&self, id: &str, name: &str) -> Result<Deck> {
+        let update = DeckUpdate {
+            name: Some(name.to_string()),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, id, &update))
+    }
+
+    pub fn set_deck_format(&self, id: &str, format: Option<&str>) -> Result<Deck> {
+        let update = DeckUpdate {
+            format: Some(format.map(str::to_string)),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, id, &update))
+    }
+
+    pub fn duplicate_deck(&self, id: &str, name: &str) -> Result<Deck> {
+        call!(self, |c| decks::duplicate_deck(c, id, name))
+    }
+
+    pub fn delete_deck(&self, id: &str) -> Result<()> {
+        call!(self, |c| decks::delete_deck(c, id))
+    }
+
+    /// The deck with its legality issues and owned counts, or `None` if it
+    /// was deleted.
+    pub fn deck_page(&self, id: &str) -> Result<Option<DeckPage>> {
+        call!(self, |c| {
+            let Some(list) = decks::deck(c, id)? else {
+                return Ok(None);
+            };
+            let issues = decks::check_legality(c, id)?;
+            let owned = decks::owned_counts(c, id)?;
+            Ok::<_, decks::Error>(Some(DeckPage {
+                list,
+                issues,
+                owned,
+            }))
+        })
+    }
+
+    pub fn deck(&self, id: &str) -> Result<Option<DeckList>> {
+        call!(self, |c| decks::deck(c, id))
+    }
+
+    pub fn add_to_deck(&self, deck: &str, board: Board, card_id: &str, delta: i32) -> Result<u32> {
+        call!(self, |c| decks::add_card(c, deck, board, card_id, delta))
+    }
+
+    pub fn set_deck_quantity(
+        &self,
+        deck: &str,
+        board: Board,
+        card_id: &str,
+        quantity: u32,
+    ) -> Result<()> {
+        call!(self, |c| decks::set_quantity(
+            c, deck, board, card_id, quantity
+        ))
+    }
+
+    pub fn move_card(
+        &self,
+        deck: &str,
+        card_id: &str,
+        from: Board,
+        to: Board,
+        quantity: u32,
+    ) -> Result<()> {
+        call!(self, |c| decks::move_card(
+            c, deck, card_id, from, to, quantity
+        ))
+    }
+
+    pub fn set_printing(
+        &self,
+        deck: &str,
+        board: Board,
+        card_id: &str,
+        new_card_id: &str,
+    ) -> Result<()> {
+        call!(self, |c| decks::set_printing(
+            c,
+            deck,
+            board,
+            card_id,
+            new_card_id
+        ))
+    }
+
+    pub fn import_deck(
+        &self,
+        name: Option<&str>,
+        text: &str,
+        format: Option<&str>,
+    ) -> Result<(Deck, ImportReport)> {
+        call!(self, |c| decks::import_text(c, name, text, format))
+    }
+
+    pub fn replace_deck(&self, id: &str, text: &str) -> Result<ImportReport> {
+        call!(self, |c| decks::replace_from_text(c, id, text))
+    }
+
+    pub fn export_deck(&self, id: &str, style: Style) -> Result<Exported> {
+        call!(self, |c| decks::export_text(c, id, style))
+    }
+
+    // Collection.
+
+    pub fn collection(&self, opts: &ListOptions) -> Result<CollectionView> {
+        call!(self, |c| {
+            let page = collection::list(c, opts)?;
+            let stats = collection::stats(c)?;
+            Ok::<_, collection::Error>(CollectionView { page, stats })
+        })
+    }
+
+    pub fn collection_add(&self, slot: &Slot, delta: i32) -> Result<u32> {
+        call!(self, |c| collection::add(c, slot, delta))
+    }
+
+    pub fn collection_entries(&self, oracle_id: &str) -> Result<Vec<CollectionEntry>> {
+        call!(self, |c| collection::entries_for_card(c, oracle_id))
+    }
+
+    pub fn import_collection(&self, text: &str, mode: ImportMode) -> Result<ImportReport> {
+        call!(self, |c| collection::import_text(c, text, mode))
+    }
+
+    pub fn export_collection(&self, style: Style) -> Result<Exported> {
+        call!(self, |c| collection::export_text(c, style))
+    }
+}
+
+/// Counters bumped after every write, so views showing that data reload.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct Revision {
+    pub decks: u64,
+    pub collection: u64,
+}
+
+struct GlobalRevision(Entity<Revision>);
+
+impl Global for GlobalRevision {}
+
+pub fn init(cx: &mut App) {
+    let revision = cx.new(|_| Revision::default());
+    cx.set_global(GlobalRevision(revision));
+}
+
+impl Revision {
+    pub fn global(cx: &App) -> Entity<Revision> {
+        cx.global::<GlobalRevision>().0.clone()
+    }
+
+    pub fn current(cx: &App) -> Revision {
+        *Self::global(cx).read(cx)
+    }
+
+    pub fn decks_changed(cx: &mut App) {
+        Self::global(cx).update(cx, |r, cx| {
+            r.decks += 1;
+            cx.notify();
+        });
+    }
+
+    pub fn collection_changed(cx: &mut App) {
+        Self::global(cx).update(cx, |r, cx| {
+            r.collection += 1;
+            cx.notify();
+        });
+    }
+}
+
+/// Run blocking `work` on a background thread, then `done` with its result
+/// on the view (skipped if the view is gone). Dropping the task cancels the
+/// `done` step.
+pub fn run<V: 'static, T: Send + 'static>(
+    cx: &mut Context<V>,
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&mut V, T, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let task = cx.background_spawn(async move { work() });
+    cx.spawn(async move |this, cx| {
+        let result = task.await;
+        let _ = this.update(cx, |this, cx| done(this, result, cx));
+    })
+}
+
+/// Like [`run`], with the window (for dialogs and notifications).
+pub fn run_in<V: 'static, T: Send + 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&mut V, T, &mut Window, &mut Context<V>) + 'static,
+) -> Task<()> {
+    let task = cx.background_spawn(async move { work() });
+    cx.spawn_in(window, async move |this, cx| {
+        let result = task.await;
+        let _ = this.update_in(cx, |this, window, cx| done(this, result, window, cx));
+    })
+}

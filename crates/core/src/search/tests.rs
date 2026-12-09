@@ -1092,6 +1092,7 @@ fn images_from_card_images() {
     let opts = SearchOptions {
         limit: 100,
         all_prints: true,
+        ..Default::default()
     };
     let r = search(&db, "aether or bolt", &opts).unwrap().cards;
     let images: Vec<_> = r
@@ -1356,6 +1357,7 @@ fn all_prints_ordered_by_name_then_preference() {
     let opts = SearchOptions {
         limit: 100,
         all_prints: true,
+        ..Default::default()
     };
     let r = search(&db, "elves or bears", &opts).unwrap().cards;
     assert_eq!(
@@ -1380,6 +1382,7 @@ fn ordering_and_limit() {
         &SearchOptions {
             limit: 2,
             all_prints: false,
+            ..Default::default()
         },
     );
     assert_eq!(two, all[..2]);
@@ -1389,7 +1392,8 @@ fn ordering_and_limit() {
             "t:creature",
             &SearchOptions {
                 limit: 0,
-                all_prints: false
+                all_prints: false,
+                ..Default::default()
             }
         )
         .is_empty()
@@ -1451,6 +1455,7 @@ fn real_db_bench() {
         let opts = SearchOptions {
             limit: 25,
             all_prints: false,
+            ..Default::default()
         };
         let mut times = Vec::new();
         let mut n = 0;
@@ -1540,6 +1545,7 @@ fn has_more_flag() {
     let opts = |limit| SearchOptions {
         limit,
         all_prints: false,
+        ..Default::default()
     };
     let exact = search(&db, "c:c", &opts(n)).unwrap();
     assert_eq!((exact.cards.len(), exact.has_more), (n, false));
@@ -1953,6 +1959,7 @@ fn default_visibility() {
         let opts = SearchOptions {
             limit: 100,
             all_prints: true,
+            ..Default::default()
         };
         let mut v: Vec<String> = search(&db, q, &opts)
             .unwrap()
@@ -2032,6 +2039,7 @@ fn unique_prefer_order_and_display() {
     let opts = SearchOptions {
         limit: 100,
         all_prints: true,
+        ..Default::default()
     };
     assert_eq!(search(&db, "visionary", &opts).unwrap().cards.len(), 3);
     assert_eq!(
@@ -2082,6 +2090,7 @@ fn parity_dump() {
         let opts = SearchOptions {
             limit: 200_000,
             all_prints: false,
+            ..Default::default()
         };
         let t = std::time::Instant::now();
         let line = match search(&conn, q, &opts) {
@@ -2137,6 +2146,7 @@ fn in_booster() {
         &SearchOptions {
             limit: 10,
             all_prints: true,
+            ..Default::default()
         },
     )
     .unwrap()

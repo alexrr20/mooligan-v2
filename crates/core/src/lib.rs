@@ -1,9 +1,19 @@
-//! Shared domain logic for Mooligan: card catalog, search, and (later) decks,
-//! collections and sync. UIs (GPUI desktop, SwiftUI/Compose via UniFFI) sit on top.
+//! Shared domain logic for Mooligan: card catalog, search, decks,
+//! collection and (later) sync. UIs (GPUI desktop, SwiftUI/Compose via
+//! UniFFI) sit on top.
+//!
+//! Two SQLite files: the card catalog (rebuilt from Scryfall, see
+//! [`catalog`]) and the user's data (decks, collection; see
+//! [`db::open_user`]), which attaches the catalog read-only.
 
 pub mod cards;
 pub mod catalog;
+pub mod collection;
 pub mod db;
+pub mod decklist;
+pub mod decks;
+pub mod ids;
+pub mod legality;
 pub mod mana;
 pub mod model;
 pub mod search;

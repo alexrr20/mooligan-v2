@@ -233,3 +233,147 @@ pub mod text {
         }
     }
 }
+
+/// Where a card sits in a deck. Stored as [`Board::as_str`] in
+/// `deck_cards.board`; **never rename the stored keys**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Board {
+    /// The deck itself (Arena's "Deck", MTGO's main list).
+    Main,
+    Sideboard,
+    /// The commander(s) / oathbreaker and signature spell of a
+    /// commander-style deck.
+    Commander,
+    Companion,
+    /// Cards being considered; never counted or checked for legality.
+    Maybe,
+}
+
+impl Board {
+    /// Every board, in display order.
+    pub const ALL: [Board; 5] = [
+        Board::Commander,
+        Board::Companion,
+        Board::Main,
+        Board::Sideboard,
+        Board::Maybe,
+    ];
+
+    /// Storage key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Board::Main => "main",
+            Board::Sideboard => "side",
+            Board::Commander => "commander",
+            Board::Companion => "companion",
+            Board::Maybe => "maybe",
+        }
+    }
+
+    /// Inverse of [`Board::as_str`].
+    pub fn from_key(key: &str) -> Option<Board> {
+        Board::ALL.into_iter().find(|b| b.as_str() == key)
+    }
+
+    /// Human-readable name ("Sideboard").
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Board::Main => "Main deck",
+            Board::Sideboard => "Sideboard",
+            Board::Commander => "Commander",
+            Board::Companion => "Companion",
+            Board::Maybe => "Maybeboard",
+        }
+    }
+}
+
+/// A physical card's finish, as in Scryfall's `finishes`. Stored as
+/// [`Finish::as_str`]; **never rename the stored keys**.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Finish {
+    #[default]
+    Nonfoil,
+    Foil,
+    Etched,
+}
+
+impl Finish {
+    pub const ALL: [Finish; 3] = [Finish::Nonfoil, Finish::Foil, Finish::Etched];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Finish::Nonfoil => "nonfoil",
+            Finish::Foil => "foil",
+            Finish::Etched => "etched",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Finish> {
+        Finish::ALL.into_iter().find(|f| f.as_str() == key)
+    }
+}
+
+/// A physical card's condition (TCGplayer's scale). Stored as
+/// [`Condition::as_str`]; **never rename the stored keys**.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Condition {
+    #[default]
+    NearMint,
+    LightlyPlayed,
+    ModeratelyPlayed,
+    HeavilyPlayed,
+    Damaged,
+}
+
+impl Condition {
+    pub const ALL: [Condition; 5] = [
+        Condition::NearMint,
+        Condition::LightlyPlayed,
+        Condition::ModeratelyPlayed,
+        Condition::HeavilyPlayed,
+        Condition::Damaged,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Condition::NearMint => "nm",
+            Condition::LightlyPlayed => "lp",
+            Condition::ModeratelyPlayed => "mp",
+            Condition::HeavilyPlayed => "hp",
+            Condition::Damaged => "dmg",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Condition> {
+        Condition::ALL.into_iter().find(|c| c.as_str() == key)
+    }
+
+    /// Short label ("NM").
+    pub fn label(self) -> &'static str {
+        match self {
+            Condition::NearMint => "NM",
+            Condition::LightlyPlayed => "LP",
+            Condition::ModeratelyPlayed => "MP",
+            Condition::HeavilyPlayed => "HP",
+            Condition::Damaged => "DMG",
+        }
+    }
+}
+
+#[cfg(test)]
+mod user_key_tests {
+    use super::{Board, Condition, Finish};
+
+    #[test]
+    fn keys_round_trip() {
+        for b in Board::ALL {
+            assert_eq!(Board::from_key(b.as_str()), Some(b));
+        }
+        for f in Finish::ALL {
+            assert_eq!(Finish::from_key(f.as_str()), Some(f));
+        }
+        for c in Condition::ALL {
+            assert_eq!(Condition::from_key(c.as_str()), Some(c));
+        }
+    }
+}

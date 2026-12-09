@@ -12,8 +12,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
-    ParentElement as _, SharedString, Styled as _, StyledText, Subscription, Task,
-    UnderlineStyle, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, StyledText, Subscription, Task, UnderlineStyle,
+    Window, div, px,
 };
 use mooligan_core::model::CardSummary;
 
@@ -81,6 +81,10 @@ impl SearchView {
         });
         self.debounce = None;
         self.run_search(cx);
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn on_input_event(

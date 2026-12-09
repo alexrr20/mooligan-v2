@@ -21,6 +21,8 @@ flate2 = "1"
 unicode-normalization = "0.1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+# Client-generated row ids for user data (sync-ready, time-ordered).
+uuid = { version = "1", features = ["v7"] }
 # Desktop (GPUI). `gpui-kit` pins a matching set of `gpui-pre` snapshot
 # crates (GPUI core + platform) and re-exports them along with gpui-component
 # and its icon assets, so the app depends on this one crate.

@@ -1,5 +1,7 @@
 //! The card detail side panel: one printing's image, rules text, set info,
-//! prices and legality, plus the list of other printings.
+//! prices and legality, plus the list of other printings. With user data, it
+//! also shows (and changes) how many copies are owned, adds the card to a
+//! deck, and, when opened from a deck, edits that deck slot.
 //!
 //! The panel scrolls as a virtualized `list`: item 0 is everything above the
 //! printings, then one item per printing. Staples like Sol Ring have well
@@ -8,9 +10,12 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
@@ -19,12 +24,16 @@ use gpui_kit::{
     list, px,
 };
 use mooligan_core::cards::{CardDetail, CardFace};
-use mooligan_core::model::CardSummary;
+use mooligan_core::collection::{CollectionEntry, Slot};
+use mooligan_core::decks::DeckSummary;
 use mooligan_core::model::format::{self, Status};
+use mooligan_core::model::{Board, CardSummary, Condition, Finish};
 
 use crate::card_grid::CARD_ASPECT;
 use crate::catalog::{CardPage, Catalog};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::ui;
+use crate::user_data::{Revision, UserData, run, run_in};
 
 pub const PANEL_WIDTH: f32 = 440.;
 const PADDING: f32 = 16.;
@@ -47,8 +56,34 @@ enum State {
     Failed(SharedString),
 }
 
+/// The deck slot the panel was opened from (deck editor rows).
+#[derive(Clone, PartialEq)]
+pub struct DeckSlot {
+    pub deck_id: String,
+    pub board: Board,
+    /// The slot's printing.
+    pub card_id: String,
+}
+
+/// The user's data about the shown card.
+#[derive(Default)]
+struct Owned {
+    /// Every collection entry of the card (any printing).
+    entries: Vec<CollectionEntry>,
+    decks: Vec<DeckSummary>,
+    /// Name of the context deck and copies in the context slot.
+    slot: Option<(String, u32)>,
+}
+
 pub struct CardDetailView {
     catalog: Catalog,
+    user: Option<UserData>,
+    slot: Option<DeckSlot>,
+    owned: Option<Owned>,
+    owned_load: Option<Task<()>>,
+    revision: Revision,
+    foil: bool,
+    add_board: Board,
     card_id: String,
     state: State,
     /// Which face's image is shown, for cards whose faces have their own.
@@ -63,11 +98,33 @@ pub struct CardDetailView {
 impl EventEmitter<DetailEvent> for CardDetailView {}
 
 impl CardDetailView {
-    pub fn new(catalog: Catalog, decoded: Entity<LruImageCache>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        catalog: Catalog,
+        user: Option<UserData>,
+        decoded: Entity<LruImageCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let images = ImageStore::global(cx);
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        if user.is_some() {
+            cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
+                let current = *revision.read(cx);
+                if current != this.revision {
+                    this.revision = current;
+                    this.load_owned(cx);
+                }
+            })
+            .detach();
+        }
         Self {
             catalog,
+            user,
+            slot: None,
+            owned: None,
+            owned_load: None,
+            revision: Revision::current(cx),
+            foil: false,
+            add_board: Board::Main,
             card_id: String::new(),
             state: State::Loading,
             face: 0,
@@ -76,6 +133,15 @@ impl CardDetailView {
             images,
             decoded,
         }
+    }
+
+    /// Show a card, opened from deck slot `slot` (or from anywhere else).
+    pub fn show_in(&mut self, id: &str, slot: Option<DeckSlot>, cx: &mut Context<Self>) {
+        if slot != self.slot {
+            self.slot = slot;
+            self.load_owned(cx);
+        }
+        self.show(id, cx);
     }
 
     pub fn show(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -108,10 +174,398 @@ impl CardDetailView {
                     ),
                     _ => this.list.reset(0),
                 }
+                this.load_owned(cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Load the user's copies of the shown card, the deck list, and the
+    /// context slot.
+    fn load_owned(&mut self, cx: &mut Context<Self>) {
+        let (Some(user), State::Loaded(page)) = (self.user.clone(), &self.state) else {
+            return;
+        };
+        let oracle_id = page
+            .card
+            .oracle_id
+            .clone()
+            .unwrap_or_else(|| page.card.id.clone());
+        let slot = self.slot.clone();
+        self.owned_load = Some(run(
+            cx,
+            move || -> Result<Owned, String> {
+                let entries = user.collection_entries(&oracle_id)?;
+                let decks = user.list_decks()?;
+                let slot = match slot {
+                    Some(s) => user.deck(&s.deck_id)?.map(|list| {
+                        let n = list
+                            .cards
+                            .iter()
+                            .filter(|c| c.board == s.board && c.card_id == s.card_id)
+                            .map(|c| c.quantity)
+                            .sum();
+                        (list.deck.name, n)
+                    }),
+                    None => None,
+                };
+                Ok(Owned {
+                    entries,
+                    decks,
+                    slot,
+                })
+            },
+            |this, result, cx| {
+                match result {
+                    Ok(owned) => this.owned = Some(owned),
+                    Err(e) => {
+                        eprintln!("card detail: can't load user data: {e}");
+                        this.owned = None;
+                    }
+                }
+                // Item 0's height changed.
+                this.list.splice(0..1, 1);
+                cx.notify();
+            },
+        ));
+    }
+
+    /// Add `delta` near-mint copies of the shown printing to the collection.
+    fn change_owned(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(user) = self.user.clone() else {
+            return;
+        };
+        let mut slot = Slot::new(self.card_id.clone());
+        slot.finish = if self.foil {
+            Finish::Foil
+        } else {
+            Finish::Nonfoil
+        };
+        run_in(
+            window,
+            cx,
+            move || user.collection_add(&slot, delta),
+            |_, result, window, cx| {
+                Revision::collection_changed(cx);
+                if let Err(e) = result {
+                    ui::notify_error(e, window, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn deck_write(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&UserData) -> Result<String, String> + Send + 'static,
+    ) {
+        let Some(user) = self.user.clone() else {
+            return;
+        };
+        run_in(
+            window,
+            cx,
+            move || work(&user),
+            |_, result, window, cx| {
+                Revision::decks_changed(cx);
+                match result {
+                    Ok(message) if !message.is_empty() => {
+                        use gpui_kit::component::WindowExt as _;
+                        window.push_notification(
+                            gpui_kit::component::notification::Notification::success(message),
+                            cx,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => ui::notify_error(e, window, cx),
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn add_to_deck(&mut self, deck: &DeckSummary, window: &mut Window, cx: &mut Context<Self>) {
+        let (deck_id, name) = (deck.deck.id.clone(), deck.deck.name.clone());
+        let card_id = self.card_id.clone();
+        let board = self.add_board;
+        let card_name = match &self.state {
+            State::Loaded(page) => page.card.name.clone(),
+            _ => String::new(),
+        };
+        self.deck_write(window, cx, move |user| {
+            user.add_to_deck(&deck_id, board, &card_id, 1)?;
+            Ok(format!(
+                "Added {card_name} to {name} ({})",
+                board.display_name().to_lowercase()
+            ))
+        });
+    }
+
+    fn change_slot(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.slot.clone() else {
+            return;
+        };
+        self.deck_write(window, cx, move |user| {
+            user.add_to_deck(&slot.deck_id, slot.board, &slot.card_id, delta)?;
+            Ok(String::new())
+        });
+    }
+
+    /// Switch the context slot to the shown printing.
+    fn use_printing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.slot.clone() else {
+            return;
+        };
+        let new_id = self.card_id.clone();
+        if let Some(s) = &mut self.slot {
+            s.card_id = new_id.clone();
+        }
+        self.deck_write(window, cx, move |user| {
+            user.set_printing(&slot.deck_id, slot.board, &slot.card_id, &new_id)?;
+            Ok("Printing changed".to_string())
+        });
+        cx.notify();
+    }
+
+    fn render_user(&self, card: &CardDetail, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.user.as_ref()?;
+        let theme = cx.theme();
+        let owned = self.owned.as_ref();
+        let entries = owned.map(|o| o.entries.as_slice()).unwrap_or_default();
+        let total: u32 = entries.iter().map(|e| e.quantity).sum();
+        let this_printing = |finish: Finish| -> u32 {
+            entries
+                .iter()
+                .filter(|e| e.card_id == card.id && e.finish == finish)
+                .map(|e| e.quantity)
+                .sum()
+        };
+        let (nonfoil, foil) = (this_printing(Finish::Nonfoil), this_printing(Finish::Foil));
+        let finish = if self.foil {
+            Finish::Foil
+        } else {
+            Finish::Nonfoil
+        };
+        let removable = entries.iter().any(|e| {
+            e.card_id == card.id && e.finish == finish && e.condition == Condition::NearMint
+        });
+        let mut printing_parts = Vec::new();
+        if nonfoil > 0 {
+            printing_parts.push(format!("{nonfoil} nonfoil"));
+        }
+        if foil > 0 {
+            printing_parts.push(format!("{foil} foil"));
+        }
+        let printing_line = if printing_parts.is_empty() {
+            "None of this printing".to_string()
+        } else {
+            format!("This printing: {}", printing_parts.join(", "))
+        };
+
+        let collection = v_flex().gap_2().child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("In collection: {total}")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(printing_line),
+                        ),
+                )
+                .child(
+                    Checkbox::new("owned-foil")
+                        .label("Foil")
+                        .checked(self.foil)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.foil = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("owned-remove")
+                        .icon(IconName::Minus)
+                        .small()
+                        .outline()
+                        .disabled(!removable)
+                        .tooltip("Remove one near-mint copy of this printing")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.change_owned(-1, window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("owned-add")
+                        .icon(IconName::Plus)
+                        .small()
+                        .outline()
+                        .tooltip("Add one near-mint copy of this printing")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.change_owned(1, window, cx)),
+                        ),
+                ),
+        );
+
+        // "Add to deck": pick a board, then a deck.
+        let decks = owned.map(|o| o.decks.clone()).unwrap_or_default();
+        let this = cx.entity().downgrade();
+        let boards = [
+            Board::Main,
+            Board::Sideboard,
+            Board::Maybe,
+            Board::Commander,
+        ];
+        let board_ix = boards
+            .iter()
+            .position(|b| *b == self.add_board)
+            .unwrap_or(0);
+        let board_this = this.clone();
+        let add = h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("add-to-deck")
+                    .small()
+                    .outline()
+                    .icon(IconName::Plus)
+                    .label("Add to deck…")
+                    .dropdown_caret(true)
+                    .disabled(decks.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.scrollable(true).max_h(px(360.));
+                        for deck in &decks {
+                            let this = this.clone();
+                            let deck = deck.clone();
+                            let label = format!(
+                                "{}  ·  {}",
+                                deck.deck.name,
+                                ui::format_name(deck.deck.format.as_deref())
+                            );
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    let _ = this
+                                        .update(cx, |this, cx| this.add_to_deck(&deck, window, cx));
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            )
+            .child(ui::segmented(
+                "add-to-deck-board",
+                &["Main", "Side", "Maybe", "Cmdr"],
+                board_ix,
+                move |i, _, cx| {
+                    let _ = board_this.update(cx, |this, cx| {
+                        this.add_board = boards[i];
+                        cx.notify();
+                    });
+                },
+                cx,
+            ));
+
+        let slot =
+            self.slot
+                .as_ref()
+                .zip(owned.and_then(|o| o.slot.clone()))
+                .map(|(slot, (deck_name, quantity))| {
+                    let other_printing = slot.card_id != card.id;
+                    v_flex()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(format!("In {deck_name}: {quantity}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(slot.board.display_name()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("slot-remove")
+                                        .icon(IconName::Minus)
+                                        .small()
+                                        .outline()
+                                        .disabled(quantity == 0)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.change_slot(-1, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("slot-add")
+                                        .icon(IconName::Plus)
+                                        .small()
+                                        .outline()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.change_slot(1, window, cx)
+                                        })),
+                                ),
+                        )
+                        .when(other_printing && quantity > 0, |s| {
+                            s.child(
+                                Button::new("use-printing")
+                                    .small()
+                                    .primary()
+                                    .label(format!(
+                                        "Use this printing ({} #{}) in the deck",
+                                        card.set_code.to_uppercase(),
+                                        card.collector_number
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.use_printing(window, cx)
+                                    })),
+                            )
+                        })
+                        .when(!other_printing && quantity > 0, |s| {
+                            s.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Pick another printing below to switch the deck to it."),
+                            )
+                        })
+                });
+
+        Some(
+            v_flex()
+                .gap_3()
+                .p_3()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary.opacity(0.5))
+                .child(collection)
+                .child(add)
+                .children(slot)
+                .into_any_element(),
+        )
     }
 
     fn render_image(
@@ -219,7 +673,8 @@ impl CardDetailView {
         let image_width = px(PANEL_WIDTH - 2. * PADDING);
         let mut body = v_flex()
             .gap_4()
-            .child(self.render_image(card, image_width, cx));
+            .child(self.render_image(card, image_width, cx))
+            .children(self.render_user(card, cx));
 
         if card.faces.is_empty() {
             body = body.child(render_face(
@@ -362,13 +817,11 @@ fn render_face(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name.to_string()),
                 )
-                .children(mana_cost.filter(|c| !c.is_empty()).map(|cost| {
-                    div()
-                        .pt_1()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_sm()
-                        .child(cost.to_string())
-                })),
+                .children(
+                    mana_cost
+                        .filter(|c| !c.is_empty())
+                        .map(|cost| div().pt_1().child(ui::mana_cost(cost, cx))),
+                ),
         )
         .children(type_line.map(|t| {
             div()

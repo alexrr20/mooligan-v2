@@ -38,6 +38,8 @@ pub enum ImageSize {
     Normal,
     /// 672×936.
     Large,
+    /// The art alone, ~626×457 (deck tiles).
+    ArtCrop,
 }
 
 impl ImageSize {
@@ -45,6 +47,7 @@ impl ImageSize {
         match self {
             ImageSize::Normal => "normal",
             ImageSize::Large => "large",
+            ImageSize::ArtCrop => "art_crop",
         }
     }
 }
