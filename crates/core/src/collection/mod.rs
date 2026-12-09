@@ -29,6 +29,12 @@ pub enum Error {
     /// The printing id isn't in the catalog.
     #[error("card not found in the catalog: {0}")]
     UnknownCard(String),
+    /// The printing isn't made in this finish (per Scryfall's `finishes`).
+    #[error("{card_id} doesn't come in {finish}")]
+    UnavailableFinish {
+        card_id: String,
+        finish: &'static str,
+    },
     #[error("collection entry not found: {0}")]
     NotFound(String),
     /// [`ListOptions::query`] is invalid.
@@ -99,6 +105,9 @@ pub fn add(conn: &Connection, slot: &Slot, delta: i32) -> Result<u32, Error> {
     let current = live_quantity(&tx, &key)?;
     let quantity =
         u32::try_from((i64::from(current) + i64::from(delta)).max(0)).unwrap_or(u32::MAX);
+    if quantity > current {
+        check_finish(&tx, &key)?;
+    }
     set_slot(&tx, &key, quantity)?;
     tx.commit()?;
     Ok(quantity)
@@ -108,6 +117,9 @@ pub fn add(conn: &Connection, slot: &Slot, delta: i32) -> Result<u32, Error> {
 pub fn set_quantity(conn: &Connection, slot: &Slot, quantity: u32) -> Result<(), Error> {
     let tx = conn.unchecked_transaction()?;
     let key = resolve_slot(&tx, slot)?;
+    if quantity > live_quantity(&tx, &key)? {
+        check_finish(&tx, &key)?;
+    }
     set_slot(&tx, &key, quantity)?;
     tx.commit()?;
     Ok(())
@@ -132,6 +144,7 @@ pub fn update_entry(conn: &Connection, entry_id: &str, slot: &Slot) -> Result<()
         .optional()?
         .ok_or_else(|| Error::NotFound(entry_id.to_string()))?;
     let target = resolve_slot(&tx, slot)?;
+    check_finish(&tx, &target)?;
     let [card_id, finish, condition, lang] = &current;
     if *card_id == target.card_id
         && finish == target.finish
@@ -504,6 +517,26 @@ fn resolve_slot(conn: &Connection, slot: &Slot) -> Result<SlotKey, Error> {
             Ok(key)
         }
         (None, None) => Err(unknown()),
+    }
+}
+
+/// Refuse to add copies in a finish the printing isn't made in. Lenient
+/// where the catalog can't tell: a printing that left the catalog, or one
+/// with no finishes listed. (Removing copies is never checked, and list
+/// imports aren't either: they keep what the list says.)
+fn check_finish(conn: &Connection, key: &SlotKey) -> Result<(), Error> {
+    let finishes: Option<String> = conn
+        .prepare_cached("SELECT finishes FROM cards WHERE id = ?1")?
+        .query_row([&key.card_id], |r| r.get(0))
+        .optional()?;
+    match finishes {
+        Some(f) if f != "[]" && !f.contains(&format!("\"{}\"", key.finish)) => {
+            Err(Error::UnavailableFinish {
+                card_id: key.card_id.clone(),
+                finish: key.finish,
+            })
+        }
+        _ => Ok(()),
     }
 }
 

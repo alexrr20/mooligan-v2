@@ -107,6 +107,42 @@ fn add_and_remove_copies() {
 }
 
 #[test]
+fn finishes_follow_the_printing() {
+    let conn = catalog();
+    conn.execute(
+        "UPDATE cards SET finishes = '[\"nonfoil\",\"foil\"]' WHERE id = 'bolt-m10'",
+        [],
+    )
+    .unwrap();
+    let etched = slot("bolt-m10", Finish::Etched, Condition::NearMint, None);
+    assert!(matches!(
+        add(&conn, &etched, 1),
+        Err(Error::UnavailableFinish {
+            finish: "etched",
+            ..
+        })
+    ));
+    assert!(set_quantity(&conn, &etched, 2).is_err());
+    assert_eq!(add(&conn, &foil("bolt-m10"), 1).unwrap(), 1);
+    let id = all(&conn)[0].id.clone();
+    assert!(update_entry(&conn, &id, &etched).is_err());
+    // Rows that already exist (e.g. imported) can always lose copies.
+    conn.execute("UPDATE collection_cards SET finish = 'etched'", [])
+        .unwrap();
+    assert_eq!(add(&conn, &etched, -1).unwrap(), 0);
+    // No finishes known: anything goes.
+    assert_eq!(
+        add(
+            &conn,
+            &slot("guide", Finish::Etched, Condition::NearMint, None),
+            1
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn slots_are_distinct_by_finish_condition_and_language() {
     let conn = catalog();
     add(&conn, &Slot::new("bolt-m10"), 1).unwrap();

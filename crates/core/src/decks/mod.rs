@@ -409,7 +409,8 @@ pub fn import_text(
 ) -> Result<(Deck, ImportReport), Error> {
     let format = format.map(normalize_format).transpose()?;
     let list = decklist::parse(text);
-    let resolved = decklist::resolve(conn, &list)?;
+    let mut resolved = decklist::resolve(conn, &list)?;
+    promote_commanders(conn, format.as_deref(), &mut resolved.entries)?;
     let slots = merge_slots(&resolved.entries);
     let name = non_blank(name)
         .or_else(|| non_blank(list.name.as_deref()))
@@ -443,9 +444,10 @@ pub fn replace_from_text(
     deck_id: &str,
     text: &str,
 ) -> Result<ImportReport, Error> {
-    live_deck(conn, deck_id)?;
+    let deck = live_deck(conn, deck_id)?;
     let list = decklist::parse(text);
-    let resolved = decklist::resolve(conn, &list)?;
+    let mut resolved = decklist::resolve(conn, &list)?;
+    promote_commanders(conn, deck.format.as_deref(), &mut resolved.entries)?;
     let slots = merge_slots(&resolved.entries);
     let keep: HashSet<(&str, &str)> = slots
         .iter()
@@ -989,6 +991,50 @@ struct ImportSlot {
     card_id: String,
     oracle_id: String,
     quantity: u32,
+}
+
+/// Lists without a commander section (MTGO's format, and MTGO-style
+/// exports) put a commander-format deck's commander(s) and companion in the
+/// sideboard, since those formats have no sideboard of their own. For a
+/// commander format with no commander-board lines and at most 3 sideboard
+/// cards, move them back: cards with the Companion keyword become the
+/// companion when something else is left to be the commander; the rest
+/// become commanders (an oathbreaker and its signature spell included).
+/// Anything else is left for the legality check to report.
+fn promote_commanders(
+    conn: &Connection,
+    format: Option<&str>,
+    entries: &mut [ResolvedEntry],
+) -> Result<(), Error> {
+    let commander_format = format
+        .and_then(legality::rules)
+        .is_some_and(|r| r.commander.is_some());
+    let side: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].entry.board == Board::Sideboard)
+        .collect();
+    let side_cards: u32 = side.iter().map(|&i| entries[i].entry.quantity).sum();
+    if !commander_format
+        || side.is_empty()
+        || side_cards > 3
+        || entries.iter().any(|e| e.entry.board == Board::Commander)
+    {
+        return Ok(());
+    }
+    let mut keywords = conn.prepare_cached("SELECT keywords FROM cards WHERE id = ?1")?;
+    let mut companion_taken = false;
+    for &i in &side {
+        let kw: Option<String> = keywords
+            .query_row([&entries[i].card_id], |r| r.get(0))
+            .optional()?;
+        let is_companion = kw.is_some_and(|k| k.contains("\"Companion\""));
+        entries[i].entry.board = if is_companion && !companion_taken && side.len() > 1 {
+            companion_taken = true;
+            Board::Companion
+        } else {
+            Board::Commander
+        };
+    }
+    Ok(())
 }
 
 /// Resolved lines merged into one slot per board and printing (quantities

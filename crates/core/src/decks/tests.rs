@@ -1029,6 +1029,25 @@ fn export_round_trips() {
 }
 
 #[test]
+fn mtgo_commander_lists_get_their_commander_back() {
+    let conn = catalog();
+    let d = create_deck(&conn, "Krenko", Some("commander")).unwrap();
+    add_card(&conn, &d.id, Board::Commander, "krenko", 1).unwrap();
+    add_card(&conn, &d.id, Board::Main, "mountain", 20).unwrap();
+    let mtgo = export_text(&conn, &d.id, Style::Mtgo).unwrap().text;
+
+    // MTGO puts the commander in the sideboard; a commander format moves it back.
+    let (copy, _) = import_text(&conn, None, &mtgo, Some("commander")).unwrap();
+    assert_eq!(slots(&conn, &copy.id), slots(&conn, &d.id));
+    replace_from_text(&conn, &copy.id, &mtgo).unwrap();
+    assert_eq!(slots(&conn, &copy.id), slots(&conn, &d.id));
+
+    // Not a commander format: the sideboard stays a sideboard.
+    let (plain, _) = import_text(&conn, None, &mtgo, Some("modern")).unwrap();
+    assert!(slots(&conn, &plain.id).contains(&slot(Board::Sideboard, "krenko", 1)));
+}
+
+#[test]
 fn legality_without_format_is_empty() {
     let conn = catalog();
     let d = create_deck(&conn, "Pile", None).unwrap();
