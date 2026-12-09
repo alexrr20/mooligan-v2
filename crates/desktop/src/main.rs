@@ -4,19 +4,26 @@ mod app;
 mod card_detail;
 mod card_grid;
 mod catalog;
+mod collection_view;
+mod deck_editor;
+mod decks_view;
+mod dialogs;
 mod image_cache;
 mod search_view;
+mod ui;
+mod user_data;
 
 use std::path::PathBuf;
 
 use clap::Parser;
 use gpui_kit::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions,
-    actions, px, size,
+    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions,
+    px, size,
 };
 
-use crate::app::{MooliganApp, Startup};
+use crate::app::{MooliganApp, ShowCollection, ShowDecks, ShowSearch, Startup, Tab};
 use crate::catalog::Catalog;
+use crate::user_data::UserData;
 
 /// Mooligan, an MTG companion.
 #[derive(Parser)]
@@ -25,6 +32,20 @@ struct Args {
     /// Card catalog (SQLite) created by `mooligan import`.
     #[arg(long, env = "MOOLIGAN_DB", default_value = "data/mooligan.sqlite")]
     db: PathBuf,
+    /// Your decks and collection (SQLite; created if missing). Defaults to
+    /// `user.sqlite` next to the catalog.
+    #[arg(long, env = "MOOLIGAN_USER_DB")]
+    user_db: Option<PathBuf>,
+    /// Open this tab when the window opens.
+    #[arg(long, value_enum)]
+    tab: Option<TabArg>,
+    /// Open the deck with this id when the window opens.
+    #[arg(long)]
+    deck: Option<String>,
+    /// Import this deck list file through the import dialog at launch (dev
+    /// aid for checking the import flow).
+    #[arg(long, hide = true)]
+    import_deck: Option<PathBuf>,
     /// Search for this when the window opens.
     #[arg(long)]
     query: Option<String>,
@@ -33,14 +54,47 @@ struct Args {
     card: Option<String>,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TabArg {
+    Search,
+    Decks,
+    Collection,
+}
+
 actions!(mooligan, [Quit]);
 
 fn main() {
     let args = Args::parse();
     let catalog = Catalog::open(&args.db);
+    // The user database attaches the catalog, so it needs one.
+    let user = catalog.is_ok().then(|| {
+        let path = args.user_db.clone().unwrap_or_else(|| {
+            args.db.parent().map_or_else(
+                || PathBuf::from("user.sqlite"),
+                |dir| dir.join("user.sqlite"),
+            )
+        });
+        UserData::open(&path, &args.db).map_err(|e| format!("{}: {e}", path.display()))
+    });
     let startup = Startup {
         query: args.query,
         card: args.card,
+        tab: args.tab.map(|t| match t {
+            TabArg::Search => Tab::Search,
+            TabArg::Decks => Tab::Decks,
+            TabArg::Collection => Tab::Collection,
+        }),
+        deck: args.deck,
+        import_deck: args
+            .import_deck
+            .as_deref()
+            .and_then(|p| match std::fs::read_to_string(p) {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    eprintln!("can't read {}: {e}", p.display());
+                    None
+                }
+            }),
     };
 
     // `Assets` bundles the icons the components draw (e.g. the search box's
@@ -50,8 +104,14 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             image_cache::init(cx);
+            user_data::init(cx);
 
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-1", ShowSearch, None),
+                KeyBinding::new("cmd-2", ShowDecks, None),
+                KeyBinding::new("cmd-3", ShowCollection, None),
+            ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu {
                 name: "Mooligan".into(),
@@ -78,7 +138,7 @@ fn main() {
             // The window opens asynchronously; `open_window` wraps the view in
             // the component library's `Root`.
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| MooliganApp::new(catalog, startup, window, cx))
+                cx.new(|cx| MooliganApp::new(catalog, user, startup, window, cx))
             });
             cx.spawn(async move |cx| {
                 if let Err(e) = opened.await {

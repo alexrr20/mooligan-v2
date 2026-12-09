@@ -128,7 +128,7 @@ impl Catalog {
 }
 
 /// An error from the core, or a panic caught while calling it.
-enum Guarded<E> {
+pub(crate) enum Guarded<E> {
     Err(E),
     Panic(String),
 }
@@ -144,7 +144,7 @@ impl<E: fmt::Display> fmt::Display for Guarded<E> {
 
 /// Run a core call, turning a panic into an error so one bad card (or an
 /// unimplemented function) doesn't take the whole app down.
-fn guard<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, Guarded<E>> {
+pub(crate) fn guard<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, Guarded<E>> {
     match panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => result.map_err(Guarded::Err),
         Err(payload) => {
