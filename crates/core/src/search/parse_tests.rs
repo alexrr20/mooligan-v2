@@ -292,12 +292,44 @@ fn error_offsets() {
 }
 
 #[test]
+fn dangling_and_or_are_name_words() {
+    let name = |w: &str| Expr::Filter(Filter::Name(w.into()));
+    assert_eq!(
+        parse("rin and").unwrap(),
+        Expr::And(vec![name("rin"), name("and")])
+    );
+    assert_eq!(
+        parse("or a").unwrap(),
+        Expr::And(vec![name("or"), name("a")])
+    );
+    assert_eq!(
+        parse("a OR").unwrap(),
+        Expr::And(vec![name("a"), name("or")])
+    );
+    assert_eq!(parse("and").unwrap(), name("and"));
+    assert_eq!(
+        parse("a or or b").unwrap(),
+        Expr::Or(vec![name("a"), Expr::And(vec![name("or"), name("b")])])
+    );
+    assert_eq!(
+        parse("(x and)").unwrap(),
+        Expr::And(vec![name("x"), name("and")])
+    );
+    // Between two terms they're still operators.
+    assert_eq!(
+        parse("a and b").unwrap(),
+        Expr::And(vec![name("a"), name("b")])
+    );
+    assert_eq!(
+        parse("a or b").unwrap(),
+        Expr::Or(vec![name("a"), name("b")])
+    );
+}
+
+#[test]
 fn structural_errors() {
     assert_eq!(err("").offset, 0);
     assert_eq!(err("   ").offset, 0);
-    assert_eq!(err("or a").offset, 0);
-    assert_eq!(err("a or").offset, 4);
-    assert_eq!(err("a or or b").offset, 5);
     assert_eq!(err("a ()").offset, 2);
     assert_eq!(err("a -").offset, 2);
     assert_eq!(err("a - b").offset, 2);
