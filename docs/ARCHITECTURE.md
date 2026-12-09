@@ -38,7 +38,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 | Layer | Choice | Notes |
 |---|---|---|
 | Core | Rust (cargo workspace) | All domain logic, storage, sync client |
-| Local storage | SQLite via `rusqlite` | Holds the card catalog and user data |
+| Local storage | SQLite via `rusqlite` | Two files: the card catalog and user data |
 | Desktop | GPUI + `gpui-component` | Calls the core directly |
 | iOS | SwiftUI | Core exposed through UniFFI |
 | Android | Jetpack Compose | Core exposed through UniFFI. Comes after iOS |
@@ -66,6 +66,15 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 
 Collections, decks, deck lists, game history, settings.
 
+User data lives in its own SQLite file (`user.sqlite`, next to the catalog by default), not in the catalog. Rebuilding or deleting the catalog never touches it, and sync only has to deal with this file. `db::open_user` opens it and attaches the catalog read-only as schema `catalog`. SQL names every table unqualified, so search and card lookups work on that connection too. The schema and its conventions are documented on `USER_SCHEMA_V1` in `crates/core/src/db.rs`.
+
+- **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe) and printing.
+- **Collection** (`collection_cards`): one row per printing, finish, condition and language.
+- **Text formats** (`crates/core/src/decklist`): Arena and MTGO deck lists, import and export, with names resolved against the catalog.
+- **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
+
+There is no `pending_mutations` queue yet (that's step 5). Every write already goes through a core function, so the queue can be added in one place.
+
 Rules that make sync possible later:
 
 - IDs are generated on the client (UUIDv7 or ULID), never auto-increment.
@@ -87,7 +96,7 @@ Rules that make sync possible later:
 
 Conflicts are rare (one user, a few devices). Last write wins per row is acceptable to start.
 
-## Repository layout (planned)
+## Repository layout (planned; `core`, `cli` and `desktop` exist)
 
 ```
 crates/
@@ -104,9 +113,9 @@ docs/
 
 ## Roadmap
 
-1. **Core + CLI.** Import Scryfall bulk data into SQLite. Search parser and query engine.
-2. **GPUI shell.** Search box, results grid, card detail view, image cache.
-3. **Decks and collection.** Data model, format legality, import/export in Arena and MTGO text formats.
+1. **Core + CLI.** *Done.* Import Scryfall bulk data into SQLite. Search parser and query engine.
+2. **GPUI shell.** Search box, results grid, card detail view, image cache. *Done.*
+3. **Decks and collection.** Data model, format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
 4. **iOS.** UniFFI bindings; SwiftUI app with search, decks and a life counter.
 5. **Sync.** Postgres schema, Electric, write API, Rust shape client, mutation queue.
 6. **Extras.** Prices, game tracking, card scanning (Vision on iOS), Android.
