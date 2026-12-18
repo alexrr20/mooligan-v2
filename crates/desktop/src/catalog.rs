@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use mooligan_core::cards::{self, CardDetail};
 use mooligan_core::db;
 use mooligan_core::model::CardSummary;
+use mooligan_core::prices::{self, PriceSeries};
 use mooligan_core::search::{self, SearchOptions};
+use mooligan_core::sets::{self, CardSet};
 use rusqlite::Connection;
 
 /// Maximum number of results shown in the grid.
@@ -55,6 +57,8 @@ pub enum SearchError {
 pub struct CardPage {
     pub card: CardDetail,
     pub printings: Vec<CardSummary>,
+    /// The printing's price history; empty until `mooligan prices` has run.
+    pub prices: Vec<PriceSeries>,
 }
 
 impl Catalog {
@@ -81,6 +85,14 @@ impl Catalog {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// A catalog in memory, for tests.
+    #[cfg(test)]
+    pub fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+        }
     }
 
     pub fn search(&self, query: &str) -> Result<SearchResults, SearchError> {
@@ -117,7 +129,27 @@ impl Catalog {
             }
             None => Vec::new(),
         };
-        Ok(Some(CardPage { card, printings }))
+        // History is optional: don't lose the card over it.
+        let prices = guard(|| prices::history(&conn, id))
+            .inspect_err(|e| eprintln!("card {id}: can't load price history: {e}"))
+            .unwrap_or_default();
+        Ok(Some(CardPage {
+            card,
+            printings,
+            prices,
+        }))
+    }
+
+    /// Every set, newest first.
+    pub fn sets(&self) -> Result<Vec<CardSet>, String> {
+        let conn = self.lock();
+        guard(|| sets::list(&conn)).map_err(|e| e.to_string())
+    }
+
+    /// Every card in a set, see [`sets::cards`].
+    pub fn set_cards(&self, code: &str) -> Result<Vec<CardSummary>, String> {
+        let conn = self.lock();
+        guard(|| sets::cards(&conn, code)).map_err(|e| e.to_string())
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

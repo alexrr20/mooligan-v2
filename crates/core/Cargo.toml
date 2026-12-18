@@ -12,6 +12,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 flate2.workspace = true
+liblzma.workspace = true
 unicode-normalization.workspace = true
 fancy-regex.workspace = true
 uuid.workspace = true

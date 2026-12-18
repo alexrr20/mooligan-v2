@@ -15,6 +15,7 @@ use gpui_kit::{
 use mooligan_core::model::CardSummary;
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::mana;
 
 /// Scryfall card images are 488×680.
 pub const CARD_ASPECT: f32 = 680. / 488.;
@@ -176,7 +177,7 @@ fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {
                 .text_color(theme.foreground)
                 .child(card.name.clone()),
         )
-        .children(card.mana_cost.clone())
+        .children(card.mana_cost.as_deref().map(|c| mana::mana_cost(c, cx)))
         .children(card.type_line.clone())
 }
 

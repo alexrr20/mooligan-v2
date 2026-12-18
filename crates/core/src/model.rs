@@ -56,6 +56,32 @@ pub struct Prices {
     pub tix: Option<f64>,
 }
 
+/// A price currency, as Scryfall reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Currency {
+    Usd,
+    Eur,
+    /// MTGO event tickets.
+    Tix,
+}
+
+impl Currency {
+    pub const ALL: [Currency; 3] = [Currency::Usd, Currency::Eur, Currency::Tix];
+
+    /// Stored key; **never rename**.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Currency::Usd => "usd",
+            Currency::Eur => "eur",
+            Currency::Tix => "tix",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Currency> {
+        Currency::ALL.into_iter().find(|c| c.as_str() == key)
+    }
+}
+
 /// Game formats and their legality bitmasks, as stored in
 /// `cards.legal_formats`, `cards.banned_formats` and `cards.restricted_formats`.
 ///

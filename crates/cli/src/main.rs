@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use mooligan_core::{catalog, db, search};
+use mooligan_core::{catalog, db, prices, search};
 use rusqlite::Connection;
 
 /// Mooligan dev CLI.
@@ -37,6 +37,23 @@ enum Command {
         /// to the newest `sets-*.json` next to the database, if any.
         #[arg(long, requires = "file")]
         sets: Option<PathBuf>,
+    },
+    /// Download Scryfall's set list (once a day) and import it without the
+    /// cards, e.g. to pick up newly announced sets.
+    Sets {
+        /// Import this local `/sets` JSON instead of downloading.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Download (unless both files are given) and merge MTGJSON's last 90
+    /// days of prices into the catalog's price history.
+    Prices {
+        /// Local MTGJSON `AllPrices.json(.gz)` instead of downloading.
+        #[arg(long, requires = "ids")]
+        file: Option<PathBuf>,
+        /// Local MTGJSON `cardIdentifiers.csv(.gz)` instead of downloading.
+        #[arg(long, requires = "file")]
+        ids: Option<PathBuf>,
     },
     /// Search the local catalog, e.g. `mooligan search 't:creature c:g cmc<=3'`.
     Search {
@@ -88,6 +105,37 @@ fn run() -> Result<ExitCode> {
             let mut conn = open_catalog(&cli.db)?;
             import(&mut conn, &cli.db, file, kind, sets)?;
         }
+        Command::Sets { file } => {
+            let mut conn = open_catalog(&cli.db)?;
+            let file = match file {
+                Some(file) => file,
+                None => catalog::download_sets(data_dir(&cli.db))?,
+            };
+            import_sets(&mut conn, &file)?;
+        }
+        Command::Prices { file, ids } => {
+            let mut conn = open_catalog(&cli.db)?;
+            let files = match (file, ids) {
+                (Some(prices), Some(identifiers)) => prices::Files {
+                    prices,
+                    identifiers,
+                },
+                _ => {
+                    eprintln!("fetching today's MTGJSON prices (~60 MB, once a day)…");
+                    prices::download(data_dir(&cli.db))?
+                }
+            };
+            let started = std::time::Instant::now();
+            let stats = prices::import(&mut conn, &files)?;
+            println!(
+                "price history for {} printings ({} series, MTGJSON {}) in {:.1?}; {} MTGJSON cards not in the catalog",
+                stats.cards,
+                stats.series,
+                stats.source_date,
+                started.elapsed(),
+                stats.skipped
+            );
+        }
         Command::Search {
             ref query,
             limit,
@@ -138,12 +186,24 @@ fn open_catalog(path: &Path) -> Result<Connection> {
     db::open(path).with_context(|| format!("opening catalog {}", path.display()))
 }
 
-/// The user database with the catalog attached read-only.
-fn open_user(cli: &Cli) -> Result<Connection> {
-    let user = match &cli.user_db {
+/// The directory downloads go to: the catalog's.
+fn data_dir(db_path: &Path) -> &Path {
+    match db_path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    }
+}
+
+fn user_path(cli: &Cli) -> PathBuf {
+    match &cli.user_db {
         Some(p) => p.clone(),
         None => cli.db.with_file_name("user.sqlite"),
-    };
+    }
+}
+
+/// The user database with the catalog attached read-only.
+fn open_user(cli: &Cli) -> Result<Connection> {
+    let user = user_path(cli);
     if let Some(dir) = user.parent()
         && !dir.as_os_str().is_empty()
     {
@@ -159,6 +219,12 @@ fn open_user(cli: &Cli) -> Result<Connection> {
     })
 }
 
+fn import_sets(conn: &mut Connection, file: &Path) -> Result<()> {
+    let n = catalog::import_sets(conn, file)?;
+    println!("imported {n} sets from {}", file.display());
+    Ok(())
+}
+
 fn import(
     conn: &mut Connection,
     db_path: &Path,
@@ -166,10 +232,7 @@ fn import(
     kind: Kind,
     sets: Option<PathBuf>,
 ) -> Result<()> {
-    let dir = match db_path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
+    let dir = data_dir(db_path);
     let (path, sets) = match file {
         Some(p) => (p, sets.or_else(|| catalog::newest_sets_file(dir))),
         None => {
@@ -197,10 +260,7 @@ fn import(
         started.elapsed()
     );
     match sets {
-        Some(sets) => {
-            let n = catalog::import_sets(conn, &sets)?;
-            println!("imported {n} sets from {}", sets.display());
-        }
+        Some(sets) => import_sets(conn, &sets)?,
         None => eprintln!("no set list found; the sets table is unchanged"),
     }
     Ok(())

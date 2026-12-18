@@ -9,6 +9,7 @@
 pub mod cards;
 pub mod catalog;
 pub mod collection;
+pub mod date;
 pub mod db;
 pub mod decklist;
 pub mod decks;
@@ -16,4 +17,6 @@ pub mod ids;
 pub mod legality;
 pub mod mana;
 pub mod model;
+pub mod prices;
 pub mod search;
+pub mod sets;

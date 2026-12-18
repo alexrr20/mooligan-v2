@@ -59,7 +59,7 @@ impl SearchView {
     pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search cards, e.g.  t:creature c:g cmc<=3  or  o:\"draw a card\"")
+                .placeholder("Search by card name or Scryfall syntax, e.g.  t:creature cmc<=3")
         });
         let subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -83,6 +83,25 @@ impl SearchView {
         self.run_search(cx);
     }
 
+    pub fn query(&self, cx: &App) -> SharedString {
+        self.input.read(cx).value()
+    }
+
+    /// Replace the query as if it was typed: the search waits for a pause.
+    pub fn type_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_value(query.to_string(), window, cx)
+        });
+        self.search_soon(cx);
+    }
+
+    fn search_soon(&mut self, cx: &mut Context<Self>) {
+        self.debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| this.run_search(cx));
+        }));
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -95,12 +114,7 @@ impl SearchView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Change => {
-                self.debounce = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(DEBOUNCE).await;
-                    let _ = this.update(cx, |this, cx| this.run_search(cx));
-                }));
-            }
+            InputEvent::Change => self.search_soon(cx),
             InputEvent::PressEnter { .. } => {
                 self.debounce = None;
                 self.run_search(cx);

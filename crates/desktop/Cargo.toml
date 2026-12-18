@@ -17,3 +17,6 @@ ureq.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures.workspace = true
 
+[dev-dependencies]
+# Headless windows with simulated clicks and typing, for UI tests.
+gpui-kit = { workspace = true, features = ["test-support"] }

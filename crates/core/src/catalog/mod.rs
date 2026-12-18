@@ -20,6 +20,8 @@ mod reminder;
 mod scryfall;
 mod sets;
 
+pub(crate) use download::fetch_to;
+
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +46,8 @@ pub enum Error {
     BulkTypeNotFound(&'static str),
     #[error("Scryfall bulk-data entry `{0}` has no download URI")]
     NoDownloadUri(&'static str),
+    #[error("the card catalog is empty; import it first")]
+    EmptyCatalog,
 }
 
 /// Which Scryfall bulk file to use.

@@ -64,7 +64,7 @@ pub fn parse(query: &str) -> Result<Expr, ParseError> {
 /// word at a time (as-you-type search) passes through `rin and` on the way
 /// to `rin and seri`; an error there is just noise. Left to right, so in
 /// `a or or b` the second `or` (whose left side is an operator) is the word.
-fn dangling_operators_as_words(toks: &mut [Token], query: &str) {
+pub(super) fn dangling_operators_as_words(toks: &mut [Token], query: &str) {
     for i in 0..toks.len() {
         if !matches!(toks[i].tok, Tok::And | Tok::Or) {
             continue;

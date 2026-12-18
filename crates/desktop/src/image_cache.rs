@@ -40,6 +40,8 @@ pub enum ImageSize {
     Large,
     /// The art alone, ~626×457 (deck tiles).
     ArtCrop,
+    /// A set symbol (SVG).
+    SetIcon,
 }
 
 impl ImageSize {
@@ -48,6 +50,14 @@ impl ImageSize {
             ImageSize::Normal => "normal",
             ImageSize::Large => "large",
             ImageSize::ArtCrop => "art_crop",
+            ImageSize::SetIcon => "set_icon",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            ImageSize::Normal | ImageSize::Large | ImageSize::ArtCrop => "jpg",
+            ImageSize::SetIcon => "svg",
         }
     }
 }
@@ -76,7 +86,12 @@ impl ImageKey {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect();
-        format!("{id}-{}-{}.jpg", self.face, self.size.as_str())
+        format!(
+            "{id}-{}-{}.{}",
+            self.face,
+            self.size.as_str(),
+            self.size.extension()
+        )
     }
 }
 

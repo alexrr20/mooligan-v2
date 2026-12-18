@@ -53,8 +53,23 @@ pub(crate) struct Token {
 }
 
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
-    let mut lx = Lexer { src, pos: 0 };
+    let (toks, error) = tokenize_prefix(src);
+    match error {
+        Some(e) => Err(e),
+        None => Ok(toks),
+    }
+}
+
+/// The tokens up to the first error, if any. The broken token starts at the
+/// first non-space after the last good one.
+pub(crate) fn tokenize_prefix(src: &str) -> (Vec<Token>, Option<ParseError>) {
     let mut out = Vec::new();
+    let error = tokenize_into(src, &mut out).err();
+    (out, error)
+}
+
+fn tokenize_into(src: &str, out: &mut Vec<Token>) -> Result<(), ParseError> {
+    let mut lx = Lexer { src, pos: 0 };
     loop {
         lx.skip_ws();
         let start = lx.pos;
@@ -100,7 +115,7 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
             span: Span::new(start, lx.pos),
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 struct Lexer<'a> {

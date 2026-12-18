@@ -60,7 +60,17 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 - Source: [Scryfall bulk data](https://scryfall.com/docs/api/bulk-data), not the per-request API.
 - Imported into local SQLite on each device and refreshed periodically. Not synced through Postgres.
 - Searchable fully offline with Scryfall's full search syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`. Some results still differ slightly from scryfall.com; see [SEARCH_PARITY.md](SEARCH_PARITY.md).
+- For people who don't know the syntax, the Search tab has filter controls (colors, type, mana value, set, …). The query text is their only state: `crates/core/src/search/filters.rs` reads the filters out of a query and edits single terms in it, so typing and clicking stay in step and any UI can reuse it.
 - Card images are fetched on demand from Scryfall's image CDN and cached on disk.
+- Mana and card symbols are Scryfall's SVGs, bundled in the desktop app (`crates/desktop/assets/mana`) so they show offline and without a delay.
+- The set list (`/sets`, announced sets included) is imported along with the cards. `mooligan sets` refreshes it alone, at most one request a day, to pick up new announcements. The Sets tab lays it out as a timeline (`crates/core/src/sets.rs`): upcoming sets first, then by year, with tokens, promos and other companions under their parent set. Each set has a page with every printing in it, in collector number order.
+
+### Price history (read-only, local)
+
+- Source: [MTGJSON](https://mtgjson.com) `AllPrices.json.xz` (the last 90 days of daily prices) and `csv/cardIdentifiers.csv.xz` (MTGJSON id → Scryfall id). xz rather than gzip: ~60 MB to download instead of ~165 MB, for about 2 s more decompression. Scryfall's bulk data only has today's prices.
+- `mooligan prices` downloads both (~60 MB, reused for the rest of the day) and merges them into the catalog's `price_history` table (`crates/core/src/prices`). A catalog import doesn't touch that table, and each run merges into it instead of replacing it, so running it every few weeks keeps the history going past 90 days.
+- Kept series match Scryfall's price fields: USD from TCGplayer, EUR from Cardmarket, TIX from Cardhoarder, retail only, per finish. They are stored compactly (one varint per day, delta-encoded); 90 days for the whole catalog is about 55 MB.
+- The desktop card panel draws the printing's history as an animated line chart with a series picker and hover readout.
 
 ### User data (synced)
 
@@ -118,7 +128,7 @@ docs/
 3. **Decks and collection.** Data model, format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
 4. **iOS.** UniFFI bindings; SwiftUI app with search, decks and a life counter.
 5. **Sync.** Postgres schema, Electric, write API, Rust shape client, mutation queue.
-6. **Extras.** Prices, game tracking, card scanning (Vision on iOS), Android.
+6. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, card scanning (Vision on iOS), Android.
 
 ## Legal
 

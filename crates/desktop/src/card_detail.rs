@@ -1,7 +1,8 @@
 //! The card detail side panel: one printing's image, rules text, set info,
 //! prices and legality, plus the list of other printings. With user data, it
 //! also shows (and changes) how many copies are owned, adds the card to a
-//! deck, and, when opened from a deck, edits that deck slot.
+//! deck, and, when opened from a deck, edits that deck slot. Below the
+//! printing info, an animated chart shows the printing's price history.
 //!
 //! The panel scrolls as a virtualized `list`: item 0 is everything above the
 //! printings, then one item per printing. Staples like Sol Ring have well
@@ -9,6 +10,7 @@
 //! made scrolling stutter; now only the rows on screen are rendered.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -18,22 +20,25 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, img,
-    list, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId, Entity,
+    EventEmitter, FontWeight, InteractiveElement as _, IntoElement, ListAlignment, ListState,
+    MouseMoveEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, img, list, px,
 };
 use mooligan_core::cards::{CardDetail, CardFace};
 use mooligan_core::collection::{CollectionEntry, Slot};
 use mooligan_core::decks::DeckSummary;
 use mooligan_core::model::format::{self, Status};
-use mooligan_core::model::{Board, CardSummary, Condition, Finish};
+use mooligan_core::model::{Board, CardSummary, Condition, Currency, Finish};
+use mooligan_core::prices::{PricePoint, PriceSeries};
 
 use crate::card_grid::CARD_ASPECT;
 use crate::catalog::{CardPage, Catalog};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::mana;
+use crate::price_chart::{self, ChartBounds, PriceChart};
 use crate::ui;
-use crate::user_data::{Revision, UserData, run, run_in};
+use crate::user_data::{Revision, UserData, run, write_in};
 
 pub const PANEL_WIDTH: f32 = 440.;
 const PADDING: f32 = 16.;
@@ -42,6 +47,8 @@ const PADDING: f32 = 16.;
 const PRINTING_ROW_HEIGHT: f32 = 32.;
 /// Extra height rendered above and below the visible area while scrolling.
 const OVERDRAW: f32 = 200.;
+/// How long the price chart takes to draw itself in.
+const CHART_ANIMATION: Duration = Duration::from_millis(900);
 
 pub enum DetailEvent {
     Close,
@@ -88,6 +95,14 @@ pub struct CardDetailView {
     state: State,
     /// Which face's image is shown, for cards whose faces have their own.
     face: usize,
+    /// The price series picked in the chart. Kept across cards; when a card
+    /// lacks it the chart shows that card's first series instead.
+    price_series: Option<(Currency, Finish)>,
+    /// How far back the chart goes. Kept across cards.
+    price_period: PricePeriod,
+    /// The chart point under the mouse (an index into the period's points).
+    price_hover: Option<usize>,
+    chart_bounds: ChartBounds,
     load: Option<Task<()>>,
     /// Scroll state of the panel body: the card itself, then its printings.
     list: ListState,
@@ -128,6 +143,10 @@ impl CardDetailView {
             card_id: String::new(),
             state: State::Loading,
             face: 0,
+            price_series: None,
+            price_period: PricePeriod::Days90,
+            price_hover: None,
+            chart_bounds: ChartBounds::default(),
             load: None,
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             images,
@@ -150,6 +169,7 @@ impl CardDetailView {
         }
         self.card_id = id.to_string();
         self.face = 0;
+        self.price_hover = None;
         // Keep showing the previous card until the new one arrives (no flash),
         // unless there is nothing useful on screen.
         if !matches!(self.state, State::Loaded(_)) {
@@ -224,8 +244,9 @@ impl CardDetailView {
                         this.owned = None;
                     }
                 }
-                // Item 0's height changed.
-                this.list.splice(0..1, 1);
+                // Item 0's height changed. This happens on its own after a sync,
+                // so it must not scroll.
+                this.list.remeasure_items(0..1);
                 cx.notify();
             },
         ));
@@ -242,18 +263,17 @@ impl CardDetailView {
         } else {
             Finish::Nonfoil
         };
-        run_in(
+        write_in(
             window,
             cx,
+            Revision::collection_changed,
             move || user.collection_add(&slot, delta),
             |_, result, window, cx| {
-                Revision::collection_changed(cx);
                 if let Err(e) = result {
                     ui::notify_error(e, window, cx);
                 }
             },
-        )
-        .detach();
+        );
     }
 
     fn deck_write(
@@ -265,26 +285,23 @@ impl CardDetailView {
         let Some(user) = self.user.clone() else {
             return;
         };
-        run_in(
+        write_in(
             window,
             cx,
+            Revision::decks_changed,
             move || work(&user),
-            |_, result, window, cx| {
-                Revision::decks_changed(cx);
-                match result {
-                    Ok(message) if !message.is_empty() => {
-                        use gpui_kit::component::WindowExt as _;
-                        window.push_notification(
-                            gpui_kit::component::notification::Notification::success(message),
-                            cx,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => ui::notify_error(e, window, cx),
+            |_, result, window, cx| match result {
+                Ok(message) if !message.is_empty() => {
+                    use gpui_kit::component::WindowExt as _;
+                    window.push_notification(
+                        gpui_kit::component::notification::Notification::success(message),
+                        cx,
+                    );
                 }
+                Ok(_) => {}
+                Err(e) => ui::notify_error(e, window, cx),
             },
-        )
-        .detach();
+        );
     }
 
     fn add_to_deck(&mut self, deck: &DeckSummary, window: &mut Window, cx: &mut Context<Self>) {
@@ -697,11 +714,239 @@ impl CardDetailView {
         }
 
         body.child(render_printing_info(card, cx))
+            .child(self.render_prices(page, cx))
             .child(render_legalities(card, cx))
             .child(section_title(
                 format!("Printings ({})", page.printings.len()),
                 cx,
             ))
+            .into_any_element()
+    }
+
+    /// The series the chart shows for `page`: the picked one if this
+    /// printing has it, else its first.
+    fn shown_series<'a>(&self, page: &'a CardPage) -> Option<&'a PriceSeries> {
+        self.price_series
+            .and_then(|(c, f)| {
+                page.prices
+                    .iter()
+                    .find(|s| s.currency == c && s.finish == f)
+            })
+            .or_else(|| page.prices.first())
+    }
+
+    /// The points of `series` within the picked period, counting back from
+    /// its latest day.
+    fn period_points<'a>(&self, series: &'a PriceSeries) -> &'a [PricePoint] {
+        let points = series.points.as_slice();
+        let Some(last) = points.last() else {
+            return points;
+        };
+        // The latest day plus the `days - 1` before it.
+        let from = last.day - (self.price_period.days() - 1);
+        &points[points.partition_point(|p| p.day < from)..]
+    }
+
+    fn hover_chart(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let State::Loaded(page) = &self.state else {
+            return;
+        };
+        let hover = self
+            .chart_bounds
+            .get()
+            .zip(self.shown_series(page))
+            .and_then(|(bounds, s)| {
+                price_chart::nearest(self.period_points(s), bounds, event.position.x)
+            });
+        if hover != self.price_hover {
+            self.price_hover = hover;
+            cx.notify();
+        }
+    }
+
+    fn render_prices(&self, page: &CardPage, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some(series) = self.shown_series(page) else {
+            let title = section_title("Price history", cx);
+            return v_flex()
+                .gap_1()
+                .text_sm()
+                .child(title)
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("No price history. Run `mooligan prices` to download it."),
+                )
+                .into_any_element();
+        };
+        let (currency, finish) = (series.currency, series.finish);
+        let points = self.period_points(series);
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+            return div().into_any_element();
+        };
+
+        // Title, with the period picker on the right.
+        let this = cx.entity().downgrade();
+        let period = self.price_period;
+        let title = h_flex()
+            .justify_between()
+            .items_end()
+            .child(section_title("Price history", cx))
+            .child(ui::segmented(
+                "price-period",
+                &PricePeriod::ALL.map(PricePeriod::label),
+                PricePeriod::ALL
+                    .iter()
+                    .position(|p| *p == period)
+                    .unwrap_or(0),
+                move |i, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.price_period = PricePeriod::ALL[i];
+                        this.price_hover = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            ));
+
+        // Series picker, only when there is a choice.
+        let keys: Vec<(Currency, Finish)> =
+            page.prices.iter().map(|s| (s.currency, s.finish)).collect();
+        let selected = keys
+            .iter()
+            .position(|k| *k == (currency, finish))
+            .unwrap_or(0);
+        let labels: Vec<&'static str> = keys.iter().map(|&(c, f)| series_label(c, f)).collect();
+        let this = cx.entity().downgrade();
+        let picker = (keys.len() > 1).then(|| {
+            ui::segmented(
+                "price-series",
+                &labels,
+                selected,
+                move |i, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.price_series = keys.get(i).copied();
+                        this.price_hover = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        });
+
+        // Headline: the hovered day, or the latest price and its change.
+        let hovered = self.price_hover.and_then(|i| points.get(i));
+        let headline = match hovered {
+            Some(p) => (money(currency, p.price), None, long_date(p.day)),
+            None => {
+                let change = last.price - first.price;
+                let since = format!("since {}", long_date(first.day));
+                (money(currency, last.price), Some(change), since)
+            }
+        };
+        let (price_text, change, caption) = headline;
+        let change = change.filter(|_| points.len() > 1).map(|change| {
+            let sign = if change < 0. { "−" } else { "+" };
+            let pct = if first.price > 0. {
+                format!(" ({sign}{:.1}%)", (change / first.price * 100.).abs())
+            } else {
+                String::new()
+            };
+            let (arrow, color) = if change > 0.005 {
+                ("▲", theme.success)
+            } else if change < -0.005 {
+                ("▼", theme.danger)
+            } else {
+                ("■", theme.muted_foreground)
+            };
+            h_flex()
+                .gap_1()
+                .text_sm()
+                .child(div().text_color(color).child(arrow))
+                .child(format!("{sign}{}{pct}", money(currency, change.abs())))
+        });
+        let (low, high) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+            (lo.min(p.price), hi.max(p.price))
+        });
+
+        let chart = PriceChart::new(
+            Rc::from(points),
+            price_chart::Colors {
+                line: theme.chart_1,
+                grid: theme.border.opacity(0.6),
+                crosshair: theme.muted_foreground.opacity(0.5),
+                surface: theme.background,
+            },
+            self.chart_bounds.clone(),
+        )
+        .hover(self.price_hover)
+        // A new card, series or period replays the draw-in.
+        .with_animation(
+            ElementId::Name(
+                format!(
+                    "price-chart-{}-{}-{}-{}",
+                    page.card.id,
+                    currency.as_str(),
+                    finish.as_str(),
+                    period.label()
+                )
+                .into(),
+            ),
+            // Cubic ease-out: a visible sweep that settles gently.
+            Animation::new(CHART_ANIMATION).with_easing(|t| 1. - (1. - t).powi(3)),
+            |chart, delta| chart.progress(delta),
+        );
+
+        v_flex()
+            .gap_2()
+            .text_sm()
+            .child(title)
+            .children(picker)
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(price_text),
+                    )
+                    .children(change)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(caption),
+                    ),
+            )
+            .child(
+                div()
+                    .id("price-chart")
+                    .on_mouse_move(
+                        cx.listener(|this, e: &MouseMoveEvent, _, cx| this.hover_chart(e, cx)),
+                    )
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered && this.price_hover.is_some() {
+                            this.price_hover = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(chart),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(short_date(first.day))
+                    .child(format!(
+                        "Low {} · High {}",
+                        money(currency, low),
+                        money(currency, high)
+                    ))
+                    .child(short_date(last.day)),
+            )
             .into_any_element()
     }
 
@@ -820,7 +1065,7 @@ fn render_face(
                 .children(
                     mana_cost
                         .filter(|c| !c.is_empty())
-                        .map(|cost| div().pt_1().child(ui::mana_cost(cost, cx))),
+                        .map(|cost| div().pt_1().child(mana::mana_cost(cost, cx))),
                 ),
         )
         .children(type_line.map(|t| {
@@ -834,7 +1079,7 @@ fn render_face(
                 .pt_1()
                 .gap_1()
                 .text_sm()
-                .children(text.lines().map(|line| div().child(line.to_string())))
+                .children(text.lines().map(mana::rules_text))
         }))
         .children(stats.map(|s| {
             div()
@@ -887,6 +1132,76 @@ fn render_printing_info(card: &CardDetail, cx: &App) -> AnyElement {
             div().child(prices.join(" · "))
         })
         .into_any_element()
+}
+
+/// How far back the price chart goes, counting back from the latest price.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PricePeriod {
+    Days30,
+    Days60,
+    Days90,
+}
+
+impl PricePeriod {
+    const ALL: [PricePeriod; 3] = [
+        PricePeriod::Days30,
+        PricePeriod::Days60,
+        PricePeriod::Days90,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PricePeriod::Days30 => "30D",
+            PricePeriod::Days60 => "60D",
+            PricePeriod::Days90 => "90D",
+        }
+    }
+
+    fn days(self) -> i32 {
+        match self {
+            PricePeriod::Days30 => 30,
+            PricePeriod::Days60 => 60,
+            PricePeriod::Days90 => 90,
+        }
+    }
+}
+
+fn series_label(currency: Currency, finish: Finish) -> &'static str {
+    match (currency, finish) {
+        (Currency::Usd, Finish::Nonfoil) => "USD",
+        (Currency::Usd, Finish::Foil) => "USD foil",
+        (Currency::Usd, Finish::Etched) => "USD etched",
+        (Currency::Eur, Finish::Nonfoil) => "EUR",
+        (Currency::Eur, Finish::Foil) => "EUR foil",
+        (Currency::Eur, Finish::Etched) => "EUR etched",
+        (Currency::Tix, Finish::Nonfoil) => "TIX",
+        (Currency::Tix, Finish::Foil) => "TIX foil",
+        (Currency::Tix, Finish::Etched) => "TIX etched",
+    }
+}
+
+fn money(currency: Currency, amount: f64) -> String {
+    match currency {
+        Currency::Usd => ui::usd(amount),
+        Currency::Eur => format!("€{amount:.2}"),
+        Currency::Tix => format!("{amount:.2} tix"),
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `Dec 9`
+fn short_date(day: i32) -> String {
+    let (_, m, d) = mooligan_core::date::civil_from_days(i64::from(day));
+    format!("{} {d}", MONTHS[m as usize - 1])
+}
+
+/// `Dec 9, 2026`
+fn long_date(day: i32) -> String {
+    let (y, _, _) = mooligan_core::date::civil_from_days(i64::from(day));
+    format!("{}, {y}", short_date(day))
 }
 
 fn render_legalities(card: &CardDetail, cx: &App) -> AnyElement {

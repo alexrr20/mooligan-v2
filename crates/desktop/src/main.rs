@@ -8,8 +8,13 @@ mod collection_view;
 mod deck_editor;
 mod decks_view;
 mod dialogs;
+mod filter_bar;
 mod image_cache;
+mod mana;
+mod price_chart;
 mod search_view;
+mod set_page;
+mod sets_view;
 mod ui;
 mod user_data;
 
@@ -21,7 +26,7 @@ use gpui_kit::{
     px, size,
 };
 
-use crate::app::{MooliganApp, ShowCollection, ShowDecks, ShowSearch, Startup, Tab};
+use crate::app::{MooliganApp, ShowCollection, ShowDecks, ShowSearch, ShowSets, Startup, Tab};
 use crate::catalog::Catalog;
 use crate::user_data::UserData;
 
@@ -59,6 +64,7 @@ enum TabArg {
     Search,
     Decks,
     Collection,
+    Sets,
 }
 
 actions!(mooligan, [Quit]);
@@ -83,6 +89,7 @@ fn main() {
             TabArg::Search => Tab::Search,
             TabArg::Decks => Tab::Decks,
             TabArg::Collection => Tab::Collection,
+            TabArg::Sets => Tab::Sets,
         }),
         deck: args.deck,
         import_deck: args
@@ -111,6 +118,7 @@ fn main() {
                 KeyBinding::new("cmd-1", ShowSearch, None),
                 KeyBinding::new("cmd-2", ShowDecks, None),
                 KeyBinding::new("cmd-3", ShowCollection, None),
+                KeyBinding::new("cmd-4", ShowSets, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu {
@@ -132,7 +140,7 @@ fn main() {
                     size(px(1280.), px(860.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(720.), px(480.))),
+                window_min_size: Some(size(px(780.), px(480.))),
                 ..app::window_options()
             };
             // The window opens asynchronously; `open_window` wraps the view in

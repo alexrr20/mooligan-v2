@@ -21,6 +21,8 @@ const MIGRATIONS: &[Migration] = &[
     // `fold` now keeps only letters and digits.
     Migration::Refold,
     Migration::Sql(SCHEMA_V3),
+    Migration::Sql(SCHEMA_V4),
+    Migration::Sql(SCHEMA_V5),
 ];
 
 /// Schema version of a fully migrated database.
@@ -219,6 +221,32 @@ CREATE TABLE sets (
     digital         INTEGER NOT NULL DEFAULT 0,
     card_count      INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+"#;
+
+/// Price history, from MTGJSON (see [`crate::prices`]). Not touched by a
+/// catalog import, so history accumulates across imports; keyed by Scryfall
+/// printing id, which is stable.
+///
+/// One row per printing, currency and finish. `prices` packs one price per
+/// day starting at `first_day` (days since 1970-01-01), in cents
+/// (hundredths of a ticket for `tix`): one LEB128 varint per day, `0` for a
+/// day without a price, otherwise `zigzag(cents - previous price) + 1`.
+/// Prices rarely move much day to day, so most days take one byte.
+const SCHEMA_V4: &str = r#"
+CREATE TABLE price_history (
+    card_id   TEXT    NOT NULL,  -- Scryfall printing id
+    currency  TEXT    NOT NULL,  -- usd | eur | tix
+    finish    TEXT    NOT NULL,  -- nonfoil | foil | etched
+    first_day INTEGER NOT NULL,
+    prices    BLOB    NOT NULL,
+    PRIMARY KEY (card_id, currency, finish)
+) WITHOUT ROWID;
+"#;
+
+/// Set symbols. Empty until the set list is imported again
+/// ([`crate::catalog::import_sets`]).
+const SCHEMA_V5: &str = r#"
+ALTER TABLE sets ADD COLUMN icon_svg_uri TEXT;
 "#;
 
 /// User data: decks and the collection. Lives in its own database file

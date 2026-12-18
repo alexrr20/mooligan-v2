@@ -15,6 +15,7 @@ use mooligan_core::decks::DeckSummary;
 
 use crate::dialogs::{self, FormEvent, ImportTarget};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::mana;
 use crate::ui;
 use crate::user_data::{Revision, UserData, run, run_in};
 
@@ -140,6 +141,7 @@ impl DecksView {
     fn rename(&mut self, deck: &DeckSummary, window: &mut Window, cx: &mut Context<Self>) {
         let user = self.user.clone();
         let id = deck.deck.id.clone();
+        let shown = deck.deck.name.clone();
         let this = cx.entity().downgrade();
         dialogs::open_name_dialog(
             "Rename deck",
@@ -149,6 +151,11 @@ impl DecksView {
             window,
             cx,
             move |name, _, window, cx| {
+                // Writing the old name back could undo a rename that came in
+                // from another device.
+                if name == shown {
+                    return;
+                }
                 let (user, id) = (user.clone(), id.clone());
                 let _ = this.update(cx, |_, cx| {
                     write(window, cx, move || user.rename_deck(&id, &name).map(drop))
@@ -268,7 +275,7 @@ impl DecksView {
                             .py(px(3.))
                             .rounded_full()
                             .bg(gpui_kit::black().opacity(0.45))
-                            .child(ui::color_pips(deck.color_identity, 12.)),
+                            .child(mana::color_pips(deck.color_identity, 15.)),
                     ),
             )
             .child(

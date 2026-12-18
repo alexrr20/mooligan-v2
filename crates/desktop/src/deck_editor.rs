@@ -25,8 +25,9 @@ use mooligan_core::model::{Board, CardSummary};
 
 use crate::catalog::{Catalog, SearchError};
 use crate::dialogs::{self, ImportTarget};
+use crate::mana;
 use crate::ui::{self, TypeGroup};
-use crate::user_data::{DeckPage, Revision, UserData, run, run_in};
+use crate::user_data::{DeckPage, Revision, UserData, run, run_in, write_in};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const SIDEBAR_WIDTH: f32 = 320.;
@@ -211,18 +212,17 @@ impl DeckEditor {
     ) {
         let user = self.user.clone();
         let id = self.deck_id.clone();
-        run_in(
+        write_in(
             window,
             cx,
+            Revision::decks_changed,
             move || work(&user, &id),
             |_, result, window, cx| {
-                Revision::decks_changed(cx);
                 if let Err(e) = result {
                     ui::notify_error(e, window, cx);
                 }
             },
-        )
-        .detach();
+        );
     }
 
     fn add(
@@ -270,11 +270,12 @@ impl DeckEditor {
         });
     }
 
-    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Loaded(page) = &self.state else {
             return;
         };
         let this = cx.entity().downgrade();
+        let shown = page.list.deck.name.clone();
         dialogs::open_name_dialog(
             "Rename deck",
             "Rename",
@@ -283,6 +284,11 @@ impl DeckEditor {
             window,
             cx,
             move |name, _, window, cx| {
+                // Writing the old name back could undo a rename that came in
+                // from another device.
+                if name == shown {
+                    return;
+                }
                 let _ = this.update(cx, |this, cx| {
                     this.write(window, cx, move |user, deck| {
                         user.rename_deck(deck, &name).map(drop)
@@ -314,7 +320,7 @@ impl DeckEditor {
         );
     }
 
-    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Loaded(page) = &self.state else {
             return;
         };
@@ -418,9 +424,14 @@ impl DeckEditor {
             .dropdown_menu(move |menu, _, _| {
                 let this = this.clone();
                 let format = format.clone();
-                ui::format_menu(menu, format.as_deref(), move |key, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.set_format(key, window, cx));
-                })
+                ui::format_menu(
+                    menu,
+                    format.as_deref(),
+                    "No format",
+                    move |key, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_format(key, window, cx));
+                    },
+                )
             });
         let this = cx.entity().downgrade();
         let export = Button::new("deck-export")
@@ -714,7 +725,7 @@ impl DeckEditor {
                     .as_ref()
                     .and_then(|c| c.mana_cost.as_deref())
                     .filter(|c| !c.is_empty())
-                    .map(|cost| ui::mana_cost(cost, cx)),
+                    .map(|cost| mana::mana_cost(cost, cx)),
             )
             .child(
                 div()
@@ -942,7 +953,7 @@ impl DeckEditor {
                 card.mana_cost
                     .as_deref()
                     .filter(|c| !c.is_empty())
-                    .map(|c| ui::mana_cost(c, cx)),
+                    .map(|c| mana::mana_cost(c, cx)),
             )
             .when(in_deck > 0, |s| {
                 s.child(

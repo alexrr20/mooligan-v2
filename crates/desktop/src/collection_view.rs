@@ -23,6 +23,7 @@ use mooligan_core::model::Finish;
 use crate::card_grid::CARD_ASPECT;
 use crate::dialogs::{self, ImportTarget};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::mana;
 use crate::ui;
 use crate::user_data::{CollectionView as Data, Revision, UserData, run, run_in};
 
@@ -490,7 +491,7 @@ impl CollectionView {
                             )
                             .children(
                                 cost.filter(|c| !c.is_empty())
-                                    .map(|c| ui::mana_cost(&c, cx)),
+                                    .map(|c| mana::mana_cost(&c, cx)),
                             ),
                     )
                     .child(

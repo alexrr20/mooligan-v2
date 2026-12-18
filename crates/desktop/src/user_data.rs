@@ -51,8 +51,17 @@ macro_rules! call {
     ($self:ident, |$conn:ident| $body:expr) => {{
         let $conn = $self.lock();
         let $conn: &Connection = &$conn;
-        guard(|| $body).map_err(|e| e.to_string())
+        guard(|| $body).map_err(|e| worded(e.to_string()))
     }};
+}
+
+/// A deck that's open in a view or a dialog can be deleted on another device.
+fn worded(error: String) -> String {
+    if error.starts_with("deck not found") {
+        "This deck was deleted.".into()
+    } else {
+        error
+    }
 }
 
 impl UserData {
@@ -285,4 +294,23 @@ pub fn run_in<V: 'static, T: Send + 'static>(
         let result = task.await;
         let _ = this.update_in(cx, |this, window, cx| done(this, result, window, cx));
     })
+}
+
+/// Like [`run_in`], for work that writes: `changed` is told afterwards even
+/// if the view is gone by then (its panel or dialog was closed), so the other
+/// views reload and the change gets synced.
+pub fn write_in<V: 'static, T: Send + 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    changed: fn(&mut App),
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&mut V, T, &mut Window, &mut Context<V>) + 'static,
+) {
+    let task = cx.background_spawn(async move { work() });
+    cx.spawn_in(window, async move |this, cx| {
+        let result = task.await;
+        let _ = cx.update(|_, cx| changed(cx));
+        let _ = this.update_in(cx, |this, window, cx| done(this, result, window, cx));
+    })
+    .detach();
 }

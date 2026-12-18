@@ -1253,7 +1253,8 @@ const SETS_JSON: &str = r#"{
   "data": [
     {"object": "set", "id": "1", "code": "MH3", "name": "Modern Horizons 3",
      "set_type": "draft_innovation", "released_at": "2024-06-14", "card_count": 303,
-     "digital": false, "block_code": null, "parent_set_code": null},
+     "digital": false, "block_code": null, "parent_set_code": null,
+     "icon_svg_uri": "https://svgs.example/mh3.svg"},
     {"object": "set", "id": "2", "code": "tmh3", "name": "Modern Horizons 3 Tokens",
      "set_type": "token", "released_at": "2024-06-14", "card_count": 40,
      "digital": false, "parent_set_code": "MH3"},
@@ -1313,6 +1314,16 @@ fn sets_import() {
             303
         )
     );
+    let icon = |code: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT icon_svg_uri FROM sets WHERE code = ?1",
+            [code],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(icon("mh3"), s("https://svgs.example/mh3.svg"));
+    assert_eq!(icon("ktk"), None);
     assert_eq!(set("tmh3").4, s("mh3"), "parent code lowercased");
     assert_eq!(set("ktk").3, s("ktk"), "block code lowercased");
     assert_eq!((set("ha1").2, set("ha1").5), (None, true));

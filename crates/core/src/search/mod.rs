@@ -10,6 +10,7 @@
 //! languages are hidden unless the query asks for them ([`sql::visibility`]).
 
 pub mod ast;
+pub mod filters;
 pub mod functions;
 mod lexer;
 mod parser;

@@ -83,7 +83,7 @@ pub(super) fn download(kind: BulkKind, dest_dir: &Path) -> Result<PathBuf, Error
 
 /// Stream `url` into a new file at `path`. The body is gunzipped by ureq if the
 /// server sends it compressed.
-fn fetch_to(agent: &ureq::Agent, url: &str, path: &Path) -> Result<(), Error> {
+pub(crate) fn fetch_to(agent: &ureq::Agent, url: &str, path: &Path) -> Result<(), Error> {
     let response = agent
         .get(url)
         .header("User-Agent", USER_AGENT)

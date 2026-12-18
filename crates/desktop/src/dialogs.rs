@@ -14,13 +14,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use mooligan_core::collection::ImportMode;
 use mooligan_core::decklist::ImportReport;
 
 use crate::ui;
-use crate::user_data::{Revision, UserData, run_in};
+use crate::user_data::{Revision, UserData, write_in};
 
 pub enum FormEvent {
     /// A deck was created (new or imported); open it.
@@ -57,7 +57,6 @@ pub struct ImportForm {
     mode: ImportMode,
     status: Status,
     created: Option<String>,
-    task: Option<Task<()>>,
 }
 
 impl EventEmitter<FormEvent> for ImportForm {}
@@ -86,7 +85,6 @@ impl ImportForm {
             mode: ImportMode::Add,
             status: Status::Editing,
             created: None,
-            task: None,
         }
     }
 
@@ -129,9 +127,14 @@ impl ImportForm {
         let format = self.format;
         let mode = self.mode;
         self.status = Status::Running;
-        self.task = Some(run_in(
+        let changed = match target {
+            ImportTarget::Collection => Revision::collection_changed,
+            _ => Revision::decks_changed,
+        };
+        write_in(
             window,
             cx,
+            changed,
             move || -> Result<(Option<String>, ImportReport), String> {
                 match target {
                     ImportTarget::NewDeck => {
@@ -151,13 +154,9 @@ impl ImportForm {
                     }
                     Err(e) => this.status = Status::Failed(e.into()),
                 }
-                match this.target {
-                    ImportTarget::Collection => Revision::collection_changed(cx),
-                    _ => Revision::decks_changed(cx),
-                }
                 cx.notify();
             },
-        ));
+        );
         cx.notify();
     }
 
@@ -192,12 +191,17 @@ impl ImportForm {
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |menu, _, _| {
                                     let this = this.clone();
-                                    ui::format_menu(menu, current, move |key, _, cx| {
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.format = key;
-                                            cx.notify();
-                                        });
-                                    })
+                                    ui::format_menu(
+                                        menu,
+                                        current,
+                                        "No format",
+                                        move |key, _, cx| {
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.format = key;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
                                 }),
                         )
                         .into_any_element(),
@@ -546,7 +550,7 @@ impl Render for NameForm {
                         .dropdown_caret(true)
                         .dropdown_menu(move |menu, _, _| {
                             let this = this.clone();
-                            ui::format_menu(menu, current, move |key, _, cx| {
+                            ui::format_menu(menu, current, "No format", move |key, _, cx| {
                                 let _ = this.update(cx, |this, cx| {
                                     this.format = key;
                                     cx.notify();
@@ -619,7 +623,13 @@ pub fn open_name_dialog(
         if focus.replace(false) {
             input.update(cx, |i, cx| i.focus(window, cx));
         }
-        dialog.title(title.clone()).w(px(420.)).child(form.clone())
+        dialog
+            .title(title.clone())
+            .w(px(420.))
+            // Enter submits the form, which closes the dialog. If the dialog
+            // closed itself first, the form could be gone by then.
+            .on_ok(|_, _, _| false)
+            .child(form.clone())
     });
 }
 

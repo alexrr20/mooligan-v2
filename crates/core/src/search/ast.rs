@@ -393,18 +393,38 @@ pub enum OrderKey {
     ImageUpdated,
 }
 
+impl OrderKey {
+    /// The keyword's value in a query (`order:<value>`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrderKey::Artist => "artist",
+            OrderKey::Cmc => "cmc",
+            OrderKey::Power => "power",
+            OrderKey::Toughness => "toughness",
+            OrderKey::Set => "set",
+            OrderKey::Name => "name",
+            OrderKey::Usd => "usd",
+            OrderKey::Tix => "tix",
+            OrderKey::Eur => "eur",
+            OrderKey::Rarity => "rarity",
+            OrderKey::Color => "color",
+            OrderKey::Released => "released",
+            OrderKey::Spoiled => "spoiled",
+            OrderKey::Edhrec => "edhrec",
+            OrderKey::Penny => "penny",
+            OrderKey::Review => "review",
+            OrderKey::ImageUpdated => "imageupdated",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Asc,
     Desc,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Currency {
-    Usd,
-    Eur,
-    Tix,
-}
+pub use crate::model::Currency;
 
 /// `prefer:` — which printing represents each card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
