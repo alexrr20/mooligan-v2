@@ -1,0 +1,9 @@
+# Only what the Dockerfile copies. In particular not data/, which holds the
+# user's own database.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/*/Cargo.toml
+!crates/protocol/**
+!crates/server/**
+crates/server/tests

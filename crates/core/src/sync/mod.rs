@@ -1,0 +1,261 @@
+//! Sync of decks and the collection with the user's account.
+//!
+//! Signing in is optional; nothing here runs or touches the network until
+//! the user does. See docs/ARCHITECTURE.md for the design and
+//! [`mooligan_protocol`] for the messages.
+//!
+//! - [`engine`]: what to send, and merging what comes back. No network.
+//! - [`account`]: which account this database belongs to.
+//! - [`client`]: the server over HTTP.
+//! - [`token`]: where the sign-in token is kept.
+//!
+//! [`sync`] does a full round. It takes the database through [`Db`] so it can
+//! let go of it while waiting for the network.
+
+pub mod account;
+pub mod client;
+pub mod engine;
+#[cfg(any(test, feature = "sync-testkit"))]
+pub mod testkit;
+#[cfg(test)]
+mod tests;
+pub mod token;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use mooligan_protocol::{ErrorCode, SyncRequest, SyncResponse, VerifyResponse};
+use rusqlite::Connection;
+
+pub use account::CollectionChoice;
+pub use client::{ApiError, Client};
+pub use mooligan_protocol as protocol;
+pub use token::TokenStore;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Api(#[from] ApiError),
+    #[error(transparent)]
+    Token(#[from] token::Error),
+    #[error("not signed in")]
+    SignedOut,
+    /// The database kept changing hands (another process syncing it).
+    #[error("another sync is running")]
+    Busy,
+    #[error("couldn't back up your data before signing in: {0}")]
+    Backup(rusqlite::Error),
+    #[error("the saved sync state is damaged: {0}")]
+    Damaged(String),
+}
+
+/// The server, as [`sync`] needs it.
+pub trait Transport {
+    fn sync(&self, request: &SyncRequest) -> Result<SyncResponse, ApiError>;
+}
+
+/// Short-lived access to the user database.
+pub trait Db {
+    fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R;
+}
+
+impl Db for Connection {
+    fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        f(self)
+    }
+}
+
+impl Db for Mutex<Connection> {
+    fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        f(&self.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl<T: Transport + ?Sized> Transport for &T {
+    fn sync(&self, request: &SyncRequest) -> Result<SyncResponse, ApiError> {
+        (**self).sync(request)
+    }
+}
+
+impl<T: Db> Db for Arc<T> {
+    fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        (**self).with(f)
+    }
+}
+
+/// What a [`sync`] changed locally, so views know what to reload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub decks_changed: bool,
+    pub collection_changed: bool,
+    /// Changes sent.
+    pub sent: usize,
+    /// Rows received, our own coming back included.
+    pub received: usize,
+}
+
+/// Times a round may find that another process got there first.
+const MAX_CONFLICTS: usize = 5;
+
+/// Send every local change and merge everything new.
+///
+/// Edits made while this runs are kept; they're sent by the next round,
+/// which this starts itself when there's more to send. On an error,
+/// whatever was already merged stays, and the next call picks up from there.
+///
+/// Must not be called while the connection is inside a transaction, nor with
+/// `db` locked by this thread.
+pub fn sync(db: &impl Db, server: &impl Transport) -> Result<Outcome, Error> {
+    let mut outcome = Outcome::default();
+    let mut conflicts = 0;
+    let mut resynced = false;
+    // The first round always asks for news; later ones only run while there
+    // are changes to send.
+    let mut first = true;
+    loop {
+        let round = db.with(engine::begin)?;
+        if !first && round.batch.is_none() {
+            return Ok(outcome);
+        }
+        let answer = server.sync(&SyncRequest {
+            cursor: round.cursor,
+            batch: round.batch.clone(),
+            epoch: round.epoch.clone(),
+        });
+        let merged = match answer {
+            Err(e) if e.code() == Some(ErrorCode::AccountFull) => {
+                // Refused as a whole, so nothing of it was applied. Let it
+                // go: kept, it would be sent again and again, and removals
+                // made to get under the limit would wait behind it.
+                db.with(|conn| engine::drop_batch(conn, &round))?;
+                return Err(e.into());
+            }
+            Err(e) if e.code() == Some(ErrorCode::Resync) && !resynced => {
+                resynced = true;
+                let from_start = server.sync(&SyncRequest {
+                    cursor: 0,
+                    batch: None,
+                    epoch: None,
+                })?;
+                let pages = all_pages(server, from_start)?;
+                db.with(|conn| engine::reconcile(conn, &round, &pages))?
+                    .map(|merged| (merged, 0))
+            }
+            answer => {
+                let pages = all_pages(server, answer?)?;
+                db.with(|conn| engine::finish(conn, &round, &pages))?
+                    .map(|merged| {
+                        let sent = round.batch.as_ref().map_or(0, |b| b.changes.len());
+                        (merged, sent)
+                    })
+            }
+        };
+        match merged {
+            Some((merged, sent)) => {
+                outcome.decks_changed |= merged.decks_changed;
+                outcome.collection_changed |= merged.collection_changed;
+                outcome.received += merged.received;
+                outcome.sent += sent;
+                first = false;
+            }
+            None => {
+                conflicts += 1;
+                if conflicts > MAX_CONFLICTS {
+                    return Err(Error::Busy);
+                }
+            }
+        }
+    }
+}
+
+/// `first` and the pages after it.
+fn all_pages(server: &impl Transport, first: SyncResponse) -> Result<Vec<SyncResponse>, Error> {
+    let mut pages = vec![first];
+    while let Some(last) = pages.last().filter(|p| p.more) {
+        let cursor = last.cursor;
+        let page = server.sync(&SyncRequest {
+            cursor,
+            batch: None,
+            epoch: Some(last.epoch.clone()).filter(|e| !e.is_empty()),
+        })?;
+        if page.more && page.cursor <= cursor {
+            return Err(ApiError::BadResponse("the cursor didn't advance".into()).into());
+        }
+        pages.push(page);
+    }
+    Ok(pages)
+}
+
+// ---------------------------------------------------------------------------
+// Whole operations, for the CLI and the apps
+
+/// The signed-in account's server, or [`Error::SignedOut`].
+pub fn connect(db: &impl Db, tokens: &TokenStore) -> Result<Client, Error> {
+    let link = db.with(account::current)?.ok_or(Error::SignedOut)?;
+    // The keychain may ask the user first; don't hold the database meanwhile.
+    let token = tokens.load(&link.token_key)?.ok_or(Error::SignedOut)?;
+    Ok(Client::new(&link.server_url)?.with_token(token))
+}
+
+/// [`sync`] with the signed-in account. If the server no longer accepts this
+/// device (it was signed out from another one), sign out here too.
+pub fn sync_account(db: &impl Db, tokens: &TokenStore) -> Result<Outcome, Error> {
+    let result = connect(db, tokens).and_then(|client| sync(db, &client));
+    if let Err(Error::Api(e)) = &result
+        && e.code() == Some(ErrorCode::Unauthorized)
+    {
+        forget(db, tokens)?;
+    }
+    result
+}
+
+/// Finish signing in: keep the token and link the database. Returns the
+/// backup's path, if one was made (see [`account::link`]).
+pub fn sign_in(
+    db: &impl Db,
+    tokens: &TokenStore,
+    client: &Client,
+    verified: &VerifyResponse,
+    choice: CollectionChoice,
+) -> Result<Option<PathBuf>, Error> {
+    let key = token::new_key();
+    tokens.save(&key, &verified.token)?;
+    let linked = db.with(|conn| account::link(conn, &verified.account, client.url(), &key, choice));
+    if linked.is_err() {
+        // Not in use; a leftover is harmless.
+        let _ = tokens.delete(&key);
+    }
+    linked
+}
+
+/// Delete the account on the server, then sign out here. Local decks and
+/// collection stay.
+pub fn delete_account(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
+    connect(db, tokens)?.delete_account()?;
+    forget(db, tokens)
+}
+
+/// Everything the server keeps for the signed-in account.
+pub fn export_account(db: &impl Db, tokens: &TokenStore) -> Result<protocol::Export, Error> {
+    Ok(connect(db, tokens)?.export()?)
+}
+
+/// Sign this device out. Works offline: the server then just doesn't hear of
+/// it, but the token is gone from here.
+pub fn sign_out(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
+    if let Ok(client) = connect(db, tokens) {
+        let _ = client.logout();
+    }
+    forget(db, tokens)
+}
+
+fn forget(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
+    let link = db.with(account::current)?;
+    db.with(account::unlink)?;
+    if let Some(link) = link {
+        tokens.delete(&link.token_key)?;
+    }
+    Ok(())
+}

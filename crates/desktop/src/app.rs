@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use mooligan_core::sets::CardSet;
 
+use crate::account_dialog;
 use crate::card_detail::{CardDetailView, DeckSlot, DetailEvent, PANEL_WIDTH};
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
@@ -22,6 +23,7 @@ use crate::image_cache::LruImageCache;
 use crate::search_view::{SearchEvent, SearchView};
 use crate::set_page::{SetPage, SetPageEvent};
 use crate::sets_view::{SetsEvent, SetsView};
+use crate::sync::{self, AccountSync};
 use crate::ui;
 use crate::user_data::UserData;
 
@@ -31,8 +33,8 @@ const DECODED_IMAGES: usize = 160;
 
 /// Height of the title bar, which doubles as the search toolbar.
 const TITLE_BAR_HEIGHT: f32 = 44.;
-/// Width of the title bar's side slots (the tab switcher and the search
-/// summary). Equal widths keep the search box centered in the window.
+/// Width of the title bar's side slots (the tab switcher, and the search
+/// summary and account button). Equal widths keep the search box centered in the window.
 const TITLE_BAR_SIDE: f32 = 280.;
 /// macOS traffic light buttons are this tall; they're centered in the bar.
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
@@ -53,13 +55,13 @@ pub fn window_options() -> WindowOptions {
 }
 
 /// The window's title bar: `start` (the tab switcher, or the app name),
-/// `center` (the search box), and `end` (the search summary). It drags the
-/// window, zooms it on double click, and draws the window buttons on Windows
+/// `center` (the search box), and `end` (the search summary and the account
+/// button). It drags the window, zooms it on double click, and draws the window buttons on Windows
 /// and Linux.
 fn title_bar(
     start: Option<AnyElement>,
     center: Option<AnyElement>,
-    end: Option<AnyElement>,
+    end: impl IntoIterator<Item = AnyElement>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -91,6 +93,7 @@ fn title_bar(
                 .w(side)
                 .flex_shrink_0()
                 .justify_end()
+                .gap_2()
                 .pr_3()
                 .children(end),
         )
@@ -137,6 +140,7 @@ struct UserViews {
     decks: Entity<DecksView>,
     collection: Entity<CollectionView>,
     editor: Option<Entity<DeckEditor>>,
+    account: Entity<AccountSync>,
 }
 
 struct Ready {
@@ -155,7 +159,7 @@ struct Ready {
 impl MooliganApp {
     pub fn new(
         catalog: Result<Catalog, OpenError>,
-        user: Option<Result<UserData, String>>,
+        user: Option<Result<(UserData, sync::Config), String>>,
         startup: Startup,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -194,8 +198,9 @@ impl MooliganApp {
                     }),
                 );
                 let user = match user {
-                    Some(Ok(user)) => Ok(Self::user_views(
+                    Some(Ok((user, account))) => Ok(Self::user_views(
                         user,
+                        account,
                         &decoded,
                         &mut subscriptions,
                         window,
@@ -262,6 +267,7 @@ impl MooliganApp {
 
     fn user_views(
         user: UserData,
+        account: sync::Config,
         decoded: &Entity<LruImageCache>,
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
@@ -280,11 +286,22 @@ impl MooliganApp {
         subscriptions.push(cx.subscribe(&collection, |this, _, event, cx| match event {
             CollectionEvent::OpenCard(id) => this.open_card(id, None, cx),
         }));
+        let account = cx.new(|cx| AccountSync::new(user.clone(), account, cx));
+        subscriptions.push(cx.observe(&account, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_window_activation(window, {
+            let account = account.clone();
+            move |_, window, cx| {
+                if window.is_window_active() {
+                    account.update(cx, |account, cx| account.focused(cx));
+                }
+            }
+        }));
         UserViews {
             user,
             decks,
             collection,
             editor: None,
+            account,
         }
     }
 
@@ -292,6 +309,37 @@ impl MooliganApp {
         match &mut self.content {
             Content::Ready(ready) => Some(ready),
             Content::NoCatalog(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn account(&self) -> Entity<AccountSync> {
+        self.user_views_for_test().account.clone()
+    }
+
+    #[cfg(test)]
+    pub fn decks(&self) -> Entity<DecksView> {
+        self.user_views_for_test().decks.clone()
+    }
+
+    #[cfg(test)]
+    pub fn editor(&self) -> Option<Entity<DeckEditor>> {
+        self.user_views_for_test().editor.clone()
+    }
+
+    #[cfg(test)]
+    pub fn detail(&self) -> Option<Entity<CardDetailView>> {
+        match &self.content {
+            Content::Ready(ready) => ready.detail.clone(),
+            Content::NoCatalog(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn user_views_for_test(&self) -> &UserViews {
+        match &self.content {
+            Content::Ready(ready) => ready.user.as_ref().unwrap(),
+            Content::NoCatalog(_) => panic!("no catalog"),
         }
     }
 
@@ -493,6 +541,12 @@ impl Render for MooliganApp {
             (None, None, None)
         };
 
+        let account = ready
+            .user
+            .as_ref()
+            .ok()
+            .and_then(|views| account_dialog::button(&views.account, cx));
+
         let body: AnyElement = match (tab, &ready.user) {
             (Tab::Search, _) => v_flex()
                 .size_full()
@@ -529,7 +583,12 @@ impl Render for MooliganApp {
             .on_action(
                 cx.listener(|this, _: &ShowSets, window, cx| this.set_tab(Tab::Sets, window, cx)),
             )
-            .child(title_bar(Some(switcher), center, end, cx))
+            .child(title_bar(
+                Some(switcher),
+                center,
+                end.into_iter().chain(account),
+                cx,
+            ))
             .children(problem)
             .child(
                 h_flex()

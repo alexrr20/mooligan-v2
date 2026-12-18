@@ -1,0 +1,20 @@
+-- Run once on a database restored from a backup, before the server uses it:
+--
+--     psql "$EXTERNAL_DATABASE_URL" -f tools/after-restore.sql
+--
+-- Devices that synced after the backup was made then notice and sync from
+-- the start. What the backup has wins; decks and collection entries it has
+-- no record of come back from the devices that have them; edits not synced
+-- yet are kept. (Without this, the server changes the epoch itself when a
+-- device turns out to be ahead of it, but some devices may first miss
+-- changes made after the restore.)
+
+UPDATE server_epoch SET epoch = gen_random_uuid();
+
+-- Accounts deleted after the backup was made are back. Their ids are in the
+-- server's log, in lines like "deleted account <id>". Delete them again:
+--
+-- DELETE FROM users WHERE id IN ('<id>', '<id>');
+--
+-- Devices signed out after the backup was made are signed in again; they
+-- can be signed out once more from the device list.

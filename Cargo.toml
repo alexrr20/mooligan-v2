@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli", "crates/desktop"]
+members = ["crates/protocol", "crates/core", "crates/cli", "crates/desktop", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,8 @@ publish = false
 
 [workspace.dependencies]
 mooligan-core = { path = "crates/core" }
+# Sync and account messages, shared by the app and the server.
+mooligan-protocol = { path = "crates/protocol" }
 # `functions`: custom SQL functions for search (regex, mana-cost comparisons).
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 # Regex search (`o:/.../`) needs lookarounds, which the `regex` crate lacks.
@@ -31,6 +33,23 @@ uuid = { version = "1", features = ["v7"] }
 # and its icon assets, so the app depends on this one crate.
 gpui-kit = "0.13.0"
 futures = "0.3"
+# Sign-in tokens live in the system keychain.
+keyring = "4.2"
+# Default name of this device in the account's device list.
+gethostname = "1"
+# The account server.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
+http-body-util = "0.1"
+tower-http = { version = "0.7", features = ["catch-panic", "compression-gzip"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+sqlx = { version = "0.9", default-features = false, features = [
+    "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki", "uuid",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.11"
+hmac = "0.13"
+getrandom = "0.4"
 
 # SQLite is slow unoptimized; keep debug builds of the apps responsive.
 [profile.dev.package.libsqlite3-sys]

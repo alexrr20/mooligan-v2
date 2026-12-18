@@ -1,0 +1,66 @@
+# The account server on Render: the container from the Dockerfile and a
+# Postgres database. See docs/DEPLOYING.md.
+#
+# Region and database name can't be changed later.
+
+services:
+  - type: web
+    name: mooligan-server
+    runtime: docker
+    region: frankfurt
+    # Starter: 0.5 CPU, 512 MB, always on. The server uses about 10 MB.
+    plan: 0.5c-512mb
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # Answers once the database does; a new version only gets traffic when
+    # this passes, so a broken deploy leaves the old one running.
+    healthCheckPath: /health
+    # Only what goes into the image.
+    buildFilter:
+      paths:
+        - Dockerfile
+        - Cargo.toml
+        - Cargo.lock
+        - crates/protocol/**
+        - crates/server/**
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: mooligan-db
+          property: connectionString
+      # Keys the hashes of sign-in codes and rate limits. Changing it ends
+      # codes under way and resets the limits; signed-in devices stay.
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: EMAIL_PROVIDER
+        value: cloudflare
+      # Asked for when the Blueprint is first applied.
+      - key: EMAIL_FROM
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: EMAIL_DAILY_LIMIT
+        value: "500"
+      # Check it after the first deploy: docs/DEPLOYING.md, "Client addresses".
+      - key: CLIENT_IP_HEADER
+        value: x-forwarded-for
+      - key: CLIENT_IP_HOPS
+        value: "1"
+      - key: RUST_LOG
+        value: info
+
+databases:
+  - name: mooligan-db
+    region: frankfurt
+    # Basic: 0.1 CPU, 256 MB. Paid plans can be restored to any point of the
+    # last 3 days (7 on a Pro workspace).
+    plan: 0.1c-256mb
+    postgresMajorVersion: "17"
+    databaseName: mooligan
+    user: mooligan
+    diskSizeGB: 1
+    # Only reachable from services in the same region and account. To run
+    # psql from a computer (e.g. after a restore), add its address for a while.
+    ipAllowList: []

@@ -1,3 +1,4 @@
+mod account;
 mod collection;
 mod common;
 mod deck;
@@ -7,6 +8,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use mooligan_core::sync::TokenStore;
 use mooligan_core::{catalog, db, prices, search};
 use rusqlite::Connection;
 
@@ -78,6 +80,14 @@ enum Command {
         #[command(subcommand)]
         command: collection::CollectionCommand,
     },
+    /// Your account, for the same decks and collection on every device.
+    /// Optional: nothing else here needs one.
+    Account {
+        #[command(subcommand)]
+        command: account::AccountCommand,
+    },
+    /// Send changes to your account and get those from other devices.
+    Sync,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -173,6 +183,15 @@ fn run() -> Result<ExitCode> {
         Command::Deck { ref command } => return deck::run(&open_user(&cli)?, command),
         Command::Collection { ref command } => {
             collection::run(&open_user(&cli)?, command)?;
+        }
+        Command::Account { ref command } => {
+            let conn = open_user(&cli)?;
+            let tokens = TokenStore::for_database(&user_path(&cli));
+            account::run(&conn, &tokens, command)?;
+        }
+        Command::Sync => {
+            let conn = open_user(&cli)?;
+            account::sync(&conn, &TokenStore::for_database(&user_path(&cli)))?;
         }
     }
     Ok(ExitCode::SUCCESS)

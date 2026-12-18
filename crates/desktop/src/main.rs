@@ -1,5 +1,6 @@
 //! Mooligan desktop app (GPUI).
 
+mod account_dialog;
 mod app;
 mod card_detail;
 mod card_grid;
@@ -15,6 +16,9 @@ mod price_chart;
 mod search_view;
 mod set_page;
 mod sets_view;
+mod sync;
+#[cfg(test)]
+mod tests;
 mod ui;
 mod user_data;
 
@@ -25,6 +29,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions,
     px, size,
 };
+use mooligan_core::sync::{TokenStore, client};
 
 use crate::app::{MooliganApp, ShowCollection, ShowDecks, ShowSearch, ShowSets, Startup, Tab};
 use crate::catalog::Catalog;
@@ -41,6 +46,10 @@ struct Args {
     /// `user.sqlite` next to the catalog.
     #[arg(long, env = "MOOLIGAN_USER_DB")]
     user_db: Option<PathBuf>,
+    /// Account server to sign in to. Only used for accounts; nothing is sent
+    /// to it until you sign in.
+    #[arg(long, env = client::SERVER_ENV, value_name = "URL")]
+    server: Option<String>,
     /// Open this tab when the window opens.
     #[arg(long, value_enum)]
     tab: Option<TabArg>,
@@ -72,6 +81,10 @@ actions!(mooligan, [Quit]);
 fn main() {
     let args = Args::parse();
     let catalog = Catalog::open(&args.db);
+    let server = args
+        .server
+        .filter(|s| !s.trim().is_empty())
+        .or_else(client::default_server);
     // The user database attaches the catalog, so it needs one.
     let user = catalog.is_ok().then(|| {
         let path = args.user_db.clone().unwrap_or_else(|| {
@@ -80,7 +93,12 @@ fn main() {
                 |dir| dir.join("user.sqlite"),
             )
         });
-        UserData::open(&path, &args.db).map_err(|e| format!("{}: {e}", path.display()))
+        let user =
+            UserData::open(&path, &args.db).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((
+            user,
+            sync::Config::new(server, TokenStore::for_database(&path)),
+        ))
     });
     let startup = Startup {
         query: args.query,

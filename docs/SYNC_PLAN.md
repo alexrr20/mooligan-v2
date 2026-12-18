@@ -1,0 +1,182 @@
+# Accounts and sync: plan
+
+Plan for roadmap step 4. Status: **milestones A to D are built, and E is ready to deploy** (December 2026). What's left of E needs accounts and a domain: see "Before going live".
+
+Decided: our own sync endpoint instead of Electric, sign-in by email code, registration open to anyone, hosting on Render with email through Cloudflare. How to deploy is in [DEPLOYING.md](DEPLOYING.md).
+
+## Goal
+
+Sign in on two computers and have decks and collection match, including edits made offline on both. Without an account, nothing changes: no prompts, no network calls.
+
+**In scope:** server, sign-in, sync of decks and collection, CLI and desktop support, data export, account deletion.
+
+**Not in scope:** friends, trades, public profiles and usernames (steps 5 and 6), iOS, syncing the catalog or prices.
+
+## Why not a queue and Electric
+
+The first design had a `pending_mutations` queue for writes and ElectricSQL for reads.
+
+### 1. Compare with the last synced state instead of queueing mutations
+
+The client keeps a copy of the last server state it saw (the *base*). What needs sending is the difference between the local tables and the base.
+
+- The write functions in `decks` and `collection` don't change, so no write path can forget to queue something.
+- Repeated edits collapse by themselves. Adding and removing a card sends nothing.
+- The first upload isn't a special case: the base is empty, so everything is a difference.
+- Nothing piles up for people who never sign in.
+
+### 2. One sync endpoint instead of Electric
+
+`POST /sync` applies the client's changes and returns everything that changed since its cursor, in one database transaction.
+
+- The client must know whether the rows it receives already include its own last push. One transaction answers that directly. Electric shapes cover a single table each, so decks, deck cards and collection would be three streams to reconcile.
+- Electric still needs our own write API, our own auth proxy and a Rust client. The one Rust crate we found is third-party and was last updated in December 2024.
+- What we give up: live push. Devices would see each other's changes when they next sync, not instantly. Live updates can be added later without changing the merge.
+
+## How sync works
+
+### Row identity
+
+Two offline devices can add the same card and create two different row ids for one slot. So sync identifies rows by what they are, and slot row ids stay private to each device:
+
+| Data | Identity |
+|---|---|
+| Deck | its UUID |
+| Deck card | deck, board, printing |
+| Collection entry | printing, finish, condition, language |
+
+### Conflicts
+
+| Data | Rule | Example |
+|---|---|---|
+| Collection quantity | Differences add up, never below 0 | Laptop adds 2, desktop adds 1: total 3 |
+| Deck card quantity | Last write to reach the server wins, per slot | Both set 4 copies: 4, not 8 |
+| Deck name, format, description | Last write to reach the server wins, per field | Rename on one, change format on the other: both kept |
+| Deleted deck | Delete wins over edits | |
+
+"Last" means order of arrival, so a wrong device clock can't win. The cost: an old offline edit that arrives late overrides a newer one to the same deck slot.
+
+The collection rule replaces last-write-wins per row, which would lose one of the two additions above.
+
+### One sync round
+
+1. In a local transaction, compute the differences and save them in the outbox with a random batch id.
+2. Send the batch and the cursor. The local database isn't locked during the request.
+3. The server locks the account's row, skips the batch if its id was already applied, otherwise applies it and raises the account's version. It returns rows with a version above the cursor, in pages.
+4. In one local transaction, the client adds the sent batch to the base, merges the returned rows, saves the cursor and clears the outbox.
+
+If the response is lost, the client resends the same batch and the server doesn't apply it twice. Edits made during the request are kept:
+
+```
+collection: local = remote + (local - base)      then base = remote
+deck slot:  local = remote if local == base      then base = remote
+```
+
+Randomized tests check this with several devices, lost requests and responses, paging and edits made mid-request, against an in-memory server and the real one.
+
+The first round after signing in only asks. With an empty base, this device's older copy of a deck would look new and overwrite the account's.
+
+### After a restore
+
+A server restored from a backup is behind its devices. Their cursors point past its versions, so they would miss new changes. Their bases say the server has rows it lost, so they would never send those rows again.
+
+- Each answer carries the server's *epoch*, and each request the epoch its cursor came from. `tools/after-restore.sql` changes the epoch. A request with an old epoch is refused with `resync`, and nothing in it is applied.
+- If that script is forgotten, a cursor past the account's version shows the same thing, and the server changes the epoch itself.
+- On `resync`, the client asks for everything from cursor 0, merges it as usual, then drops base rows the server didn't send. Those rows then look new and are sent again, unless they were removed on the device.
+
+The result: what the backup has wins, since restoring is how damage such as a mass removal gets undone. Decks and entries the backup doesn't know at all come back from the devices that have them, and edits not yet synced are kept. Nothing is doubled.
+
+### First sign-in
+
+- **Only one side has data:** copy it to the other, no question asked.
+- **Both have decks:** keep all of them.
+- **Both have a collection:** ask. *Combine* adds the quantities; *Use the account's* replaces the local collection. The dialog must say that combining two copies of the same collection doubles it.
+- The local user database is backed up first.
+
+Signing out keeps local data and the base, so signing back into the same account resumes instead of combining again. Signing into a different account starts from an empty base and asks as above.
+
+### Local schema (`USER_SCHEMA_V2`)
+
+- `sync_collection`, `sync_decks`, `sync_deck_cards`: the base, keyed by the identities above.
+- `sync_outbox`: the batch in flight, at most one.
+- `sync_state`: account, server, cursor, last sync time.
+
+## Server
+
+New crates: `crates/protocol` (request and response types shared by client and server) and `crates/server` (Axum, Postgres through `sqlx`).
+
+| Table | Purpose |
+|---|---|
+| `users` | id, email, version counter |
+| `sessions` | one per device: token hash, device name, last used |
+| `login_codes` | code hash, expiry, attempts |
+| `rate_limits` | counters per address and IP, as hashes |
+| `applied_batches` | batch ids already applied, per user |
+| `decks`, `deck_cards`, `collection_cards` | user data with `user_id` and `version` |
+
+- Removed cards stay as rows marked deleted, so other devices learn about the removal.
+- The server has no card catalog. It checks shape and limits (valid ids, known finishes and boards, maximum quantity and batch size), not whether a card exists. Clients already cope with cards missing from their catalog.
+- Every query is scoped by the user id from the session, never from the request body.
+- **Limits per account**, as registration is open: 2,000 decks, 20,000 decks made including deleted ones, and 200,000 deck slots and collection entries. A batch that would grow past one is refused as a whole with `account_full`. The device drops that batch, says the account is full, and works out its changes again next time, so removals get through.
+- A deleted deck keeps only its id and the deleted mark; its cards are removed.
+
+### Account data
+
+- `GET /v1/export`: the account, its devices, decks and collection, as JSON.
+- `DELETE /v1/account`: removes every row of the account in one transaction. Devices are signed out and keep their local data. The log records the account id, so that a restore from an older backup can delete it again.
+
+### Sign-in
+
+A one-time code by email. It works the same in the CLI, on desktop and later on iOS, with no passwords to store or reset. The server can send through Cloudflare's email API; in development it prints the code.
+
+- Codes are short-lived, single-use and limited in attempts. Requests are rate-limited per email and per IP, and responses don't reveal whether an account exists.
+- Each device gets a random token. The server stores only its hash; the client keeps it in the OS keychain.
+- Users can list their devices and sign any of them out.
+
+## Running it locally
+
+```
+docker compose up --build                     # server on :8787, Postgres
+docker compose logs server | grep 'sign-in code'
+MOOLIGAN_SERVER=http://localhost:8787 cargo run -p mooligan-cli -- account login
+MOOLIGAN_SERVER=http://localhost:8787 cargo run -p mooligan-desktop
+tools/test-server.sh                          # the server's tests, with a throwaway Postgres
+```
+
+Server settings are described in `crates/server/src/config.rs`. `MOOLIGAN_TOKEN_STORE=file` keeps tokens in files instead of the keychain. Setting `MOOLIGAN_SERVER` while building makes that server the default of the build.
+
+## Milestones
+
+- **A. Sync engine in the core.** *Done.*
+- **B. Server.** *Done.*
+- **C. Accounts and CLI.** *Done:* `mooligan account login|logout|status|devices` and `mooligan sync`.
+- **D. Desktop.** *Done.* Syncs on start, on window focus, 3 seconds after an edit, and every minute while open.
+- **E. Going live.** *Built:*
+  - account deletion and export, in the CLI and the app;
+  - storage limits per account and a daily cap on emails (`EMAIL_DAILY_LIMIT`);
+  - recovery from a restored backup;
+  - a setting for proxies that add to the client-address header (`CLIENT_IP_HOPS`) and a way to check it;
+  - `render.yaml` and [DEPLOYING.md](DEPLOYING.md).
+
+### Before going live
+
+These need accounts, a domain and a deploy; [DEPLOYING.md](DEPLOYING.md) has the steps.
+
+- Apply the Blueprint on Render; add the domain.
+- Onboard the sending domain in Cloudflare and send a real email. Only a fake mail server was tested.
+- Check which header has the client's address behind Render's proxy. Render doesn't document it.
+- Do one test restore, with `tools/after-restore.sql`.
+- Build the apps with the server's address.
+
+*Done when:* two real computers sync over the internet, and a deleted account leaves no rows in the live database. Tests check the latter on a test database.
+
+## Risks
+
+- **Doubled collections** if someone combines two copies of the same list. Handled by the dialog text and the backup.
+- **Accidental mass removal:** *Import → Replace* on one device removes cards everywhere. Server backups cover it at first; an undo could come later.
+- **Old app versions** after a protocol change. Every request carries a protocol version, and the server can answer "please update" without harming local data.
+- **Locked out by someone else:** asking for codes for another person's address uses up that address's limit, so new sign-ins wait. Devices already signed in aren't affected.
+
+## Hosting
+
+Render runs the server and Postgres: about $13 a month plus storage, always on, restorable to any point in the last 3 days. The alternatives were Cloudflare Containers with Neon Postgres (from $5, two providers, slow first request after sleeping) and an own server (from about €5.50 plus VAT, backups and updates up to us). Cloudflare handles DNS and email. Prices are from the providers' pages in December 2026.

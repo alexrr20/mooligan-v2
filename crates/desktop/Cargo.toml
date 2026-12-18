@@ -16,7 +16,11 @@ rusqlite.workspace = true
 ureq.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures.workspace = true
+serde_json.workspace = true
+
 
 [dev-dependencies]
+# An in-memory sync server.
+mooligan-core = { workspace = true, features = ["sync-testkit"] }
 # Headless windows with simulated clicks and typing, for UI tests.
 gpui-kit = { workspace = true, features = ["test-support"] }

@@ -7,7 +7,8 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 1. **Local-first.** Every feature works offline. The device's SQLite database is what the UI reads from; the network only syncs it.
 2. **One core, many shells.** All domain logic lives in a shared Rust core. UIs are thin native layers on top.
 3. **Postgres is the source of truth** for user data. The card catalog comes from Scryfall and is not user data.
-4. **Sync comes last.** The app must be useful on a single device before sync exists. The data model is sync-ready from day one so sync can be added without restructuring.
+4. **Local features come before sync.** The app must be useful on a single device before sync exists. The data model is sync-ready from day one so sync can be added without restructuring.
+5. **Accounts are optional.** Without one, the app stays fully usable on a single device. Only sync, friends and trades need an account.
 
 ## Overview
 
@@ -26,11 +27,9 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
                     │ desktop  │  │ iOS       │  │ Compose      │
                     └──────────┘  └───────────┘  └──────────────┘
                                        │
-                         sync (user data only)
+                         sync (user data only, when signed in)
                                        ▼
-   Postgres ──logical replication──▶ Electric ──HTTP shapes──▶ clients (reads)
-       ▲
-       └──── API server (writes) ◀── pending_mutations queue ◀── clients
+                            Account server (Axum) ──▶ Postgres
 ```
 
 ## Stack
@@ -43,15 +42,16 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 | iOS | SwiftUI | Core exposed through UniFFI |
 | Android | Jetpack Compose | Core exposed through UniFFI. Comes after iOS |
 | Server DB | PostgreSQL (19 targeted; 17+ is fine) | Source of truth for user data |
-| Sync (reads) | ElectricSQL shapes over HTTP | Custom Rust client writes shapes into SQLite |
-| Sync (writes) | Own API server (Rust, e.g. Axum) | Validates and applies mutations to Postgres |
+| Sync | Own server (Rust, Axum + `sqlx`) | One `POST /v1/sync` sends changes and returns news. Stateless; runs as a container |
+| Sign-in | One-time codes by email | Each device's token is in the system keychain |
 
 ### Rejected options
 
+- **ElectricSQL:** its shapes cover one table each, so telling whether incoming rows already include our own last push means reconciling several streams. It would still need our own write API, auth proxy and Rust client. What it would add is live push.
 - **Zero, TanStack DB, Replicache:** their clients are JS/TS only, so they don't work with a Rust core or native UIs. Replicache is also in maintenance mode.
 - **Convex:** a good product, but it replaces Postgres instead of sitting on top of it, and it would be a second backend. Its sync is not offline-first.
 - **MySQL:** the sync engines are built on Postgres logical replication, and Postgres's `jsonb`, arrays, `pg_trgm` and full-text search suit card data.
-- **Live multiplayer features** (shared life counter, drafts, trade sessions): out of scope for now.
+- **Live multiplayer features** (shared life counter, drafts, live trade sessions): out of scope for now. Trades are proposals that each person answers in their own time (see [Social features](#social-features)).
 
 ## Data
 
@@ -83,9 +83,7 @@ User data lives in its own SQLite file (`user.sqlite`, next to the catalog by de
 - **Text formats** (`crates/core/src/decklist`): Arena and MTGO deck lists, import and export, with names resolved against the catalog.
 - **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
 
-There is no `pending_mutations` queue yet (that's step 5). Every write already goes through a core function, so the queue can be added in one place.
-
-Rules that make sync possible later:
+Rules that sync relies on:
 
 - IDs are generated on the client (UUIDv7 or ULID), never auto-increment.
 - Every row has `created_at` and `updated_at`.
@@ -94,19 +92,37 @@ Rules that make sync possible later:
 
 ## Sync design
 
-**Reads:** Electric streams Postgres tables to clients as shapes, filtered per user. Shapes are plain HTTP with offsets, so the Rust core implements a small client that applies changes to local SQLite and remembers its offset per shape.
+Works in the core, CLI and desktop app; ready to deploy on Render ([DEPLOYING.md](DEPLOYING.md)), not hosted yet. The reasoning, rollout and open work are in [SYNC_PLAN.md](SYNC_PLAN.md). Code: `crates/core/src/sync` (client), `crates/server`, and `crates/protocol` (the messages and rules both share).
 
-**Writes (optimistic):**
+- **No queue.** The user database keeps a copy of the server's state as last seen, the *base* (`sync_*` tables). What has to be sent is the difference between it and the local tables, so writes need no bookkeeping.
+- **One round:** `POST /v1/sync` sends a batch of changes and a cursor. In one transaction the server applies the batch and returns every row changed since the cursor. Batches have an id and are applied at most once, so a lost answer is simply retried.
+- **Merging:** collection changes are differences that add up. Deck slots and deck fields are last write wins, by order of arrival. A deleted deck stays deleted. This only holds for a user's own data, not for trades (see below).
+- **Identity:** a slot is identified by what it is (printing, finish, condition, language; or deck, board, printing), because two offline devices can each create a row for it. Slot row ids never leave the device.
+- **Accounts:** signing in is optional, and signed out the app makes no account requests. The first sign-in backs up the user database, keeps the decks of both sides, and asks what to do if both have a collection. Signing out keeps all data.
+- **Server:** no state outside Postgres, rate limits included, so instances can come and go. It knows nothing about cards. Every query is scoped by the user of the session. Accounts have storage limits, and emails a daily cap, as registration is open.
+- **Restores:** the server has an *epoch* that changes when it's restored from a backup. Devices then fetch everything again and resend what the server lost, so a restore neither doubles nor silently drops data.
+- **Account data:** users can export what the server keeps and delete their account, which removes all of its rows.
 
-1. The UI calls a core function, e.g. `add_card_to_deck`.
-2. The core writes to local SQLite right away and appends a row to `pending_mutations`.
-3. A background task sends pending mutations to the API server in order.
-4. The server validates and applies them to Postgres. The change then comes back to every device through Electric.
-5. When the server confirms a mutation, it is removed from the queue. If the server rejects it, the core rolls back the local change and tells the UI.
+## Social features
 
-Conflicts are rare (one user, a few devices). Last write wins per row is acceptable to start.
+Planned (steps 5 and 6). Both need an account and build on sync.
 
-## Repository layout (planned; `core`, `cli` and `desktop` exist)
+**Friends:**
+
+- Friend requests, removing friends and blocking.
+- A friend's collection is read-only, and visible only if its owner allows it. Collections are private by default.
+- The server enforces who can see what; clients are never trusted to filter.
+- Friends' data is stored locally apart from the user's own, so it never mixes into their collection, and it is removed when access ends.
+
+**Trades:**
+
+- Have and want lists, matched against friends' collections.
+- A trade is a proposal that the other person accepts, declines or counters.
+- Trades are shared state between two people, so last write wins is not safe. The server decides each change of state, and answering a proposal needs a connection.
+- Both collections are updated only after both people confirm that the cards changed hands.
+- Out of scope: payments, shipping and trading with strangers.
+
+## Repository layout (`ffi` and `apps` are planned)
 
 ```
 crates/
@@ -114,7 +130,8 @@ crates/
   cli/       dev tool: import bulk data, run searches
   desktop/   GPUI app
   ffi/       UniFFI bindings for mobile
-  server/    write API
+  protocol/  messages between the app and the account server
+  server/    account and sync server
 apps/
   ios/       SwiftUI app (Xcode project)
   android/   Compose app
@@ -126,9 +143,11 @@ docs/
 1. **Core + CLI.** *Done.* Import Scryfall bulk data into SQLite. Search parser and query engine.
 2. **GPUI shell.** Search box, results grid, card detail view, image cache. *Done.*
 3. **Decks and collection.** Data model, format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
-4. **iOS.** UniFFI bindings; SwiftUI app with search, decks and a life counter.
-5. **Sync.** Postgres schema, Electric, write API, Rust shape client, mutation queue.
-6. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, card scanning (Vision on iOS), Android.
+4. **Accounts and sync.** Optional sign-in, sync server, CLI and desktop support, account deletion and export, recovery from backups: *done*. Deploying on Render: to do (see [DEPLOYING.md](DEPLOYING.md)).
+5. **Friends.** Friend requests, blocking, visibility settings, read-only view of a friend's collection.
+6. **Trades.** Have and want lists, matching with friends, trade proposals.
+7. **iOS.** UniFFI bindings; SwiftUI app with search, decks, collection, friends, trades and a life counter.
+8. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, card scanning (Vision on iOS), Android.
 
 ## Legal
 

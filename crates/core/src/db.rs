@@ -253,7 +253,7 @@ ALTER TABLE sets ADD COLUMN icon_svg_uri TEXT;
 /// (see [`open_user`]), separate from the catalog, so rebuilding or deleting
 /// the catalog never touches it. Applied in order; the user database's own
 /// `PRAGMA user_version` counts them. Append only.
-const USER_MIGRATIONS: &[&str] = &[USER_SCHEMA_V1];
+const USER_MIGRATIONS: &[&str] = &[USER_SCHEMA_V1, USER_SCHEMA_V2];
 
 /// Schema version of a fully migrated user database.
 pub const USER_SCHEMA_VERSION: usize = USER_MIGRATIONS.len();
@@ -323,6 +323,68 @@ CREATE TABLE collection_cards (
 
 CREATE UNIQUE INDEX collection_slot ON collection_cards (card_id, finish, condition, lang);
 CREATE INDEX collection_oracle ON collection_cards (oracle_id);
+"#;
+
+/// Sync bookkeeping ([`crate::sync`]). Empty until the user signs in.
+///
+/// `sync_decks`, `sync_deck_cards` and `sync_collection` are the *base*: the
+/// server's state as this device last saw it. What has to be sent is the
+/// difference between the base and the tables above, so writes to those
+/// need no bookkeeping. Rows are identified by what they are (a deck's id, a
+/// slot's card, board, finish, …), never by a slot's row id, which is
+/// private to the device.
+///
+/// - `sync_state` has at most one row. It outlives signing out, so signing
+///   back into the same account resumes.
+/// - `sync_outbox` is the batch being sent, kept until the server is known
+///   to have it: a retry must resend the same changes under the same id.
+/// - Base quantities are > 0; an empty slot has no row.
+const USER_SCHEMA_V2: &str = r#"
+CREATE TABLE sync_state (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    account_id     TEXT NOT NULL,
+    email          TEXT NOT NULL,
+    server_url     TEXT NOT NULL,
+    -- Names this database's token in the token store.
+    token_key      TEXT NOT NULL,
+    signed_in      INTEGER NOT NULL,
+    cursor         INTEGER NOT NULL DEFAULT 0,
+    -- The server's epoch the cursor is from; changes when it's restored.
+    epoch          TEXT,
+    last_synced_at INTEGER
+);
+
+CREATE TABLE sync_outbox (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    batch_id TEXT NOT NULL,
+    changes  TEXT NOT NULL
+);
+
+CREATE TABLE sync_decks (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    format      TEXT,
+    description TEXT NOT NULL,
+    deleted     INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE sync_deck_cards (
+    deck_id  TEXT NOT NULL,
+    board    TEXT NOT NULL,
+    card_id  TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (deck_id, board, card_id)
+) WITHOUT ROWID;
+
+CREATE TABLE sync_collection (
+    card_id   TEXT NOT NULL,
+    finish    TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    lang      TEXT NOT NULL,
+    oracle_id TEXT NOT NULL,
+    quantity  INTEGER NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (card_id, finish, condition, lang)
+) WITHOUT ROWID;
 "#;
 
 /// Why [`open_user`] failed.
