@@ -1,7 +1,7 @@
 //! The whole app in a headless window, against a server in memory: signing
 //! in, syncing in the background, and what remote changes do to the views.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use gpui_kit::{
 use mooligan_core::collection::{self, Slot};
 use mooligan_core::decks::{self, DeckUpdate};
 use mooligan_core::model::Board;
-use mooligan_core::sync::account;
+use mooligan_core::sync::account::{self, CollectionChoice};
 use mooligan_core::sync::protocol::{
     Account, Device, ErrorBody, ErrorCode, Export, SyncRequest, SyncResponse, VerifyResponse,
 };
@@ -49,6 +49,12 @@ struct State {
     offline: bool,
     /// Answer syncs with this.
     refuse: Option<ErrorCode>,
+    /// Answer this many syncs, then refuse the rest with the code.
+    refuse_after: Option<(u32, ErrorCode)>,
+    /// Runs once, during the next sync: another program doing something.
+    during: Option<Box<dyn FnOnce() + Send>>,
+    /// The token of every sync, in order.
+    sync_tokens: Vec<String>,
     /// Copies the account says it has.
     copies: u64,
     devices: Vec<Device>,
@@ -78,7 +84,11 @@ impl Fake {
 fn refused(code: ErrorCode) -> ApiError {
     ApiError::Server(ErrorBody {
         code,
-        message: String::new(),
+        // What the real server says; the app shows it.
+        message: match code {
+            ErrorCode::AccountFull => "the account is full: too many decks".into(),
+            _ => String::new(),
+        },
     })
 }
 
@@ -90,11 +100,28 @@ struct Connected {
 impl Transport for Connected {
     fn sync(&self, request: &SyncRequest) -> Result<SyncResponse, ApiError> {
         self.fake.request("sync")?;
-        assert!(self.token.is_some());
-        match self.fake.state.lock().unwrap().refuse {
+        let token = self.token.clone().expect("a token");
+        let (refuse, during) = {
+            let mut state = self.fake.state.lock().unwrap();
+            state.sync_tokens.push(token);
+            let after = match &mut state.refuse_after {
+                Some((0, code)) => Some(*code),
+                Some((n, _)) => {
+                    *n -= 1;
+                    None
+                }
+                None => None,
+            };
+            (after.or(state.refuse), state.during.take())
+        };
+        let response = match refuse {
             Some(code) => Err(refused(code)),
             None => self.fake.memory.sync(request),
+        };
+        if let Some(during) = during {
+            during();
         }
+        response
     }
 }
 
@@ -159,6 +186,24 @@ fn the_account() -> Account {
         decks: 0,
         collection_copies: 0,
     }
+}
+
+/// Another account, that another program signs the database into.
+fn account_b() -> Account {
+    Account {
+        id: "22222222-2222-4222-8222-222222222222".into(),
+        email: "b@example.com".into(),
+        decks: 0,
+        collection_copies: 0,
+    }
+}
+
+/// What `mooligan account login` with another account does.
+fn sign_into_b(user: &UserData, dir: &Path) {
+    TokenStore::Files(dir.to_path_buf())
+        .save("key-b", "token-b")
+        .unwrap();
+    user.with(|c| account::link(c, &account_b(), URL, "key-b", CollectionChoice::Combine).unwrap());
 }
 
 /// Another computer on the same account.
@@ -627,6 +672,53 @@ fn unauthorized_signs_out_quietly(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn signing_into_another_account_meanwhile_stops_the_sync(cx: &mut TestAppContext) {
+    let mut ui = signed_in(cx);
+    ui.edit(two_cards);
+    let (user, dir) = (ui.user.clone(), ui.dir.clone());
+    ui.fake.set(|s| {
+        s.sync_tokens.clear();
+        s.during = Some(Box::new(move || sign_into_b(&user, &dir)));
+    });
+    ui.wait(4.);
+    // Nothing more with a's token once the database is b's; then it carries
+    // on as b.
+    let tokens = std::mem::take(&mut ui.fake.state.lock().unwrap().sync_tokens);
+    assert_eq!(tokens[0], "token-0");
+    assert!(tokens.len() > 1, "{tokens:?}");
+    assert!(tokens[1..].iter().all(|t| t == "token-b"), "{tokens:?}");
+    let app = ui.app.clone();
+    let link = ui
+        .cx
+        .update(|cx| app.read(cx).account().read(cx).link().cloned());
+    assert_eq!(link.unwrap().account_id, account_b().id);
+}
+
+#[gpui_kit::test]
+fn a_first_sync_cut_short_still_shows_what_came_in(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(two_cards),
+            ..Setup::default()
+        },
+    );
+    Other::new(&ui.fake).edit(|c| decks::create_deck(c, "From afar", None).unwrap());
+    // `mooligan account login`, then the first sync merges the account's
+    // decks but sending is refused: the device was signed out meanwhile.
+    TokenStore::Files(ui.dir.clone())
+        .save("key", "token-0")
+        .unwrap();
+    ui.db(|c| testkit::link_device(c, &the_account()));
+    ui.fake
+        .set(|s| s.refuse_after = Some((1, ErrorCode::Unauthorized)));
+    ui.leave_and_come_back();
+    assert_eq!(ui.fake.take(), ["sync", "sync"]);
+    assert!(!ui.signed_in());
+    assert_eq!(ui.decks(), ["From afar"]);
+}
+
+#[gpui_kit::test]
 fn a_full_account_keeps_trying(cx: &mut TestAppContext) {
     let mut ui = signed_in(cx);
     ui.fake.set(|s| s.refuse = Some(ErrorCode::AccountFull));
@@ -635,7 +727,7 @@ fn a_full_account_keeps_trying(cx: &mut TestAppContext) {
     assert_eq!(ui.fake.take(), ["sync"]);
     assert!(ui.signed_in());
     ui.click("account");
-    ui.sees("Your account is full; remove some decks or cards to sync again. Will retry.");
+    ui.sees("The account is full: too many decks; these changes weren't synced. Will retry.");
     ui.fake.take();
     // Backing off as with any other failure: a minute after the first try,
     // then two.
@@ -1104,6 +1196,21 @@ fn deleting_the_account_signs_out(cx: &mut TestAppContext) {
     ui.leave_and_come_back();
     ui.wait(2000.);
     assert_eq!(ui.fake.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn deleting_after_another_sign_in_deletes_nothing(cx: &mut TestAppContext) {
+    let mut ui = deleting(cx);
+    // The confirmation was for me@example.com; then another program signed
+    // into b.
+    sign_into_b(&ui.user, &ui.dir);
+    ui.click("account-delete-confirm");
+    ui.wait(1.);
+    let log = ui.fake.take();
+    assert!(!log.iter().any(|r| r.starts_with("delete")), "{log:?}");
+    let link = ui.db(|c| account::current(c).unwrap()).unwrap();
+    assert_eq!(link.account_id, account_b().id);
+    assert!(ui.dir.join("token-key-b").exists());
 }
 
 #[gpui_kit::test]

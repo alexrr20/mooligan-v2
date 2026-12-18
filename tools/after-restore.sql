@@ -5,9 +5,11 @@
 -- Devices that synced after the backup was made then notice and sync from
 -- the start. What the backup has wins; decks and collection entries it has
 -- no record of come back from the devices that have them; edits not synced
--- yet are kept. (Without this, the server changes the epoch itself when a
--- device turns out to be ahead of it, but some devices may first miss
--- changes made after the restore.)
+-- yet are kept. (Without this, the server changes an account's epoch itself
+-- when one of its devices turns out to be ahead of it, but some devices may
+-- first miss changes made after the restore.)
+--
+-- This changes the server's half of the epoch, and so every account's.
 
 UPDATE server_epoch SET epoch = gen_random_uuid();
 

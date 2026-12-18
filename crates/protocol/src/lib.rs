@@ -33,10 +33,13 @@
 //!   `0..=`[`MAX_QUANTITY`]. Deck slots and deck fields are absolute: the
 //!   last write to arrive wins. A deleted deck stays deleted, and changes to
 //!   it or its cards are ignored.
-//! - A slot reaching 0 is still reported, with quantity 0.
-//! - Restoring the server from a backup changes its epoch. A request with
+//! - A slot reaching 0 is still reported, with quantity 0. One that was
+//!   never there stays absent: setting it to 0, or removing copies of it,
+//!   changes nothing.
+//! - Restoring the server from a backup changes the epoch. A request with
 //!   another epoch, or a cursor past the account's last version, is refused
-//!   with [`ErrorCode::Resync`].
+//!   with [`ErrorCode::Resync`]; the latter also changes the epoch of the
+//!   account (and only its).
 
 pub mod validate;
 
@@ -72,9 +75,15 @@ pub const MAX_DECKS: i64 = 2_000;
 pub const MAX_DECK_RECORDS: i64 = 20_000;
 /// Slots with cards in them, over all the decks.
 pub const MAX_DECK_SLOTS: i64 = 200_000;
+/// Slots over all the decks, emptied ones included: the server keeps those
+/// so other devices hear of the removal (until the deck is deleted).
+pub const MAX_DECK_SLOT_RECORDS: i64 = 400_000;
 /// Collection entries with cards in them (printing, finish, condition and
 /// language).
 pub const MAX_COLLECTION_ENTRIES: i64 = 200_000;
+/// Collection entries, emptied ones included, which the server keeps for
+/// the same reason.
+pub const MAX_COLLECTION_RECORDS: i64 = 400_000;
 /// Digits in a sign-in code.
 pub const CODE_LENGTH: usize = 6;
 
@@ -281,7 +290,7 @@ pub struct SyncResponse {
     /// There are rows after `cursor`.
     pub more: bool,
     /// Changes when the server's data is restored from a backup: cursors from
-    /// before mean nothing after.
+    /// before mean nothing after. Opaque, and per account.
     #[serde(default)]
     pub epoch: String,
     pub decks: Vec<DeckRow>,

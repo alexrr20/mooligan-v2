@@ -13,8 +13,11 @@
 //!      anywhere add up;
 //!    - deck slots and fields: `local = remote` where `local == base`;
 //!      otherwise the local edit stays and is sent next.
+//!
+//! A round belongs to one sign-in ([`Identity`]): the answer came with its
+//! token, so it's only merged while that sign-in is the database's.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mooligan_protocol::validate::clip;
 use mooligan_protocol::{
@@ -24,6 +27,7 @@ use mooligan_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::Error;
+use super::account::Identity;
 use crate::ids;
 
 /// Most text (deck names and descriptions, in bytes) in one batch, to stay
@@ -33,7 +37,7 @@ const MAX_BATCH_TEXT: usize = 2 * 1024 * 1024;
 /// One exchange with the server, as started by [`begin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Round {
-    account_id: String,
+    identity: Identity,
     pub cursor: i64,
     pub epoch: Option<String>,
     pub batch: Option<Batch>,
@@ -52,15 +56,44 @@ fn write_tx(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
 
-/// The signed-in account, its cursor, and whether it ever synced here.
-fn signed_in(conn: &Connection) -> Result<(String, i64, bool), Error> {
-    conn.query_row(
-        "SELECT account_id, cursor, last_synced_at IS NOT NULL FROM sync_state WHERE signed_in",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()?
-    .ok_or(Error::SignedOut)
+impl Round {
+    /// The sign-in the round is for.
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+}
+
+/// The cursor and whether this account ever synced here, if `identity` is
+/// the one signed in; [`Error::SignedOut`] or [`Error::AccountChanged`] if not.
+fn signed_in_as(conn: &Connection, identity: &Identity) -> Result<(i64, bool), Error> {
+    let (account_id, token_key, cursor, synced_before): (String, String, i64, bool) = conn
+        .query_row(
+            "SELECT account_id, token_key, cursor, last_synced_at IS NOT NULL
+             FROM sync_state WHERE signed_in",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(Error::SignedOut)?;
+    if account_id != identity.account_id || token_key != identity.token_key {
+        return Err(Error::AccountChanged);
+    }
+    Ok((cursor, synced_before))
+}
+
+fn epoch(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT epoch FROM sync_state", [], |r| r.get(0))
+}
+
+/// Whether the database is as `round` found it: the same cursor, epoch and
+/// outbox, so no other round was finished or reconciled meanwhile. An error
+/// if `round`'s sign-in isn't the database's any more.
+fn unchanged_since(tx: &Transaction, round: &Round) -> Result<bool, Error> {
+    let (cursor, _) = signed_in_as(tx, &round.identity)?;
+    let pending = outbox(tx)?;
+    Ok(cursor == round.cursor
+        && epoch(tx)? == round.epoch
+        && pending.as_ref().map(|b| &b.id) == round.batch.as_ref().map(|b| &b.id))
 }
 
 /// Save where the next round starts. The epoch is the answer's, if it has one.
@@ -89,16 +122,16 @@ fn outbox(conn: &Connection) -> Result<Option<Batch>, Error> {
     .transpose()
 }
 
-/// Start a round: the batch to send (if anything changed) and from where to
-/// ask for news.
+/// Start a round for `identity`: the batch to send (if anything changed) and
+/// from where to ask for news. An error if `identity` isn't signed in.
 ///
 /// The first round on an account only asks. This device may have decks the
 /// account has too, in a newer version; with an empty base they'd look new
 /// and overwrite it.
-pub fn begin(conn: &Connection) -> Result<Round, Error> {
+pub fn begin(conn: &Connection, identity: &Identity) -> Result<Round, Error> {
     let tx = write_tx(conn)?;
-    let (account_id, cursor, synced_before) = signed_in(&tx)?;
-    let epoch: Option<String> = tx.query_row("SELECT epoch FROM sync_state", [], |r| r.get(0))?;
+    let (cursor, synced_before) = signed_in_as(&tx, identity)?;
+    let epoch = epoch(&tx)?;
     let mut batch = outbox(&tx)?;
     if batch.is_none() && synced_before {
         let changes = local_changes(&tx, MAX_BATCH_CHANGES)?;
@@ -118,7 +151,7 @@ pub fn begin(conn: &Connection) -> Result<Round, Error> {
     }
     tx.commit()?;
     Ok(Round {
-        account_id,
+        identity: identity.clone(),
         cursor,
         epoch,
         batch,
@@ -126,12 +159,15 @@ pub fn begin(conn: &Connection) -> Result<Round, Error> {
 }
 
 /// Forget the round's batch, which the server refused as a whole. The next
-/// round works out the changes anew. Does nothing if the outbox moved on.
+/// round works out the changes anew. Does nothing if the outbox moved on, and
+/// is an error if the round's sign-in isn't the database's any more.
 pub fn drop_batch(conn: &Connection, round: &Round) -> Result<(), Error> {
-    let Some(batch) = &round.batch else {
-        return Ok(());
-    };
-    conn.execute("DELETE FROM sync_outbox WHERE batch_id = ?1", [&batch.id])?;
+    let tx = write_tx(conn)?;
+    signed_in_as(&tx, &round.identity)?;
+    if let Some(batch) = &round.batch {
+        tx.execute("DELETE FROM sync_outbox WHERE batch_id = ?1", [&batch.id])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -142,19 +178,15 @@ pub fn has_local_changes(conn: &Connection) -> Result<bool, Error> {
 
 /// Finish a round with the server's answer, all its pages. `None` (and
 /// nothing changes) if the database moved on since [`begin`]: another process
-/// finished a round, or the user signed out.
+/// finished a round. An error (and nothing changes) if the round's sign-in
+/// isn't the database's any more.
 pub fn finish(
     conn: &Connection,
     round: &Round,
     pages: &[SyncResponse],
 ) -> Result<Option<Merged>, Error> {
     let tx = write_tx(conn)?;
-    let (account_id, cursor, _) = signed_in(&tx)?;
-    let pending = outbox(&tx)?;
-    if account_id != round.account_id
-        || cursor != round.cursor
-        || pending.as_ref().map(|b| &b.id) != round.batch.as_ref().map(|b| &b.id)
-    {
+    if !unchanged_since(&tx, round)? {
         return Ok(None);
     }
     if let Some(batch) = &round.batch {
@@ -175,8 +207,10 @@ pub fn finish(
 /// and goes too; its changes are still between the base and the local
 /// tables.
 ///
-/// `None` (and nothing changes) if the user signed out or into another
-/// account meanwhile.
+/// As with [`finish`], `None` (and nothing changes) if another round was
+/// finished or reconciled since [`begin`]: what it wrote must not be undone,
+/// nor its batch dropped. An error if the round's sign-in isn't the
+/// database's any more.
 ///
 /// [`ErrorCode::Resync`]: mooligan_protocol::ErrorCode::Resync
 pub fn reconcile(
@@ -185,8 +219,7 @@ pub fn reconcile(
     pages: &[SyncResponse],
 ) -> Result<Option<Merged>, Error> {
     let tx = write_tx(conn)?;
-    let (account_id, _, _) = signed_in(&tx)?;
-    if account_id != round.account_id {
+    if !unchanged_since(&tx, round)? {
         return Ok(None);
     }
     tx.execute("DELETE FROM sync_outbox", [])?;
@@ -202,6 +235,9 @@ fn merge_pages(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<Mer
     let mut merged = Merged::default();
     // A row can be in two pages if it changed in between; the later one is
     // newer. Decks go first: a card's deck may be on a later page.
+    //
+    // Deck rows replace what was there, so merging each in turn ends where
+    // merging the last would.
     for row in pages.iter().flat_map(|p| &p.decks) {
         merged.decks_changed |= merge_deck(tx, row)?;
         merged.received += 1;
@@ -210,8 +246,18 @@ fn merge_pages(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<Mer
         merged.decks_changed |= merge_deck_card(tx, row)?;
         merged.received += 1;
     }
-    for row in pages.iter().flat_map(|p| &p.collection) {
-        merged.collection_changed |= merge_collection(tx, row)?;
+    // Collection rows are merged as a difference from the base, so only the
+    // last one of a slot may be: merging an earlier one too would count the
+    // change between them twice, and could undo a removal made here.
+    let rows: Vec<&CollectionRow> = pages.iter().flat_map(|p| &p.collection).collect();
+    let mut last = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        last.insert(CollectionKey::of_row(row), i);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        if last[&CollectionKey::of_row(row)] == i {
+            merged.collection_changed |= merge_collection(tx, row)?;
+        }
         merged.received += 1;
     }
     Ok(merged)
@@ -506,6 +552,7 @@ fn set_deck_card_base(
     Ok(())
 }
 
+#[derive(PartialEq, Eq, Hash)]
 struct CollectionKey<'a> {
     card_id: &'a str,
     finish: &'a str,
@@ -520,6 +567,15 @@ impl<'a> CollectionKey<'a> {
             finish: &c.finish,
             condition: &c.condition,
             lang: &c.lang,
+        }
+    }
+
+    fn of_row(r: &'a CollectionRow) -> Self {
+        CollectionKey {
+            card_id: &r.card_id,
+            finish: &r.finish,
+            condition: &r.condition,
+            lang: &r.lang,
         }
     }
 }
@@ -730,12 +786,7 @@ fn merge_deck_card(tx: &Transaction, row: &DeckCardRow) -> rusqlite::Result<bool
 }
 
 fn merge_collection(tx: &Transaction, row: &CollectionRow) -> rusqlite::Result<bool> {
-    let key = CollectionKey {
-        card_id: &row.card_id,
-        finish: &row.finish,
-        condition: &row.condition,
-        lang: &row.lang,
-    };
+    let key = CollectionKey::of_row(row);
     let base = collection_base(tx, &key)?;
     set_collection_base(tx, &key, &row.oracle_id, row.quantity)?;
 

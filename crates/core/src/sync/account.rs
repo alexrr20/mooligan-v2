@@ -25,6 +25,26 @@ pub struct Link {
     pub last_synced_at: Option<i64>,
 }
 
+impl Link {
+    /// This sign-in, to bind an operation to.
+    pub fn identity(&self) -> Identity {
+        Identity {
+            account_id: self.account_id.clone(),
+            token_key: self.token_key.clone(),
+        }
+    }
+}
+
+/// One sign-in: the account and the token it was made with. Another process
+/// may sign out or into another account while a request is under way, so
+/// whatever a request's answer does to the database is checked against the
+/// sign-in that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub account_id: String,
+    pub token_key: String,
+}
+
 /// What to do with this device's collection when the account has one too.
 /// Decks are always kept from both sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +159,18 @@ pub fn link(
 pub fn unlink(conn: &Connection) -> Result<(), Error> {
     conn.execute("UPDATE sync_state SET signed_in = 0", [])?;
     Ok(())
+}
+
+/// [`unlink`], but only if `identity` is still the one signed in: in one
+/// statement, so another process can't sign in between the check and the
+/// change. Returns whether it signed out.
+pub fn unlink_if(conn: &Connection, identity: &Identity) -> Result<bool, Error> {
+    let changed = conn.execute(
+        "UPDATE sync_state SET signed_in = 0
+         WHERE signed_in AND account_id = ?1 AND token_key = ?2",
+        params![identity.account_id, identity.token_key],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Copy the user database next to itself, if it's a file with anything in it.

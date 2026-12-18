@@ -373,8 +373,10 @@ fn quantities_stay_in_range() {
     let server = Server::start();
     let (client, _) = server.sign_in("a@x.test");
     let card = new_id();
+    // Nothing to take copies from: no row at all.
+    let page = push(&client, collection(vec![copies(&card, -5)]));
+    assert!(page.collection.is_empty());
     for (delta, quantity) in [
-        (-5, 0),
         (3, 3),
         (-5, 0),
         (2, 2),

@@ -2,8 +2,8 @@
 
 use mooligan_protocol::{
     Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
-    DeckRow, ErrorCode, MAX_COLLECTION_ENTRIES, MAX_DECK_RECORDS, MAX_DECK_SLOTS, MAX_DECKS,
-    MAX_QUANTITY, SyncRequest, SyncResponse,
+    DeckRow, ErrorCode, MAX_COLLECTION_ENTRIES, MAX_COLLECTION_RECORDS, MAX_DECK_RECORDS,
+    MAX_DECK_SLOT_RECORDS, MAX_DECK_SLOTS, MAX_DECKS, MAX_QUANTITY, SyncRequest, SyncResponse,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -28,11 +28,14 @@ pub async fn sync(
         let mut tx = db
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
-        let version: Option<i64> = sqlx::query_scalar("SELECT version FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let epoch = check_epoch(db, &mut tx, request, version).await?;
+        let account = Account::read(&mut tx, user_id, false).await?;
+        let epoch = match check_epoch(request, account) {
+            Ok(epoch) => epoch,
+            Err(stale) => {
+                tx.rollback().await?;
+                return Err(stale.handle(db, user_id).await);
+            }
+        };
         let page = page(&mut tx, user_id, request.cursor, page_rows, epoch).await?;
         tx.commit().await?;
         return Ok(page);
@@ -44,56 +47,118 @@ pub async fn sync(
     // Held to the end: the user's changes happen one batch after another, and
     // nobody can read a version while a lower one is still to come. It also
     // makes the reads below agree.
-    let version: Option<i64> =
-        sqlx::query_scalar("SELECT version FROM users WHERE id = $1 FOR UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let epoch = check_epoch(db, &mut tx, request, version).await?;
-    // Checked: there's a version.
-    apply_once(&mut tx, user_id, version.unwrap_or_default(), batch).await?;
+    let account = Account::read(&mut tx, user_id, true).await?;
+    let epoch = match check_epoch(request, account) {
+        Ok(epoch) => epoch,
+        Err(stale) => {
+            // Lets go of the user's row, which `handle` may change.
+            tx.rollback().await?;
+            return Err(stale.handle(db, user_id).await);
+        }
+    };
+    // Checked: there's an account.
+    let version = account.map_or(0, |a| a.version);
+    apply_once(&mut tx, user_id, version, batch).await?;
     let page = page(&mut tx, user_id, request.cursor, page_rows, epoch).await?;
     tx.commit().await?;
     Ok(page)
 }
 
-/// The server's epoch, if the request's cursor still means something. The
-/// account's `version`, `None` if it was deleted just now.
-///
-/// A cursor past the account's version is only possible after a restore
-/// that didn't change the epoch (tools/after-restore.sql was forgotten).
-/// Then the epoch is changed here, so that every device hears of it: soon,
-/// other writes would carry the account's version past their cursors.
-async fn check_epoch(
-    pool: &PgPool,
-    db: &mut PgConnection,
-    request: &SyncRequest,
-    version: Option<i64>,
-) -> ApiResult<String> {
-    let version = version.ok_or_else(|| ApiError::new(ErrorCode::Unauthorized, "signed out"))?;
-    let epoch: Uuid = sqlx::query_scalar("SELECT epoch FROM server_epoch")
-        .fetch_one(&mut *db)
-        .await?;
-    let epoch = epoch.to_string();
-    let other_epoch = request.epoch.as_ref().is_some_and(|e| *e != epoch);
-    if !other_epoch && request.cursor > version {
-        tracing::warn!(
-            "a device is ahead of the database, which must have been restored without \
-             tools/after-restore.sql; changing the epoch"
-        );
-        // Outside the request's transaction, which won't commit.
-        sqlx::query("UPDATE server_epoch SET epoch = gen_random_uuid() WHERE epoch = $1::uuid")
-            .bind(&epoch)
-            .execute(pool)
-            .await?;
+/// What [`check_epoch`] needs of the user's row.
+#[derive(Clone, Copy)]
+struct Account {
+    version: i64,
+    /// Changes when one of the user's devices turns out to be ahead.
+    epoch: Uuid,
+    /// Changes after a restore (tools/after-restore.sql).
+    server_epoch: Uuid,
+}
+
+impl Account {
+    /// `None` if the account was deleted just now. With `lock`, holds the
+    /// user's row (only theirs: other accounts don't wait for this one).
+    async fn read(db: &mut PgConnection, user_id: Uuid, lock: bool) -> sqlx::Result<Option<Self>> {
+        let sql = if lock {
+            "SELECT u.version, u.epoch, s.epoch FROM users u, server_epoch s
+             WHERE u.id = $1 FOR UPDATE OF u"
+        } else {
+            "SELECT u.version, u.epoch, s.epoch FROM users u, server_epoch s WHERE u.id = $1"
+        };
+        let row: Option<(i64, Uuid, Uuid)> =
+            sqlx::query_as(sql).bind(user_id).fetch_optional(db).await?;
+        Ok(row.map(|(version, epoch, server_epoch)| Account {
+            version,
+            epoch,
+            server_epoch,
+        }))
     }
-    if other_epoch || request.cursor > version {
-        return Err(ApiError::new(
-            ErrorCode::Resync,
-            "the server was restored from a backup; sync from the start",
-        ));
+}
+
+/// Why a request's cursor means nothing any more.
+enum Stale {
+    SignedOut,
+    /// Its epoch is another.
+    OtherEpoch,
+    /// Its cursor is past the account's version, with the account's epoch
+    /// `.0`.
+    Ahead(Uuid),
+}
+
+/// The epoch to answer with, if the request's cursor still means something.
+///
+/// The epoch has two halves: the server's, which tools/after-restore.sql
+/// changes for every account, and the account's own. A cursor past the
+/// account's version is only possible after a restore that didn't change the
+/// epoch (the script was forgotten). Then [`Stale::handle`] changes the
+/// account's half, so that all its devices hear of it: soon, other writes
+/// would carry the account's version past their cursors. Only the account's:
+/// anyone can send any cursor.
+fn check_epoch(request: &SyncRequest, account: Option<Account>) -> Result<String, Stale> {
+    let account = account.ok_or(Stale::SignedOut)?;
+    let epoch = format!("{}:{}", account.server_epoch, account.epoch);
+    if request.epoch.as_ref().is_some_and(|e| *e != epoch) {
+        return Err(Stale::OtherEpoch);
+    }
+    if request.cursor > account.version {
+        return Err(Stale::Ahead(account.epoch));
     }
     Ok(epoch)
+}
+
+impl Stale {
+    /// The error to answer with, after changing the account's epoch if it's
+    /// [`Stale::Ahead`]. Outside the request's transaction, which won't
+    /// commit.
+    async fn handle(self, db: &PgPool, user_id: Uuid) -> ApiError {
+        let resync = || {
+            ApiError::new(
+                ErrorCode::Resync,
+                "the server was restored from a backup; sync from the start",
+            )
+        };
+        match self {
+            Stale::SignedOut => ApiError::new(ErrorCode::Unauthorized, "signed out"),
+            Stale::OtherEpoch => resync(),
+            Stale::Ahead(epoch) => {
+                tracing::warn!(
+                    "a device of account {user_id} is ahead of the database, which must have \
+                     been restored without tools/after-restore.sql; changing the account's epoch"
+                );
+                // Only once if several devices notice together.
+                let changed = sqlx::query(
+                    "UPDATE users SET epoch = gen_random_uuid() WHERE id = $1 AND epoch = $2",
+                )
+                .bind(user_id)
+                .bind(epoch)
+                .execute(db)
+                .await;
+                match changed {
+                    Ok(_) => resync(),
+                    Err(e) => e.into(),
+                }
+            }
+        }
+    }
 }
 
 async fn apply_once(
@@ -229,6 +294,11 @@ impl Writer<'_> {
              FROM unnest($4::uuid[], $5::text[], $6::uuid[], $7::uuid[], $8::bigint[])
                   WITH ORDINALITY AS c (deck_id, board, card_id, oracle_id, quantity, n)
              JOIN decks d ON d.user_id = $1 AND d.id = c.deck_id AND NOT d.deleted
+             LEFT JOIN deck_cards old
+                  ON old.user_id = $1 AND old.deck_id = c.deck_id AND old.board = c.board
+                 AND old.card_id = c.card_id
+             -- An empty slot is only kept to tell devices of a removal.
+             WHERE c.quantity > 0 OR old.quantity IS NOT NULL
              ON CONFLICT (user_id, deck_id, board, card_id) DO UPDATE SET
                  oracle_id = excluded.oracle_id, quantity = excluded.quantity,
                  updated_at = excluded.updated_at, version = excluded.version",
@@ -262,6 +332,8 @@ impl Writer<'_> {
              LEFT JOIN collection_cards old
                   ON old.user_id = $1 AND old.card_id = c.card_id AND old.finish = c.finish
                  AND old.condition = c.condition AND old.lang = c.lang
+             -- An empty entry is only kept to tell devices of a removal.
+             WHERE c.delta > 0 OR old.quantity IS NOT NULL
              ON CONFLICT (user_id, card_id, finish, condition, lang) DO UPDATE SET
                  oracle_id = excluded.oracle_id, quantity = excluded.quantity,
                  updated_at = excluded.updated_at, version = excluded.version",
@@ -290,7 +362,9 @@ struct Usage {
     decks: i64,
     deck_records: i64,
     deck_slots: i64,
+    deck_slot_records: i64,
     collection: i64,
+    collection_records: i64,
 }
 
 impl Usage {
@@ -306,16 +380,18 @@ impl Usage {
             .await?;
         }
         if !changes.deck_cards.is_empty() {
-            usage.deck_slots = sqlx::query_scalar(
-                "SELECT count(*) FROM deck_cards WHERE user_id = $1 AND quantity > 0",
+            (usage.deck_slots, usage.deck_slot_records) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE quantity > 0), count(*) FROM deck_cards
+                 WHERE user_id = $1",
             )
             .bind(user_id)
             .fetch_one(&mut *db)
             .await?;
         }
         if !changes.collection.is_empty() {
-            usage.collection = sqlx::query_scalar(
-                "SELECT count(*) FROM collection_cards WHERE user_id = $1 AND quantity > 0",
+            (usage.collection, usage.collection_records) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE quantity > 0), count(*) FROM collection_cards
+                 WHERE user_id = $1",
             )
             .bind(user_id)
             .fetch_one(&mut *db)
@@ -342,10 +418,22 @@ impl Usage {
                 "cards in decks",
             ),
             (
+                self.deck_slot_records,
+                before.deck_slot_records,
+                MAX_DECK_SLOT_RECORDS,
+                "cards in decks, removed ones included",
+            ),
+            (
                 self.collection,
                 before.collection,
                 MAX_COLLECTION_ENTRIES,
                 "collection entries",
+            ),
+            (
+                self.collection_records,
+                before.collection_records,
+                MAX_COLLECTION_RECORDS,
+                "collection entries, removed ones included",
             ),
         ]
         .into_iter()

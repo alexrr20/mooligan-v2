@@ -80,8 +80,8 @@ The first round after signing in only asks. With an empty base, this device's ol
 
 A server restored from a backup is behind its devices. Their cursors point past its versions, so they would miss new changes. Their bases say the server has rows it lost, so they would never send those rows again.
 
-- Each answer carries the server's *epoch*, and each request the epoch its cursor came from. `tools/after-restore.sql` changes the epoch. A request with an old epoch is refused with `resync`, and nothing in it is applied.
-- If that script is forgotten, a cursor past the account's version shows the same thing, and the server changes the epoch itself.
+- Each answer carries an *epoch*, and each request the epoch its cursor came from. A request with an old epoch is refused with `resync`, and nothing in it is applied. The epoch has a half for the server and one for the account; `tools/after-restore.sql` changes the server's, so every account's epoch changes.
+- If that script is forgotten, a cursor past the account's version shows the same thing. The server refuses it with `resync` too and changes the account's half itself, so the account's other devices hear of it. Only that account's: anyone signed in can send any cursor, and must not make everyone else sync from the start.
 - On `resync`, the client asks for everything from cursor 0, merges it as usual, then drops base rows the server didn't send. Those rows then look new and are sent again, unless they were removed on the device.
 
 The result: what the backup has wins, since restoring is how damage such as a mass removal gets undone. Decks and entries the backup doesn't know at all come back from the devices that have them, and edits not yet synced are kept. Nothing is doubled.
@@ -114,10 +114,10 @@ New crates: `crates/protocol` (request and response types shared by client and s
 | `applied_batches` | batch ids already applied, per user |
 | `decks`, `deck_cards`, `collection_cards` | user data with `user_id` and `version` |
 
-- Removed cards stay as rows marked deleted, so other devices learn about the removal.
+- Removed cards stay as rows marked deleted, so other devices learn about the removal. Cards that were never there leave no row.
 - The server has no card catalog. It checks shape and limits (valid ids, known finishes and boards, maximum quantity and batch size), not whether a card exists. Clients already cope with cards missing from their catalog.
 - Every query is scoped by the user id from the session, never from the request body.
-- **Limits per account**, as registration is open: 2,000 decks, 20,000 decks made including deleted ones, and 200,000 deck slots and collection entries. A batch that would grow past one is refused as a whole with `account_full`. The device drops that batch, says the account is full, and works out its changes again next time, so removals get through.
+- **Limits per account**, as registration is open: 2,000 decks, 20,000 decks made including deleted ones, 200,000 deck slots and collection entries, and 400,000 of each counting emptied ones. Removing cards that were never there leaves nothing behind. A batch that would grow past one is refused as a whole with `account_full`. The device drops that batch, says the account is full, and works out its changes again next time, so removals get through.
 - A deleted deck keeps only its id and the deleted mark; its cards are removed.
 
 ### Account data

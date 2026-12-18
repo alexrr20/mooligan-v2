@@ -11,15 +11,30 @@ use tracing_subscriber::EnvFilter;
 /// Hosts kill what's still running some time after SIGTERM, 10 seconds at the
 /// least; stop by ourselves before that.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+/// Then how long work on blocking threads gets to end: an email given up on
+/// may still be sending (up to its own 15 seconds), and the runtime would
+/// otherwise wait for it.
+const BLOCKING_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(std::io::stdout().is_terminal())
         .init();
-    match run().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::error!("can't start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(BLOCKING_TIMEOUT);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e:#}");

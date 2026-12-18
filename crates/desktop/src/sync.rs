@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{AppContext as _, BackgroundExecutor, Context, EventEmitter, SharedString, Task};
-use mooligan_core::sync::account::{self, Conflict, Link};
+use mooligan_core::sync::account::{self, Conflict, Identity, Link};
 use mooligan_core::sync::protocol::{
     Device, ErrorCode, Export, SyncRequest, SyncResponse, VerifyResponse,
 };
@@ -168,7 +168,8 @@ impl From<sync::Error> for Failure {
                 Some(ErrorCode::UpdateRequired) => FailureKind::Outdated,
                 _ => FailureKind::Other,
             },
-            sync::Error::SignedOut => FailureKind::SignedOut,
+            // The sign-in this was for is over, either way.
+            sync::Error::SignedOut | sync::Error::AccountChanged => FailureKind::SignedOut,
             sync::Error::Token(_) => FailureKind::Keychain,
             _ => FailureKind::Other,
         };
@@ -232,7 +233,8 @@ struct Report {
 /// The server with this device's token.
 #[derive(Clone)]
 struct Session {
-    token_key: String,
+    /// The sign-in whose token `server` has.
+    identity: Identity,
     server: Arc<dyn Server>,
 }
 
@@ -256,67 +258,52 @@ impl Backend {
         let link = self
             .link()?
             .ok_or_else(|| Failure::from(sync::Error::SignedOut))?;
+        let identity = link.identity();
         let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(session) = session.as_ref()
-            && session.token_key == link.token_key
+            && session.identity == identity
         {
             return Ok(session.clone());
         }
         let Some(token) = attempt(|| Ok(self.tokens.load(&link.token_key)?))? else {
-            self.forget(&link.token_key)?;
+            self.forget(&identity)?;
             return Err(Failure::expired());
         };
         Ok(session
             .insert(Session {
                 server: (self.connect)(&link.server_url, Some(&token))?,
-                token_key: link.token_key,
+                identity,
             })
             .clone())
     }
 
-    /// Sign out here, if it's still the sign-in with `token_key`.
-    fn forget(&self, token_key: &str) -> Result<(), Failure> {
-        attempt(|| {
-            self.user.with(|conn| {
-                if account::current(conn)?.is_some_and(|l| l.token_key == token_key) {
-                    account::unlink(conn)?;
-                }
-                Ok(())
-            })
-        })?;
+    /// Sign out here, if it's still the sign-in `identity`.
+    fn forget(&self, identity: &Identity) -> Result<(), Failure> {
+        // Checked and done in one go: another program may be signing in.
+        attempt(|| self.user.with(|conn| account::unlink_if(conn, identity)))?;
         // A token left behind is useless and not reachable.
-        let _ = attempt(|| Ok(self.tokens.delete(token_key)?));
+        let _ = attempt(|| Ok(self.tokens.delete(&identity.token_key)?));
         Ok(())
     }
 
     fn sync(&self, progress: mpsc::UnboundedSender<Progress>) -> Report {
-        let synced_at = || self.link().ok().flatten().and_then(|l| l.last_synced_at);
-        let before = synced_at();
+        // Filled in by each round merged, also when a later one fails.
+        let mut outcome = Outcome::default();
         let result = self.session().and_then(|session| {
             let server = Counted {
                 server: &*session.server,
                 progress,
                 total: Mutex::default(),
             };
-            let result = attempt(|| sync::sync(&self.user, &server));
+            let result =
+                attempt(|| sync::sync_as(&self.user, &server, &session.identity, &mut outcome));
             if let Err(e) = &result
                 && e.kind == FailureKind::Expired
             {
-                self.forget(&session.token_key)?;
+                self.forget(&session.identity)?;
             }
             result
         });
-        let outcome = match &result {
-            Ok(outcome) => *outcome,
-            // Some rounds may have been merged before the failure, and an
-            // error doesn't say what they changed.
-            Err(_) if synced_at() != before => Outcome {
-                decks_changed: true,
-                collection_changed: true,
-                ..Outcome::default()
-            },
-            Err(_) => Outcome::default(),
-        };
         Report {
             link: self.link().ok().flatten(),
             decks_changed: outcome.decks_changed,
@@ -371,7 +358,7 @@ impl Backend {
                 .ok_or(sync::Error::SignedOut)?;
             *self.session.lock().unwrap_or_else(PoisonError::into_inner) =
                 server.map(|server| Session {
-                    token_key: link.token_key.clone(),
+                    identity: link.identity(),
                     server,
                 });
             Ok((link, backup))
@@ -380,30 +367,40 @@ impl Backend {
 
     /// Sign out here at once, then tell the server if it can be reached.
     fn sign_out(&self, link: &Link) -> Result<(), Failure> {
-        let session = self.session();
-        self.end(&link.token_key)?;
-        if let Ok(session) = session {
+        let identity = link.identity();
+        // Only if it's still that sign-in's: another program may have signed
+        // in again meanwhile.
+        let session = self.session().ok().filter(|s| s.identity == identity);
+        self.end(&identity)?;
+        if let Some(session) = session {
             let _ = attempt(|| Ok(session.server.logout()?));
         }
         Ok(())
     }
 
     /// [`Self::forget`], and the kept session with it.
-    fn end(&self, token_key: &str) -> Result<(), Failure> {
-        self.forget(token_key)?;
+    fn end(&self, identity: &Identity) -> Result<(), Failure> {
+        self.forget(identity)?;
         self.session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take_if(|s| s.token_key == token_key);
+            .take_if(|s| s.identity == *identity);
         Ok(())
     }
 
-    /// Delete the account on the server, then sign out here.
+    /// Delete the account of `link`, the one the user confirmed, on the
+    /// server; then sign out here.
     fn delete_account(&self, link: &Link) -> Result<(), Failure> {
+        let identity = link.identity();
         let session = self.session()?;
+        if session.identity != identity {
+            // Another program signed in again meanwhile, perhaps to another
+            // account: that one wasn't confirmed.
+            return Err(sync::Error::AccountChanged.into());
+        }
         attempt(|| Ok(session.server.delete_account()?))?;
         // The server has already let go of every device.
-        self.end(&link.token_key)
+        self.end(&identity)
     }
 
     /// Save everything the server keeps for the account to `path`, as JSON.
@@ -752,6 +749,8 @@ impl AccountSync {
         if self.link.is_none() {
             self.epoch += 1;
             self.edit_timer = None;
+            // Another program may have signed in again meanwhile.
+            self.look_up(cx);
             return;
         }
         let again = std::mem::take(&mut self.again);
@@ -874,7 +873,8 @@ impl AccountSync {
                         }
                     }
                     Err(e) if ours(&this.link) => {
-                        if e.kind == FailureKind::Expired {
+                        // A sync finds out who is signed in now.
+                        if matches!(e.kind, FailureKind::Expired | FailureKind::SignedOut) {
                             this.request(Trigger::User, cx);
                         }
                         cx.emit(AccountEvent::DeleteFailed(e.message));

@@ -53,7 +53,10 @@ pub struct MemoryServer {
 
 #[derive(Default, Clone)]
 struct State {
+    /// The server's half of the epoch, changed by a restore with the script.
     epoch: String,
+    /// The account's half, changed when a device turns out to be ahead.
+    account_epoch: String,
     version: i64,
     batches: HashSet<String>,
     decks: BTreeMap<String, (i64, DeckRow)>,
@@ -75,6 +78,7 @@ impl MemoryServer {
         MemoryServer {
             state: Mutex::new(State {
                 epoch: ids::new_id(),
+                account_epoch: ids::new_id(),
                 ..State::default()
             }),
             page_rows,
@@ -105,6 +109,11 @@ impl MemoryServer {
 }
 
 impl State {
+    /// What answers carry, as the real server makes it.
+    fn epoch(&self) -> String {
+        format!("{}:{}", self.epoch, self.account_epoch)
+    }
+
     fn bump(&mut self) -> i64 {
         self.version += 1;
         self.version
@@ -141,12 +150,16 @@ impl State {
             self.decks.insert(c.id.clone(), (version, row));
         }
         for c in &changes.deck_cards {
-            if self.decks.get(&c.deck_id).is_none_or(|(_, d)| d.deleted) {
+            let key = [c.deck_id.clone(), c.board.clone(), c.card_id.clone()];
+            if self.decks.get(&c.deck_id).is_none_or(|(_, d)| d.deleted)
+                // Like the server: emptying a slot that isn't there keeps no row.
+                || (c.quantity == 0 && !self.deck_cards.contains_key(&key))
+            {
                 continue;
             }
             let version = self.bump();
             self.deck_cards.insert(
-                [c.deck_id.clone(), c.board.clone(), c.card_id.clone()],
+                key,
                 (
                     version,
                     DeckCardRow {
@@ -167,7 +180,11 @@ impl State {
                 c.condition.clone(),
                 c.lang.clone(),
             ];
-            let had = self.collection.get(&key).map_or(0, |(_, r)| r.quantity);
+            let had = self.collection.get(&key).map(|(_, r)| r.quantity);
+            if had.is_none() && c.delta <= 0 {
+                continue;
+            }
+            let had = had.unwrap_or(0);
             let version = self.bump();
             self.collection.insert(
                 key,
@@ -191,10 +208,11 @@ impl State {
 impl Transport for MemoryServer {
     fn sync(&self, request: &SyncRequest) -> Result<SyncResponse, ApiError> {
         let mut state = self.state.lock().unwrap();
-        let other_epoch = request.epoch.as_ref().is_some_and(|e| *e != state.epoch);
+        let other_epoch = request.epoch.as_ref().is_some_and(|e| *e != state.epoch());
         if !other_epoch && request.cursor > state.version {
-            // Restored without a new epoch: as the server does, make one.
-            state.epoch = ids::new_id();
+            // Restored without a new epoch: as the server does, give the
+            // account one.
+            state.account_epoch = ids::new_id();
         }
         if other_epoch || request.cursor > state.version {
             return Err(ApiError::Server(ErrorBody {
@@ -245,7 +263,7 @@ impl Transport for MemoryServer {
         Ok(SyncResponse {
             cursor,
             more,
-            epoch: state.epoch.clone(),
+            epoch: state.epoch(),
             decks: rows(&state.decks, &page),
             deck_cards: rows(&state.deck_cards, &page),
             collection: rows(&state.collection, &page),

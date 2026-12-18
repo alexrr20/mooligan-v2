@@ -4,10 +4,12 @@ mod common;
 
 use common::{Server, batch, copies, deck, new_id};
 use mooligan_core::sync::protocol::{
-    Changes, DeckCardChange, DeckChange, ErrorCode, MAX_BATCH_CHANGES, MAX_DECKS, SyncRequest,
+    Changes, DeckCardChange, DeckChange, ErrorCode, MAX_BATCH_CHANGES, MAX_COLLECTION_RECORDS,
+    MAX_DECK_SLOT_RECORDS, MAX_DECKS, SyncRequest,
 };
 use mooligan_core::sync::{ApiError, Client, Transport};
 use serde_json::json;
+use std::thread;
 
 fn push(client: &Client, changes: Changes) -> Result<(), ApiError> {
     client
@@ -97,6 +99,60 @@ fn a_deleted_account_leaves_no_rows() {
     let (_, again) = server.sign_in("gone@x.test");
     assert_ne!(again.id, account.id);
     assert_eq!((again.decks, again.collection_copies), (0, 0));
+}
+
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn deleting_an_account_while_it_signs_in_is_no_deadlock() {
+    use sqlx::Connection as _;
+
+    let server = Server::start();
+    let email = "racing@x.test";
+    let (client, _) = server.sign_in(email);
+    let reply = server.post("/v1/auth/code", json!({ "email": email }));
+    assert_eq!(reply.status, 204, "{}", reply.text);
+
+    // A sign-in half done, as `verify` does it: the code locked first.
+    let mut sign_in = server.block_on(server.connect());
+    let mut tx = server.block_on(async {
+        let mut tx = sign_in.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM login_codes WHERE email = $1 FOR UPDATE")
+            .bind(email)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    });
+    thread::scope(|scope| {
+        let deleting = scope.spawn(|| client.delete_account());
+        // Until the deletion waits for a lock: ours.
+        while server.number(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        ) == 0
+        {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The rest of the sign-in then goes through rather than deadlock.
+        server.block_on(async {
+            sqlx::query(
+                "INSERT INTO users (id, email) VALUES (gen_random_uuid(), $1)
+                 ON CONFLICT (email) DO NOTHING",
+            )
+            .bind(email)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query("DELETE FROM login_codes WHERE email = $1")
+                .bind(email)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        });
+        server.block_on(tx.commit()).unwrap();
+        deleting.join().unwrap().unwrap();
+    });
+    assert_eq!(server.number("SELECT count(*) FROM users"), 0);
 }
 
 #[test]
@@ -337,4 +393,161 @@ fn a_restore_with_the_script_converges() {
 #[ignore = "needs Postgres: tools/test-server.sh"]
 fn a_restore_without_the_script_is_noticed() {
     restore(None);
+}
+
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn a_cursor_ahead_only_resyncs_its_own_account() {
+    let server = Server::start();
+    let (a, _) = server.sign_in("ahead@x.test");
+    let (a2, _) = server.sign_in("ahead@x.test");
+    let (b, _) = server.sign_in("bystander@x.test");
+    let pull = |client: &Client, cursor, epoch: Option<&String>| {
+        client.sync(&SyncRequest {
+            cursor,
+            batch: None,
+            epoch: epoch.cloned(),
+        })
+    };
+    push(
+        &a,
+        Changes {
+            collection: vec![copies(&new_id(), 1)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a_page = pull(&a2, 0, None).unwrap();
+    let b_page = pull(&b, 0, None).unwrap();
+    let server_epoch = || server.number("SELECT hashtext(epoch::text)::bigint FROM server_epoch");
+    let before = server_epoch();
+
+    // A device (or anyone with a token) claims to be ahead of the account.
+    let bogus = pull(&a, 1_000, Some(&a_page.epoch)).unwrap_err();
+    assert_eq!(bogus.code(), Some(ErrorCode::Resync), "{bogus}");
+
+    // The account's other devices hear of it...
+    let refused = pull(&a2, a_page.cursor, Some(&a_page.epoch)).unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Resync), "{refused}");
+    let again = pull(&a2, 0, None).unwrap();
+    assert_ne!(again.epoch, a_page.epoch);
+    assert_eq!(again.collection, a_page.collection);
+    // ...and nobody else does.
+    let still = pull(&b, b_page.cursor, Some(&b_page.epoch)).unwrap();
+    assert_eq!(still.epoch, b_page.epoch);
+    assert_eq!(server_epoch(), before);
+}
+
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn removing_what_was_never_there_leaves_nothing() {
+    let server = Server::start();
+    let (client, _) = server.sign_in("nothing@x.test");
+    let id = new_id();
+    let new_deck = Changes {
+        decks: vec![deck(&id, "Empty")],
+        ..Default::default()
+    };
+    push(&client, new_deck).unwrap();
+    for _ in 0..3 {
+        let fresh = Changes {
+            deck_cards: vec![slot(&id, &new_id(), 0)],
+            collection: vec![copies(&new_id(), -5)],
+            ..Default::default()
+        };
+        push(&client, fresh).unwrap();
+    }
+    assert_eq!(server.number("SELECT count(*) FROM deck_cards"), 0);
+    assert_eq!(server.number("SELECT count(*) FROM collection_cards"), 0);
+
+    // Removing what is there still leaves a row to tell other devices.
+    let card = new_id();
+    let add = Changes {
+        deck_cards: vec![slot(&id, &card, 2)],
+        collection: vec![copies(&card, 2)],
+        ..Default::default()
+    };
+    push(&client, add).unwrap();
+    let remove = Changes {
+        deck_cards: vec![slot(&id, &card, 0)],
+        collection: vec![copies(&card, -9)],
+        ..Default::default()
+    };
+    push(&client, remove).unwrap();
+    assert_eq!(
+        server.number("SELECT count(*) FROM deck_cards WHERE quantity = 0"),
+        1
+    );
+    assert_eq!(
+        server.number("SELECT count(*) FROM collection_cards WHERE quantity = 0"),
+        1
+    );
+}
+
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn emptied_rows_count_toward_a_limit_of_their_own() {
+    let server = Server::start();
+    let (client, account) = server.sign_in("churn@x.test");
+    let user: uuid::Uuid = account.id.parse().unwrap();
+    let id = new_id();
+    let (old_slot, old_entry) = (new_id(), new_id());
+    let add = Changes {
+        decks: vec![deck(&id, "Churn")],
+        deck_cards: vec![slot(&id, &old_slot, 1)],
+        collection: vec![copies(&old_entry, 1)],
+    };
+    push(&client, add).unwrap();
+    // Emptied rows, as many add-then-remove rounds would leave, up to the
+    // limits.
+    server.block_on(async {
+        let mut conn = server.connect().await;
+        sqlx::query(
+            "INSERT INTO deck_cards (user_id, deck_id, board, card_id, oracle_id, quantity,
+                                     updated_at, version)
+             SELECT $1, $2, 'main', g, g, 0, 0, 0
+             FROM (SELECT gen_random_uuid() AS g FROM generate_series(2, $3)) s",
+        )
+        .bind(user)
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .bind(MAX_DECK_SLOT_RECORDS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO collection_cards (user_id, card_id, finish, condition, lang, oracle_id,
+                                           quantity, updated_at, version)
+             SELECT $1, g, 'nonfoil', 'nm', 'en', g, 0, 0, 0
+             FROM (SELECT gen_random_uuid() AS g FROM generate_series(2, $2)) s",
+        )
+        .bind(user)
+        .bind(MAX_COLLECTION_RECORDS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    });
+
+    // Far from the limits on live rows, but no more rows.
+    for full in [
+        Changes {
+            deck_cards: vec![slot(&id, &new_id(), 1)],
+            ..Default::default()
+        },
+        Changes {
+            collection: vec![copies(&new_id(), 1)],
+            ..Default::default()
+        },
+    ] {
+        let refused = push(&client, full).unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::AccountFull), "{refused}");
+    }
+    // Rows already there still change, both ways.
+    for quantity in [0, 3] {
+        let edit = Changes {
+            deck_cards: vec![slot(&id, &old_slot, quantity)],
+            collection: vec![copies(&old_entry, if quantity == 0 { -1 } else { 3 })],
+            ..Default::default()
+        };
+        push(&client, edit).unwrap();
+    }
 }

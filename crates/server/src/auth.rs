@@ -33,21 +33,23 @@ pub struct Session {
 pub async fn request_code(app: &App, email: &str, ip: IpAddr) -> ApiResult<()> {
     let email = normalize_email(email)
         .ok_or_else(|| ApiError::new(ErrorCode::InvalidEmail, "not an email address"))?;
-    if !CODES_PER_IP
+    if CODES_PER_IP
         .take(&app.db, &app.key, &ip_subject(ip))
         .await?
+        .is_none()
     {
         return Err(rate_limited());
     }
     for limit in &CODES_PER_EMAIL {
-        if !limit.take(&app.db, &app.key, &email).await? {
+        if limit.take(&app.db, &app.key, &email).await?.is_none() {
             return Err(rate_limited());
         }
     }
     // Last, so refusals above don't count.
-    if !limits::emails_per_day(app.email_daily_limit)
+    if limits::emails_per_day(app.email_daily_limit)
         .take(&app.db, &app.key, "everyone")
         .await?
+        .is_none()
     {
         tracing::error!(
             "the daily limit of {} emails is reached; no more codes until it resets \
@@ -85,13 +87,14 @@ pub async fn verify(app: &App, request: &VerifyRequest, ip: IpAddr) -> ApiResult
     // Counted as a failure until it proves not to be, so that parallel
     // guesses all count.
     let ip = ip_subject(ip);
-    if !FAILURES_PER_IP.take(&app.db, &app.key, &ip).await? {
+    let Some(window) = FAILURES_PER_IP.take(&app.db, &app.key, &ip).await? else {
         return Err(rate_limited());
-    }
+    };
 
     let mut tx = app.db.begin().await?;
     // The lock puts guesses at one code in line: each sees the attempts of
-    // the one before, and only one can use the code up.
+    // the one before, and only one can use the code up. Taken before the
+    // user's row, as in `delete_account`.
     let live: Option<(Vec<u8>,)> = sqlx::query_as(
         "SELECT code_hash FROM login_codes
          WHERE email = $1 AND expires_at > now() AND attempts < $2 FOR UPDATE",
@@ -149,7 +152,10 @@ pub async fn verify(app: &App, request: &VerifyRequest, ip: IpAddr) -> ApiResult
     tx.commit().await?;
 
     // Signed in already, whatever happens to the counter.
-    if let Err(e) = FAILURES_PER_IP.give_back(&app.db, &app.key, &ip).await {
+    if let Err(e) = FAILURES_PER_IP
+        .give_back(&app.db, &app.key, &ip, window)
+        .await
+    {
         tracing::warn!("giving back an attempt failed: {e}");
     }
     Ok(VerifyResponse { token, account })
@@ -221,6 +227,12 @@ pub async fn devices(app: &App, session: &Session) -> sqlx::Result<Vec<Device>> 
 /// Waits for a sync under way to finish.
 pub async fn delete_account(app: &App, session: &Session) -> sqlx::Result<()> {
     let mut tx = app.db.begin().await?;
+    // The code first, then the user, as `verify` takes them: the other way
+    // round, a sign-in in between waits for us while we wait for it.
+    sqlx::query("DELETE FROM login_codes WHERE email = $1")
+        .bind(&session.email)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
         .bind(session.user_id)
         .execute(&mut *tx)
@@ -228,10 +240,6 @@ pub async fn delete_account(app: &App, session: &Session) -> sqlx::Result<()> {
     // The rest goes with it (`ON DELETE CASCADE`).
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(session.user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM login_codes WHERE email = $1")
-        .bind(&session.email)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

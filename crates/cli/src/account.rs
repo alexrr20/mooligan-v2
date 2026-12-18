@@ -138,7 +138,7 @@ fn delete(conn: &Connection, tokens: &TokenStore, confirm: Option<&str>) -> Resu
     if !typed.trim().eq_ignore_ascii_case(&link.email) {
         bail!("that isn't {}; nothing was deleted", link.email);
     }
-    sync::delete_account(conn, tokens).map_err(explain)?;
+    sync::delete_account(conn, tokens, &link).map_err(explain)?;
     println!(
         "deleted the account {}; your decks and collection are still on this device",
         link.email

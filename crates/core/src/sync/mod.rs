@@ -27,7 +27,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mooligan_protocol::{ErrorCode, SyncRequest, SyncResponse, VerifyResponse};
 use rusqlite::Connection;
 
-pub use account::CollectionChoice;
+use account::Link;
+
+pub use account::{CollectionChoice, Identity};
 pub use client::{ApiError, Client};
 pub use mooligan_protocol as protocol;
 pub use token::TokenStore;
@@ -42,6 +44,10 @@ pub enum Error {
     Token(#[from] token::Error),
     #[error("not signed in")]
     SignedOut,
+    /// Another process signed in again (perhaps to another account) while
+    /// this was talking to the server for the sign-in before.
+    #[error("signed in again elsewhere meanwhile")]
+    AccountChanged,
     /// The database kept changing hands (another process syncing it).
     #[error("another sync is running")]
     Busy,
@@ -99,25 +105,44 @@ pub struct Outcome {
 /// Times a round may find that another process got there first.
 const MAX_CONFLICTS: usize = 5;
 
-/// Send every local change and merge everything new.
+/// Send every local change and merge everything new, for whoever is signed
+/// in now; `server` must have their token. See [`sync_as`].
+pub fn sync(db: &impl Db, server: &impl Transport) -> Result<Outcome, Error> {
+    let link = db.with(account::current)?.ok_or(Error::SignedOut)?;
+    let mut outcome = Outcome::default();
+    sync_as(db, server, &link.identity(), &mut outcome)?;
+    Ok(outcome)
+}
+
+/// Send every local change and merge everything new, for the sign-in
+/// `identity`, whose token `server` sends. What was merged is added to
+/// `outcome`, also when this fails halfway.
 ///
 /// Edits made while this runs are kept; they're sent by the next round,
 /// which this starts itself when there's more to send. On an error,
 /// whatever was already merged stays, and the next call picks up from there.
 ///
+/// If another process signs out or in again meanwhile, this stops with
+/// [`Error::SignedOut`] or [`Error::AccountChanged`]: `server` answers for
+/// `identity` only, so nothing more of it may be merged nor anything sent.
+///
 /// Must not be called while the connection is inside a transaction, nor with
 /// `db` locked by this thread.
-pub fn sync(db: &impl Db, server: &impl Transport) -> Result<Outcome, Error> {
-    let mut outcome = Outcome::default();
+pub fn sync_as(
+    db: &impl Db,
+    server: &impl Transport,
+    identity: &Identity,
+    outcome: &mut Outcome,
+) -> Result<(), Error> {
     let mut conflicts = 0;
     let mut resynced = false;
     // The first round always asks for news; later ones only run while there
     // are changes to send.
     let mut first = true;
     loop {
-        let round = db.with(engine::begin)?;
+        let round = db.with(|conn| engine::begin(conn, identity))?;
         if !first && round.batch.is_none() {
-            return Ok(outcome);
+            return Ok(());
         }
         let answer = server.sync(&SyncRequest {
             cursor: round.cursor,
@@ -193,7 +218,17 @@ fn all_pages(server: &impl Transport, first: SyncResponse) -> Result<Vec<SyncRes
 
 /// The signed-in account's server, or [`Error::SignedOut`].
 pub fn connect(db: &impl Db, tokens: &TokenStore) -> Result<Client, Error> {
+    Ok(session(db, tokens)?.1)
+}
+
+/// The sign-in, and its server with its token.
+fn session(db: &impl Db, tokens: &TokenStore) -> Result<(Link, Client), Error> {
     let link = db.with(account::current)?.ok_or(Error::SignedOut)?;
+    let client = client_for(&link, tokens)?;
+    Ok((link, client))
+}
+
+fn client_for(link: &Link, tokens: &TokenStore) -> Result<Client, Error> {
     // The keychain may ask the user first; don't hold the database meanwhile.
     let token = tokens.load(&link.token_key)?.ok_or(Error::SignedOut)?;
     Ok(Client::new(&link.server_url)?.with_token(token))
@@ -202,13 +237,26 @@ pub fn connect(db: &impl Db, tokens: &TokenStore) -> Result<Client, Error> {
 /// [`sync`] with the signed-in account. If the server no longer accepts this
 /// device (it was signed out from another one), sign out here too.
 pub fn sync_account(db: &impl Db, tokens: &TokenStore) -> Result<Outcome, Error> {
-    let result = connect(db, tokens).and_then(|client| sync(db, &client));
+    let (link, client) = session(db, tokens)?;
+    sync_signed_in(db, tokens, &link.identity(), &client)
+}
+
+/// [`sync_as`], and sign out of `identity` if the server no longer accepts it.
+fn sync_signed_in(
+    db: &impl Db,
+    tokens: &TokenStore,
+    identity: &Identity,
+    server: &impl Transport,
+) -> Result<Outcome, Error> {
+    let mut outcome = Outcome::default();
+    let result = sync_as(db, server, identity, &mut outcome);
     if let Err(Error::Api(e)) = &result
         && e.code() == Some(ErrorCode::Unauthorized)
     {
-        forget(db, tokens)?;
+        // That sign-in is over, but another one may have taken its place.
+        forget(db, tokens, identity)?;
     }
-    result
+    result.map(|()| outcome)
 }
 
 /// Finish signing in: keep the token and link the database. Returns the
@@ -230,11 +278,16 @@ pub fn sign_in(
     linked
 }
 
-/// Delete the account on the server, then sign out here. Local decks and
-/// collection stay.
-pub fn delete_account(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
-    connect(db, tokens)?.delete_account()?;
-    forget(db, tokens)
+/// Delete the account `confirmed` (the one the user agreed to delete) on the
+/// server, then sign out here. Local decks and collection stay. Nothing is
+/// deleted if another sign-in has taken its place meanwhile.
+pub fn delete_account(db: &impl Db, tokens: &TokenStore, confirmed: &Link) -> Result<(), Error> {
+    let (link, client) = session(db, tokens)?;
+    if link.identity() != confirmed.identity() {
+        return Err(Error::AccountChanged);
+    }
+    client.delete_account()?;
+    forget(db, tokens, &link.identity())
 }
 
 /// Everything the server keeps for the signed-in account.
@@ -245,17 +298,19 @@ pub fn export_account(db: &impl Db, tokens: &TokenStore) -> Result<protocol::Exp
 /// Sign this device out. Works offline: the server then just doesn't hear of
 /// it, but the token is gone from here.
 pub fn sign_out(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
-    if let Ok(client) = connect(db, tokens) {
+    let Some(link) = db.with(account::current)? else {
+        return Ok(());
+    };
+    if let Ok(client) = client_for(&link, tokens) {
         let _ = client.logout();
     }
-    forget(db, tokens)
+    forget(db, tokens, &link.identity())
 }
 
-fn forget(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
-    let link = db.with(account::current)?;
-    db.with(account::unlink)?;
-    if let Some(link) = link {
-        tokens.delete(&link.token_key)?;
-    }
+/// Sign out of `identity` here, unless another sign-in has taken its place
+/// meanwhile, and drop its token: it's of no use any more either way.
+fn forget(db: &impl Db, tokens: &TokenStore, identity: &Identity) -> Result<(), Error> {
+    db.with(|conn| account::unlink_if(conn, identity))?;
+    tokens.delete(&identity.token_key)?;
     Ok(())
 }

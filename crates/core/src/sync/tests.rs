@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use mooligan_protocol::{Account, MAX_BATCH_CHANGES, SyncRequest, SyncResponse};
+use mooligan_protocol::{Account, CollectionRow, MAX_BATCH_CHANGES, SyncRequest, SyncResponse};
 use rusqlite::Connection;
 
 use super::account::{self, CollectionChoice, Conflict};
@@ -23,6 +23,10 @@ fn signed_in() -> Connection {
     let conn = device();
     link_device(&conn, &account("a", 0));
     conn
+}
+
+fn me(conn: &Connection) -> Identity {
+    account::current(conn).unwrap().unwrap().identity()
 }
 
 fn owned(conn: &Connection) -> i64 {
@@ -334,8 +338,8 @@ fn an_answer_for_another_round_is_dropped() {
     sync(&a, &server).unwrap();
     collection::add(&a, &Slot::new(card_id(0)), 2).unwrap();
     // Two processes start with the same batch; both get an answer.
-    let round = engine::begin(&a).unwrap();
-    let again = engine::begin(&a).unwrap();
+    let round = engine::begin(&a, &me(&a)).unwrap();
+    let again = engine::begin(&a, &me(&a)).unwrap();
     assert_eq!(round, again);
     let ask = SyncRequest {
         cursor: round.cursor,
@@ -348,12 +352,226 @@ fn an_answer_for_another_round_is_dropped() {
     assert_eq!(owned(&a), 2);
 
     // Signed out while a request was under way.
-    let round = engine::begin(&a).unwrap();
+    let round = engine::begin(&a, &me(&a)).unwrap();
     account::unlink(&a).unwrap();
     assert!(matches!(
         engine::finish(&a, &round, &[]),
         Err(Error::SignedOut)
     ));
+}
+
+/// Runs `during` on the first request, after the server has answered it:
+/// another process doing something meanwhile.
+struct Meanwhile<'a, T, F: FnOnce()> {
+    server: &'a T,
+    during: RefCell<Option<F>>,
+    answer: Option<ErrorCode>,
+}
+
+impl<'a, T, F: FnOnce()> Meanwhile<'a, T, F> {
+    fn new(server: &'a T, during: F) -> Self {
+        Meanwhile {
+            server,
+            during: RefCell::new(Some(during)),
+            answer: None,
+        }
+    }
+}
+
+impl<T: Transport, F: FnOnce()> Transport for Meanwhile<'_, T, F> {
+    fn sync(&self, request: &SyncRequest) -> Result<SyncResponse, ApiError> {
+        let response = self.server.sync(request);
+        if let Some(during) = self.during.borrow_mut().take() {
+            during();
+            if let Some(code) = self.answer {
+                return Err(ApiError::Server(mooligan_protocol::ErrorBody {
+                    code,
+                    message: String::new(),
+                }));
+            }
+        }
+        response
+    }
+}
+
+/// Sign `conn` into another account, with its own token.
+fn sign_into_b(conn: &Connection) {
+    account::link(
+        conn,
+        &account("b", 0),
+        "https://test.invalid",
+        "key-b",
+        CollectionChoice::Combine,
+    )
+    .unwrap();
+}
+
+#[test]
+fn signing_into_another_account_meanwhile_stops_the_sync() {
+    let server = MemoryServer::default();
+    let (a, other) = (signed_in(), signed_in());
+    decks::create_deck(&other, "Only in a", None).unwrap();
+    sync(&other, &server).unwrap();
+
+    // The answer is a's, but by then the database is b's: none of it may be
+    // merged, and no round may start for b with a's token.
+    let spy = Spy {
+        server: &server,
+        requests: RefCell::default(),
+    };
+    let relinking = Meanwhile::new(&spy, || sign_into_b(&a));
+    let result = sync(&a, &relinking);
+    assert!(matches!(result, Err(Error::AccountChanged)), "{result:?}");
+    assert_eq!(spy.requests.borrow().len(), 1);
+    assert!(decks_of(&a).is_empty(), "a's deck merged into b");
+    let link = account::current(&a).unwrap().unwrap();
+    assert_eq!((link.account_id.as_str(), link.last_synced_at), ("b", None));
+
+    // Nor can a round of a's be begun, finished, reconciled or dropped.
+    let b = me(&a);
+    let a_again = Identity {
+        account_id: "a".into(),
+        token_key: "key".into(),
+    };
+    assert!(matches!(
+        engine::begin(&a, &a_again),
+        Err(Error::AccountChanged)
+    ));
+    let round = engine::begin(&a, &b).unwrap();
+    // Signed in again to the same account, with a new token.
+    account::link(
+        &a,
+        &account("b", 0),
+        "https://test.invalid",
+        "key-b2",
+        CollectionChoice::Combine,
+    )
+    .unwrap();
+    for result in [
+        engine::finish(&a, &round, &[]).map(drop),
+        engine::reconcile(&a, &round, &[]).map(drop),
+        engine::drop_batch(&a, &round),
+    ] {
+        assert!(matches!(result, Err(Error::AccountChanged)), "{result:?}");
+    }
+}
+
+#[test]
+fn a_late_unauthorized_signs_out_only_its_own_sign_in() {
+    let dir = std::env::temp_dir().join(format!("mooligan-forget-{}", crate::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tokens = TokenStore::Files(dir.clone());
+    let server = MemoryServer::default();
+    let conn = signed_in();
+    tokens.save("key", "token-a").unwrap();
+    let a = me(&conn);
+
+    // a's token is refused, but b signed in before the answer came.
+    let mut relinking = Meanwhile::new(&server, || {
+        tokens.save("key-b", "token-b").unwrap();
+        sign_into_b(&conn);
+    });
+    relinking.answer = Some(ErrorCode::Unauthorized);
+    let result = sync_signed_in(&conn, &tokens, &a, &relinking);
+    assert!(
+        matches!(&result, Err(Error::Api(e)) if e.code() == Some(ErrorCode::Unauthorized)),
+        "{result:?}"
+    );
+    let link = account::current(&conn)
+        .unwrap()
+        .expect("b is still signed in");
+    assert_eq!(
+        (link.account_id.as_str(), link.token_key.as_str()),
+        ("b", "key-b")
+    );
+    assert_eq!(tokens.load("key-b").unwrap().as_deref(), Some("token-b"));
+    assert_eq!(tokens.load("key").unwrap(), None, "a's token is of no use");
+
+    // Without anyone else, it does sign out.
+    forget(&conn, &tokens, &me(&conn)).unwrap();
+    assert_eq!(account::current(&conn).unwrap(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_stale_reconcile_does_not_undo_a_newer_round() {
+    let server = MemoryServer::default();
+    let (a, other) = (signed_in(), signed_in());
+    collection::add(&a, &Slot::new(card_id(0)), 1).unwrap();
+    sync(&a, &server).unwrap();
+    let backup = server.snapshot();
+    collection::add(&a, &Slot::new(card_id(1)), 2).unwrap();
+    sync(&a, &server).unwrap();
+    server.restore(&backup, true);
+
+    // One process finds out about the restore and asks for everything...
+    let round = engine::begin(&a, &me(&a)).unwrap();
+    let ask = SyncRequest {
+        cursor: round.cursor,
+        batch: round.batch.clone(),
+        epoch: round.epoch.clone(),
+    };
+    let refused = server.sync(&ask).unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Resync));
+    let from_start = server
+        .sync(&SyncRequest {
+            cursor: 0,
+            batch: None,
+            epoch: None,
+        })
+        .unwrap();
+    let pages = all_pages(&server, from_start).unwrap();
+    // ...while another reconciles and sends card 1 again.
+    sync(&a, &server).unwrap();
+    assert!(engine::reconcile(&a, &round, &pages).unwrap().is_none());
+
+    sync(&a, &server).unwrap();
+    sync(&other, &server).unwrap();
+    assert_eq!(owned(&a), 3);
+    assert_eq!(owned(&other), 3, "card 1 sent twice");
+}
+
+#[test]
+fn a_slot_on_two_pages_is_merged_once() {
+    let server = MemoryServer::default();
+    let a = signed_in();
+    sync(&a, &server).unwrap();
+    collection::add(&a, &Slot::new(card_id(0)), 10).unwrap();
+    sync(&a, &server).unwrap();
+
+    // Removed here while an answer with the slot on two pages is on its way:
+    // 5 copies on the first, then 10 again on the second.
+    let round = engine::begin(&a, &me(&a)).unwrap();
+    collection::set_quantity(&a, &Slot::new(card_id(0)), 0).unwrap();
+    let mut page = server
+        .sync(&SyncRequest {
+            cursor: 0,
+            batch: None,
+            epoch: None,
+        })
+        .unwrap();
+    let row = page.collection[0].clone();
+    assert_eq!(row.quantity, 10);
+    page.collection = vec![CollectionRow {
+        quantity: 5,
+        ..row.clone()
+    }];
+    let pages = [
+        SyncResponse {
+            cursor: round.cursor + 1,
+            more: true,
+            ..page.clone()
+        },
+        SyncResponse {
+            cursor: round.cursor + 2,
+            more: false,
+            collection: vec![row],
+            ..page
+        },
+    ];
+    let merged = engine::finish(&a, &round, &pages).unwrap().unwrap();
+    assert_eq!(merged.received, 2);
+    assert_eq!(owned(&a), 0, "the removal stays");
 }
 
 #[test]

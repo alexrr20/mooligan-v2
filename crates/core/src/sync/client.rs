@@ -56,7 +56,9 @@ fn describe(body: &ErrorBody) -> String {
         ErrorCode::EmailFailed => "the email couldn't be sent; try again later".into(),
         ErrorCode::Resync => "the server was restored from a backup; sync again".into(),
         ErrorCode::AccountFull => {
-            "your account is full; remove some decks or cards to sync again".into()
+            // The server says which limit, e.g. "the account is full: too many
+            // decks". What makes room depends on it, so no advice here.
+            format!("{}; these changes weren't synced", body.message)
         }
         ErrorCode::Internal => "the server had a problem; try again later".into(),
         ErrorCode::Invalid | ErrorCode::NotFound | ErrorCode::Unknown => {
