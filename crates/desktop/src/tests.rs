@@ -719,6 +719,22 @@ fn a_first_sync_cut_short_still_shows_what_came_in(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_failed_sign_out_keeps_syncing(cx: &mut TestAppContext) {
+    let mut ui = signed_in(cx);
+    // Signing out can't write to the database, so it stays signed in.
+    ui.db(|c| c.execute_batch("PRAGMA query_only = 1").unwrap());
+    ui.click("account");
+    ui.click("account-sign-out");
+    ui.wait(1.);
+    assert!(ui.signed_in());
+    ui.fake.take();
+    ui.db(|c| c.execute_batch("PRAGMA query_only = 0").unwrap());
+    // And syncing goes on as before.
+    ui.wait(61.);
+    assert_eq!(ui.fake.take(), ["sync"]);
+}
+
+#[gpui_kit::test]
 fn a_full_account_keeps_trying(cx: &mut TestAppContext) {
     let mut ui = signed_in(cx);
     ui.fake.set(|s| s.refuse = Some(ErrorCode::AccountFull));

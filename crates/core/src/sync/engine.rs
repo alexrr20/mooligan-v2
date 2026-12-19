@@ -17,6 +17,7 @@
 //! A round belongs to one sign-in ([`Identity`]): the answer came with its
 //! token, so it's only merged while that sign-in is the database's.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -42,6 +43,49 @@ pub struct Round {
     pub cursor: i64,
     pub epoch: Option<String>,
     pub batch: Option<Batch>,
+    /// On the first round after linking: the local decks as they were when
+    /// it began. See [`Snapshot`].
+    first: Option<Snapshot>,
+}
+
+/// The local decks and deck slots when a first round began. The base was
+/// reset by linking, so it can't tell edits from what was already here; the
+/// server's values win over what was already here (see [`merge_deck`]), but
+/// not over edits made while the round was out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Snapshot {
+    /// Deck id → name, format, description.
+    decks: HashMap<String, DeckFields>,
+    /// (deck, board, card) → quantity; 0 if removed.
+    slots: HashMap<[String; 3], i64>,
+}
+
+type DeckFields = (String, Option<String>, String);
+
+impl Snapshot {
+    fn take(conn: &Connection) -> rusqlite::Result<Self> {
+        let mut snapshot = Snapshot::default();
+        let mut decks = conn
+            .prepare("SELECT id, name, format, description FROM decks WHERE deleted_at IS NULL")?;
+        let mut rows = decks.query([])?;
+        while let Some(r) = rows.next()? {
+            snapshot
+                .decks
+                .insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?));
+        }
+        let mut slots = conn.prepare(
+            "SELECT deck_id, board, card_id,
+                    CASE WHEN deleted_at IS NULL THEN quantity ELSE 0 END
+             FROM deck_cards",
+        )?;
+        let mut rows = slots.query([])?;
+        while let Some(r) = rows.next()? {
+            snapshot
+                .slots
+                .insert([r.get(0)?, r.get(1)?, r.get(2)?], r.get(3)?);
+        }
+        Ok(snapshot)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -150,12 +194,14 @@ pub fn begin(conn: &Connection, identity: &Identity) -> Result<Round, Error> {
             batch = Some(new);
         }
     }
+    let first = (!synced_before).then(|| Snapshot::take(&tx)).transpose()?;
     tx.commit()?;
     Ok(Round {
         identity: identity.clone(),
         cursor,
         epoch,
         batch,
+        first,
     })
 }
 
@@ -195,7 +241,7 @@ pub fn finish(
         tx.execute("DELETE FROM sync_outbox", [])?;
     }
 
-    let merged = merge_pages(&tx, pages, first_sync(&tx, round)?)?;
+    let merged = merge_pages(&tx, pages, first_sync(&tx, round)?.as_deref())?;
     save_cursor(&tx, pages, pages.last().map_or(round.cursor, |p| p.cursor))?;
     tx.commit()?;
     Ok(Some(merged))
@@ -225,24 +271,32 @@ pub fn reconcile(
     }
     tx.execute("DELETE FROM sync_outbox", [])?;
     forget_unseen(&tx, pages)?;
-    let merged = merge_pages(&tx, pages, first_sync(&tx, round)?)?;
+    let merged = merge_pages(&tx, pages, first_sync(&tx, round)?.as_deref())?;
     save_cursor(&tx, pages, pages.last().map_or(0, |p| p.cursor))?;
     tx.commit()?;
     Ok(Some(merged))
 }
 
-/// Whether no sync has finished since the database was linked to `round`'s
-/// account: the base was reset then, so it says nothing about what changed
-/// here.
-fn first_sync(tx: &Transaction, round: &Round) -> Result<bool, Error> {
-    Ok(!signed_in_as(tx, &round.identity)?.1)
+/// If no sync has finished since the database was linked to `round`'s
+/// account (the base was reset then, so it says nothing about what changed
+/// here): what was here when the round began. If the round took no snapshot
+/// (it began as a later round, so the link changed under it), what's here
+/// now: nothing local is taken for an edit.
+fn first_sync<'a>(tx: &Transaction, round: &'a Round) -> Result<Option<Cow<'a, Snapshot>>, Error> {
+    if signed_in_as(tx, &round.identity)?.1 {
+        return Ok(None);
+    }
+    Ok(Some(match &round.first {
+        Some(snapshot) => Cow::Borrowed(snapshot),
+        None => Cow::Owned(Snapshot::take(tx)?),
+    }))
 }
 
 /// Merge the rows of every page. `first_sync`: see [`first_sync`].
 fn merge_pages(
     tx: &Transaction,
     pages: &[SyncResponse],
-    first_sync: bool,
+    first_sync: Option<&Snapshot>,
 ) -> rusqlite::Result<Merged> {
     let mut merged = Merged::default();
     // A row can be in two pages if it changed in between. Only the last
@@ -253,7 +307,7 @@ fn merge_pages(
     // Decks go first: a card's deck may be on a later page.
     let decks = pages.iter().flat_map(|p| &p.decks);
     for row in latest(decks.clone(), |r| r.id.as_str()) {
-        merged.decks_changed |= merge_deck(tx, row)?;
+        merged.decks_changed |= merge_deck(tx, row, first_sync)?;
     }
     let slots = pages.iter().flat_map(|p| &p.deck_cards);
     for row in latest(slots.clone(), |r| [&r.deck_id, &r.board, &r.card_id]) {
@@ -646,8 +700,13 @@ fn set_collection_base(
 // ---------------------------------------------------------------------------
 // Merging. Each returns whether the local tables changed.
 
-fn merge_deck(tx: &Transaction, row: &DeckRow) -> rusqlite::Result<bool> {
-    type Fields = (String, Option<String>, String);
+/// `first_sync`: see [`first_sync`].
+fn merge_deck(
+    tx: &Transaction,
+    row: &DeckRow,
+    first_sync: Option<&Snapshot>,
+) -> rusqlite::Result<bool> {
+    type Fields = DeckFields;
     let base: Option<Fields> = tx
         .prepare_cached("SELECT name, format, description FROM sync_decks WHERE id = ?1")?
         .query_row([&row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -712,10 +771,15 @@ fn merge_deck(tx: &Transaction, row: &DeckRow) -> rusqlite::Result<bool> {
     // Compared as sent, i.e. clipped.
     let (base_name, base_format, base_description) = base.unwrap_or_else(|| {
         // Known locally but not in the base: only after the base was reset.
-        // The server's values win.
+        // The server's values win over what was here when the round began;
+        // an edit since then stays.
+        let (name, format, description) = first_sync
+            .and_then(|s| s.decks.get(&row.id))
+            .unwrap_or(&(name.clone(), format.clone(), description.clone()))
+            .clone();
         (
             clip(&name, MAX_DECK_NAME),
-            format.clone(),
+            format,
             clip(&description, MAX_DECK_DESCRIPTION),
         )
     });
@@ -761,7 +825,7 @@ fn merge_deck(tx: &Transaction, row: &DeckRow) -> rusqlite::Result<bool> {
 fn merge_deck_card(
     tx: &Transaction,
     row: &DeckCardRow,
-    first_sync: bool,
+    first_sync: Option<&Snapshot>,
 ) -> rusqlite::Result<bool> {
     let base: Option<i64> = tx
         .prepare_cached(
@@ -795,11 +859,16 @@ fn merge_deck_card(
     let quantity = local.as_ref().map_or(0, |(_, q)| *q).min(MAX_QUANTITY);
     let base = match base {
         Some(base) => base,
-        // Linked afresh: the base was reset, so a local quantity isn't an
-        // edit to keep. The server's wins, as with deck fields in
-        // `merge_deck`. Otherwise no base means the server had none.
-        None if first_sync => quantity,
-        None => 0,
+        // Linked afresh: the base was reset, so the quantity that was here
+        // when the round began isn't an edit to keep, and the server's wins,
+        // as with deck fields in `merge_deck`. A slot added since then is an
+        // edit. Otherwise no base means the server had none.
+        None => first_sync
+            .and_then(|s| {
+                s.slots
+                    .get(&[row.deck_id.clone(), row.board.clone(), row.card_id.clone()])
+            })
+            .map_or(0, |q| (*q).min(MAX_QUANTITY)),
     };
     if quantity != base || quantity == row.quantity {
         return Ok(false);

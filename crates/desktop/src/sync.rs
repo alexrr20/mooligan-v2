@@ -843,6 +843,8 @@ impl AccountSync {
                     this.leaving = None;
                     this.signed_in(link);
                     this.health = Health::Failing(e.message);
+                    // `leave` stopped the timers; syncing carries on.
+                    this.next_timer = Some(Self::request_after(INTERVAL, Trigger::Timer, cx));
                     cx.notify();
                 }
             });

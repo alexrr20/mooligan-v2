@@ -652,6 +652,42 @@ fn coming_back_from_another_account_takes_the_newer_slot() {
 }
 
 #[test]
+fn an_edit_during_the_first_sync_after_coming_back_stays() {
+    let (one, two) = (MemoryServer::default(), MemoryServer::default());
+    let (a, b) = (signed_in(), signed_in());
+    let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
+    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 4).unwrap();
+    sync(&a, &one).unwrap();
+    sync(&a, &one).unwrap();
+    sync(&b, &one).unwrap();
+    link_device(&a, &account("other", 0));
+    sync(&a, &two).unwrap();
+
+    // Back on the first account: the first round's request is out when the
+    // deck is edited here. What was here before is stale, but this edit is
+    // new and must stay, and be sent.
+    link_device(&a, &account("a", 0));
+    let editing = Meanwhile::new(&one, || {
+        decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 3).unwrap();
+        let rename = decks::DeckUpdate {
+            name: Some("Burn 2".into()),
+            ..Default::default()
+        };
+        decks::update_deck(&a, &deck, &rename).unwrap();
+    });
+    sync(&a, &editing).unwrap();
+    sync(&a, &one).unwrap();
+    sync(&b, &one).unwrap();
+    for conn in [&a, &b] {
+        let list = decks::deck(conn, &deck).unwrap().unwrap();
+        assert_eq!(
+            (list.deck.name.as_str(), list.count(Board::Main)),
+            ("Burn 2", 3)
+        );
+    }
+}
+
+#[test]
 fn signing_into_another_account_meanwhile_stops_the_sync() {
     let server = MemoryServer::default();
     let (a, other) = (signed_in(), signed_in());
