@@ -111,6 +111,8 @@ fn resumes(conn: &Connection, account_id: &str) -> rusqlite::Result<bool> {
 }
 
 /// Link this database to `account`; the next [`super::sync`] merges the two.
+/// Returns the link made, as it was when made: another process may change
+/// it right after.
 ///
 /// A database with decks or cards is first copied next to itself
 /// (`user-before-sign-in-<time>.sqlite`), unless it resumes; the copy's path
@@ -121,16 +123,43 @@ pub fn link(
     server_url: &str,
     token_key: &str,
     choice: CollectionChoice,
-) -> Result<Option<PathBuf>, Error> {
-    if resumes(conn, &account.id)? {
-        conn.execute(
-            "UPDATE sync_state SET signed_in = 1, email = ?1, server_url = ?2, token_key = ?3",
-            params![account.email, server_url, token_key],
-        )?;
-        return Ok(None);
+) -> Result<(Link, Option<PathBuf>), Error> {
+    // The copy can't be made inside a transaction, so whether to make one is
+    // decided before it, and checked again inside: another process may link
+    // the database in between.
+    let mut backup = None;
+    let mut backed_up = false;
+    loop {
+        if !backed_up && !resumes(conn, &account.id)? {
+            backup = back_up(conn)?;
+            backed_up = true;
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if resumes(&tx, &account.id)? {
+            tx.execute(
+                "UPDATE sync_state SET signed_in = 1, email = ?1, server_url = ?2, token_key = ?3",
+                params![account.email, server_url, token_key],
+            )?;
+        } else if backed_up {
+            replace_link(&tx, account, server_url, token_key, choice)?;
+        } else {
+            // It stopped resuming since; back up first after all.
+            continue;
+        }
+        let link = current(&tx)?.ok_or(Error::SignedOut)?;
+        tx.commit()?;
+        return Ok((link, backup));
     }
-    let backup = back_up(conn)?;
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+}
+
+/// Forget the account before, and link `account` from scratch.
+fn replace_link(
+    tx: &Transaction,
+    account: &Account,
+    server_url: &str,
+    token_key: &str,
+    choice: CollectionChoice,
+) -> Result<(), Error> {
     tx.execute_batch(
         "DELETE FROM sync_outbox;
          DELETE FROM sync_decks;
@@ -150,8 +179,7 @@ pub fn link(
          VALUES (1, ?1, ?2, ?3, ?4, 1)",
         params![account.id, account.email, server_url, token_key],
     )?;
-    tx.commit()?;
-    Ok(backup)
+    Ok(())
 }
 
 /// Sign out. Decks and collection stay, and so does what was synced, so

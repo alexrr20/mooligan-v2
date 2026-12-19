@@ -1,6 +1,9 @@
 use std::cell::RefCell;
 
-use mooligan_protocol::{Account, CollectionRow, MAX_BATCH_CHANGES, SyncRequest, SyncResponse};
+use mooligan_protocol::{
+    Account, CollectionRow, DeckCardRow, DeckRow, MAX_BATCH_CHANGES, SyncRequest, SyncResponse,
+    VerifyResponse,
+};
 use rusqlite::Connection;
 
 use super::account::{self, CollectionChoice, Conflict};
@@ -406,6 +409,248 @@ fn sign_into_b(conn: &Connection) {
     .unwrap();
 }
 
+/// Refuses every request.
+struct Refuse(ErrorCode);
+
+impl Transport for Refuse {
+    fn sync(&self, _: &SyncRequest) -> Result<SyncResponse, ApiError> {
+        Err(ApiError::Server(mooligan_protocol::ErrorBody {
+            code: self.0,
+            message: String::new(),
+        }))
+    }
+}
+
+/// Two connections to one user database in a new folder, as two processes
+/// would have. The folder is the first; remove it when done.
+fn shared_db() -> (std::path::PathBuf, Connection, Connection) {
+    let dir = std::env::temp_dir().join(format!("mooligan-shared-{}", crate::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (catalog, user) = (dir.join("cards.sqlite"), dir.join("user.sqlite"));
+    add_test_cards(&crate::db::open(&catalog).unwrap());
+    let open = || crate::db::open_user(&user, &catalog).unwrap();
+    (dir.clone(), open(), open())
+}
+
+#[test]
+fn a_sync_has_the_database_to_itself() {
+    let server = MemoryServer::default();
+    let (dir, one, two) = shared_db();
+    link_device(&one, &account("a", 0));
+    sync(&one, &server).unwrap();
+    collection::add(&one, &Slot::new(card_id(0)), 1).unwrap();
+
+    // While `one`'s batch is on its way (and taken), `two` tries the same
+    // batch and is told the account is full. Were it to drop the batch,
+    // `one` couldn't finish, and would send the copy again.
+    let during = RefCell::new(None);
+    let busy = Meanwhile::new(&server, || {
+        *during.borrow_mut() = Some(sync(&two, &Refuse(ErrorCode::AccountFull)));
+    });
+    sync(&one, &busy).unwrap();
+    let during = during.into_inner().unwrap();
+    assert!(matches!(during, Err(Error::Busy)), "{during:?}");
+
+    let other = signed_in();
+    sync(&other, &server).unwrap();
+    assert_eq!(owned(&other), 1, "sent twice");
+    // And it's let go of.
+    sync(&two, &server).unwrap();
+    // A database in memory has none to wait for.
+    let memory = signed_in();
+    let _held = lock(&memory).unwrap();
+    sync(&memory, &server).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn signing_in_returns_its_own_link() {
+    /// Signs the database into b after the first change that signs it in.
+    struct Relinking<'a> {
+        conn: &'a Connection,
+        done: std::cell::Cell<bool>,
+    }
+    impl Db for Relinking<'_> {
+        fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+            let result = f(self.conn);
+            if !self.done.get() && account::current(self.conn).unwrap().is_some() {
+                self.done.set(true);
+                sign_into_b(self.conn);
+            }
+            result
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("mooligan-sign-in-{}", crate::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tokens = TokenStore::Files(dir.clone());
+    let conn = device();
+    let db = Relinking {
+        conn: &conn,
+        done: Default::default(),
+    };
+    let verified = VerifyResponse {
+        token: "token-a".into(),
+        account: account("a", 0),
+    };
+    let client = Client::new("https://test.invalid").unwrap();
+    let (link, _) = sign_in(&db, &tokens, &client, &verified, CollectionChoice::Combine).unwrap();
+    assert_eq!(account::current(&conn).unwrap().unwrap().account_id, "b");
+    // What's done with the token must be for a, not b.
+    assert_eq!(link.account_id, "a");
+    let token = tokens.load(&link.token_key).unwrap();
+    assert_eq!(token.as_deref(), Some("token-a"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn signing_in_twice_at_once_keeps_token_and_account_together() {
+    // `one` signs back into a (which resumes), and `two` into b at some
+    // point while `one` does: at each in turn, until `one` is over first.
+    for at in 1.. {
+        let server = MemoryServer::default();
+        let (dir, one, two) = shared_db();
+        link_device(&one, &account("a", 0));
+        sync(&one, &server).unwrap();
+        account::unlink(&one).unwrap();
+        // Refused at once while `one` is writing, rather than waiting.
+        two.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let two = std::sync::Arc::new(Mutex::new(Some(two)));
+        let mut steps = 0;
+        one.progress_handler(1, {
+            let two = two.clone();
+            Some(move || {
+                steps += 1;
+                if steps == at
+                    && let Some(two) = two.lock().unwrap().take()
+                {
+                    let _ = account::link(
+                        &two,
+                        &account("b", 0),
+                        "https://test.invalid",
+                        "key-b",
+                        CollectionChoice::Combine,
+                    );
+                }
+                false
+            })
+        });
+        let (link, _) = account::link(
+            &one,
+            &account("a", 0),
+            "https://test.invalid",
+            "key-a2",
+            CollectionChoice::Combine,
+        )
+        .unwrap();
+        one.progress_handler(0, None::<fn() -> bool>);
+        // Whichever came last, the token is its account's.
+        let now = account::current(&one).unwrap().unwrap();
+        let pair = (now.account_id.as_str(), now.token_key.as_str());
+        assert!(
+            pair == ("a", "key-a2") || pair == ("b", "key-b"),
+            "at {at}: {pair:?}"
+        );
+        assert_eq!(
+            (link.account_id.as_str(), link.token_key.as_str()),
+            ("a", "key-a2"),
+            "at {at}"
+        );
+        let over = two.lock().unwrap().is_some();
+        std::fs::remove_dir_all(&dir).unwrap();
+        if over {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_local_edit_survives_its_row_on_two_pages() {
+    let server = MemoryServer::default();
+    let a = signed_in();
+    let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
+    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 2).unwrap();
+    sync(&a, &server).unwrap();
+    sync(&a, &server).unwrap();
+
+    // Edited here while an answer is on its way that has the deck and the
+    // slot twice: first as edited here, then changed again elsewhere.
+    let round = engine::begin(&a, &me(&a)).unwrap();
+    let rename = DeckUpdate {
+        name: Some("Mine".into()),
+        ..Default::default()
+    };
+    decks::update_deck(&a, &deck, &rename).unwrap();
+    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 3).unwrap();
+    let page = server
+        .sync(&SyncRequest {
+            cursor: 0,
+            batch: None,
+            epoch: None,
+        })
+        .unwrap();
+    let (deck_row, slot_row) = (page.decks[0].clone(), page.deck_cards[0].clone());
+    let pages = [
+        SyncResponse {
+            cursor: round.cursor + 1,
+            more: true,
+            decks: vec![DeckRow {
+                name: "Mine".into(),
+                ..deck_row.clone()
+            }],
+            deck_cards: vec![DeckCardRow {
+                quantity: 3,
+                ..slot_row.clone()
+            }],
+            ..page.clone()
+        },
+        SyncResponse {
+            cursor: round.cursor + 2,
+            more: false,
+            decks: vec![DeckRow {
+                name: "Theirs".into(),
+                ..deck_row
+            }],
+            deck_cards: vec![DeckCardRow {
+                quantity: 4,
+                ..slot_row
+            }],
+            ..page
+        },
+    ];
+    let merged = engine::finish(&a, &round, &pages).unwrap().unwrap();
+    assert_eq!(merged.received, 4);
+    let list = decks::deck(&a, &deck).unwrap().unwrap();
+    assert_eq!(list.deck.name, "Mine");
+    assert_eq!(list.count(Board::Main), 3);
+    // Sent next, as any local edit.
+    assert!(engine::has_local_changes(&a).unwrap());
+}
+
+#[test]
+fn coming_back_from_another_account_takes_the_newer_slot() {
+    let (one, two) = (MemoryServer::default(), MemoryServer::default());
+    let (a, b) = (signed_in(), signed_in());
+    let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
+    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 4).unwrap();
+    sync(&a, &one).unwrap();
+    sync(&a, &one).unwrap();
+    sync(&b, &one).unwrap();
+    link_device(&a, &account("other", 0));
+    sync(&a, &two).unwrap();
+    decks::set_quantity(&b, &deck, Board::Main, &card_id(0), 2).unwrap();
+    sync(&b, &one).unwrap();
+
+    link_device(&a, &account("a", 0));
+    sync(&a, &one).unwrap();
+    sync(&a, &one).unwrap();
+    sync(&b, &one).unwrap();
+    for conn in [&a, &b] {
+        let list = decks::deck(conn, &deck).unwrap().unwrap();
+        assert_eq!(list.count(Board::Main), 2);
+    }
+}
+
 #[test]
 fn signing_into_another_account_meanwhile_stops_the_sync() {
     let server = MemoryServer::default();
@@ -662,6 +907,7 @@ fn backs_up_before_the_first_sign_in_only() {
             CollectionChoice::Combine,
         )
         .unwrap()
+        .1
     };
     assert_eq!(link("a"), None, "nothing to back up");
     decks::create_deck(&conn, "Burn", None).unwrap();

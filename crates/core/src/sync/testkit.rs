@@ -309,6 +309,12 @@ fn oracle_id(i: usize) -> String {
 /// A user database with a small catalog whose ids are real UUIDs.
 pub fn device() -> Connection {
     let conn = db::open_user_in_memory().unwrap();
+    add_test_cards(&conn);
+    conn
+}
+
+/// The test catalog's cards, into `conn`'s `cards`.
+pub fn add_test_cards(conn: &Connection) {
     for i in 0..CARDS {
         conn.execute(
             "INSERT INTO cards (id, oracle_id, name, name_folded, set_code, set_name,
@@ -325,7 +331,6 @@ pub fn device() -> Connection {
         )
         .unwrap();
     }
-    conn
 }
 
 pub fn link_device(conn: &Connection, account: &mooligan_protocol::Account) {

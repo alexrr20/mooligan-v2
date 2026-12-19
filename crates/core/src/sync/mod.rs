@@ -8,6 +8,8 @@
 //! - [`account`]: which account this database belongs to.
 //! - [`client`]: the server over HTTP.
 //! - [`token`]: where the sign-in token is kept.
+//! - [`lock`]: one sync, sign-in or sign-out at a time per database, across
+//!   processes.
 //!
 //! [`sync`] does a full round. It takes the database through [`Db`] so it can
 //! let go of it while waiting for the network.
@@ -15,6 +17,7 @@
 pub mod account;
 pub mod client;
 pub mod engine;
+pub mod lock;
 #[cfg(any(test, feature = "sync-testkit"))]
 pub mod testkit;
 #[cfg(test)]
@@ -31,6 +34,7 @@ use account::Link;
 
 pub use account::{CollectionChoice, Identity};
 pub use client::{ApiError, Client};
+pub use lock::{SyncLock, lock};
 pub use mooligan_protocol as protocol;
 pub use token::TokenStore;
 
@@ -48,9 +52,12 @@ pub enum Error {
     /// this was talking to the server for the sign-in before.
     #[error("signed in again elsewhere meanwhile")]
     AccountChanged,
-    /// The database kept changing hands (another process syncing it).
+    /// Another process kept the database's [`lock`], or it kept changing
+    /// hands.
     #[error("another sync is running")]
     Busy,
+    #[error("couldn't lock the database for syncing: {0}")]
+    Lock(std::io::Error),
     #[error("couldn't back up your data before signing in: {0}")]
     Backup(rusqlite::Error),
     #[error("the saved sync state is damaged: {0}")]
@@ -122,13 +129,26 @@ pub fn sync(db: &impl Db, server: &impl Transport) -> Result<Outcome, Error> {
 /// which this starts itself when there's more to send. On an error,
 /// whatever was already merged stays, and the next call picks up from there.
 ///
-/// If another process signs out or in again meanwhile, this stops with
+/// Holds the database's [`lock`] throughout, so no other sync, sign-in or
+/// sign-out runs meanwhile. Should another process still sign out or in
+/// again (one that doesn't take the lock), this stops with
 /// [`Error::SignedOut`] or [`Error::AccountChanged`]: `server` answers for
 /// `identity` only, so nothing more of it may be merged nor anything sent.
 ///
 /// Must not be called while the connection is inside a transaction, nor with
-/// `db` locked by this thread.
+/// `db` locked by this thread, nor with the [`lock`] held.
 pub fn sync_as(
+    db: &impl Db,
+    server: &impl Transport,
+    identity: &Identity,
+    outcome: &mut Outcome,
+) -> Result<(), Error> {
+    let _lock = lock(db)?;
+    rounds(db, server, identity, outcome)
+}
+
+/// [`sync_as`], with the lock already held.
+fn rounds(
     db: &impl Db,
     server: &impl Transport,
     identity: &Identity,
@@ -248,8 +268,9 @@ fn sync_signed_in(
     identity: &Identity,
     server: &impl Transport,
 ) -> Result<Outcome, Error> {
+    let _lock = lock(db)?;
     let mut outcome = Outcome::default();
-    let result = sync_as(db, server, identity, &mut outcome);
+    let result = rounds(db, server, identity, &mut outcome);
     if let Err(Error::Api(e)) = &result
         && e.code() == Some(ErrorCode::Unauthorized)
     {
@@ -259,15 +280,17 @@ fn sync_signed_in(
     result.map(|()| outcome)
 }
 
-/// Finish signing in: keep the token and link the database. Returns the
-/// backup's path, if one was made (see [`account::link`]).
+/// Finish signing in: keep the token and link the database. Returns the link
+/// made, whatever another process does next, and the backup's path if one
+/// was made (see [`account::link`]).
 pub fn sign_in(
     db: &impl Db,
     tokens: &TokenStore,
     client: &Client,
     verified: &VerifyResponse,
     choice: CollectionChoice,
-) -> Result<Option<PathBuf>, Error> {
+) -> Result<(Link, Option<PathBuf>), Error> {
+    let _lock = lock(db)?;
     let key = token::new_key();
     tokens.save(&key, &verified.token)?;
     let linked = db.with(|conn| account::link(conn, &verified.account, client.url(), &key, choice));
@@ -282,6 +305,7 @@ pub fn sign_in(
 /// server, then sign out here. Local decks and collection stay. Nothing is
 /// deleted if another sign-in has taken its place meanwhile.
 pub fn delete_account(db: &impl Db, tokens: &TokenStore, confirmed: &Link) -> Result<(), Error> {
+    let _lock = lock(db)?;
     let (link, client) = session(db, tokens)?;
     if link.identity() != confirmed.identity() {
         return Err(Error::AccountChanged);
@@ -298,6 +322,7 @@ pub fn export_account(db: &impl Db, tokens: &TokenStore) -> Result<protocol::Exp
 /// Sign this device out. Works offline: the server then just doesn't hear of
 /// it, but the token is gone from here.
 pub fn sign_out(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
+    let _lock = lock(db)?;
     let Some(link) = db.with(account::current)? else {
         return Ok(());
     };
@@ -308,7 +333,8 @@ pub fn sign_out(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
 }
 
 /// Sign out of `identity` here, unless another sign-in has taken its place
-/// meanwhile, and drop its token: it's of no use any more either way.
+/// meanwhile, and drop its token: it's of no use any more either way. With
+/// the [`lock`] held.
 fn forget(db: &impl Db, tokens: &TokenStore, identity: &Identity) -> Result<(), Error> {
     db.with(|conn| account::unlink_if(conn, identity))?;
     tokens.delete(&identity.token_key)?;

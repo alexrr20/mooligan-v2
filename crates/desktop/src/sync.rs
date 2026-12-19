@@ -19,7 +19,8 @@ use mooligan_core::sync::protocol::{
     Device, ErrorCode, Export, SyncRequest, SyncResponse, VerifyResponse,
 };
 use mooligan_core::sync::{
-    self, ApiError, Client, CollectionChoice, Db as _, Outcome, TokenStore, Transport, client,
+    self, ApiError, Client, CollectionChoice, Db as _, Outcome, SyncLock, TokenStore, Transport,
+    client,
 };
 
 use crate::catalog::{Guarded, guard};
@@ -171,6 +172,8 @@ impl From<sync::Error> for Failure {
             // The sign-in this was for is over, either way.
             sync::Error::SignedOut | sync::Error::AccountChanged => FailureKind::SignedOut,
             sync::Error::Token(_) => FailureKind::Keychain,
+            // Including `Busy`: another program kept the database's lock for
+            // longer than a sync waits. Tried again later, like any failure.
             _ => FailureKind::Other,
         };
         Failure::new(kind, &e.to_string())
@@ -277,9 +280,23 @@ impl Backend {
             .clone())
     }
 
+    /// The database's [`sync::lock`], so no other program syncs, signs in or
+    /// out meanwhile. Waits a while for one that does; off the UI thread, as
+    /// everything here.
+    fn lock(&self) -> Result<SyncLock, Failure> {
+        attempt(|| sync::lock(&self.user))
+    }
+
     /// Sign out here, if it's still the sign-in `identity`.
     fn forget(&self, identity: &Identity) -> Result<(), Failure> {
-        // Checked and done in one go: another program may be signing in.
+        let _lock = self.lock()?;
+        self.unlink(identity)
+    }
+
+    /// [`Self::forget`], with the lock held.
+    fn unlink(&self, identity: &Identity) -> Result<(), Failure> {
+        // Checked and done in one go, in case another program doesn't take
+        // the lock.
         attempt(|| self.user.with(|conn| account::unlink_if(conn, identity)))?;
         // A token left behind is useless and not reachable.
         let _ = attempt(|| Ok(self.tokens.delete(&identity.token_key)?));
@@ -348,14 +365,12 @@ impl Backend {
     ) -> Result<(Link, Option<PathBuf>), Failure> {
         attempt(|| {
             let client = Client::new(&pending.url)?;
-            let backup =
+            // The link this made: by now another program may have signed in
+            // again, and this token is only for this one.
+            let (link, backup) =
                 sync::sign_in(&self.user, &self.tokens, &client, &pending.verified, choice)?;
             // From here on the token is the database's.
             let server = pending.server.take();
-            let link = self
-                .user
-                .with(account::current)?
-                .ok_or(sync::Error::SignedOut)?;
             *self.session.lock().unwrap_or_else(PoisonError::into_inner) =
                 server.map(|server| Session {
                     identity: link.identity(),
@@ -381,11 +396,15 @@ impl Backend {
     /// [`Self::forget`], and the kept session with it.
     fn end(&self, identity: &Identity) -> Result<(), Failure> {
         self.forget(identity)?;
+        self.drop_session(identity);
+        Ok(())
+    }
+
+    fn drop_session(&self, identity: &Identity) {
         self.session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take_if(|s| s.identity == *identity);
-        Ok(())
     }
 
     /// Delete the account of `link`, the one the user confirmed, on the
@@ -393,14 +412,19 @@ impl Backend {
     fn delete_account(&self, link: &Link) -> Result<(), Failure> {
         let identity = link.identity();
         let session = self.session()?;
-        if session.identity != identity {
-            // Another program signed in again meanwhile, perhaps to another
-            // account: that one wasn't confirmed.
+        let lock = self.lock()?;
+        // Another program may have signed in again meanwhile, perhaps to
+        // another account: that one wasn't confirmed.
+        let current = self.link()?.map(|l| l.identity());
+        if session.identity != identity || current.as_ref() != Some(&identity) {
             return Err(sync::Error::AccountChanged.into());
         }
         attempt(|| Ok(session.server.delete_account()?))?;
         // The server has already let go of every device.
-        self.end(&identity)
+        self.unlink(&identity)?;
+        drop(lock);
+        self.drop_session(&identity);
+        Ok(())
     }
 
     /// Save everything the server keeps for the account to `path`, as JSON.

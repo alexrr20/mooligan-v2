@@ -18,6 +18,7 @@
 //! token, so it's only merged while that sign-in is the database's.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use mooligan_protocol::validate::clip;
 use mooligan_protocol::{
@@ -194,7 +195,7 @@ pub fn finish(
         tx.execute("DELETE FROM sync_outbox", [])?;
     }
 
-    let merged = merge_pages(&tx, pages)?;
+    let merged = merge_pages(&tx, pages, first_sync(&tx, round)?)?;
     save_cursor(&tx, pages, pages.last().map_or(round.cursor, |p| p.cursor))?;
     tx.commit()?;
     Ok(Some(merged))
@@ -224,43 +225,61 @@ pub fn reconcile(
     }
     tx.execute("DELETE FROM sync_outbox", [])?;
     forget_unseen(&tx, pages)?;
-    let merged = merge_pages(&tx, pages)?;
+    let merged = merge_pages(&tx, pages, first_sync(&tx, round)?)?;
     save_cursor(&tx, pages, pages.last().map_or(0, |p| p.cursor))?;
     tx.commit()?;
     Ok(Some(merged))
 }
 
-/// Merge the rows of every page.
-fn merge_pages(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<Merged> {
+/// Whether no sync has finished since the database was linked to `round`'s
+/// account: the base was reset then, so it says nothing about what changed
+/// here.
+fn first_sync(tx: &Transaction, round: &Round) -> Result<bool, Error> {
+    Ok(!signed_in_as(tx, &round.identity)?.1)
+}
+
+/// Merge the rows of every page. `first_sync`: see [`first_sync`].
+fn merge_pages(
+    tx: &Transaction,
+    pages: &[SyncResponse],
+    first_sync: bool,
+) -> rusqlite::Result<Merged> {
     let mut merged = Merged::default();
-    // A row can be in two pages if it changed in between; the later one is
-    // newer. Decks go first: a card's deck may be on a later page.
+    // A row can be in two pages if it changed in between. Only the last
+    // (newest) one is merged: each merge compares the local row with the
+    // base and then moves the base, so merging an earlier one too would make
+    // a local edit look like none, or count a collection change twice.
     //
-    // Deck rows replace what was there, so merging each in turn ends where
-    // merging the last would.
-    for row in pages.iter().flat_map(|p| &p.decks) {
+    // Decks go first: a card's deck may be on a later page.
+    let decks = pages.iter().flat_map(|p| &p.decks);
+    for row in latest(decks.clone(), |r| r.id.as_str()) {
         merged.decks_changed |= merge_deck(tx, row)?;
-        merged.received += 1;
     }
-    for row in pages.iter().flat_map(|p| &p.deck_cards) {
-        merged.decks_changed |= merge_deck_card(tx, row)?;
-        merged.received += 1;
+    let slots = pages.iter().flat_map(|p| &p.deck_cards);
+    for row in latest(slots.clone(), |r| [&r.deck_id, &r.board, &r.card_id]) {
+        merged.decks_changed |= merge_deck_card(tx, row, first_sync)?;
     }
-    // Collection rows are merged as a difference from the base, so only the
-    // last one of a slot may be: merging an earlier one too would count the
-    // change between them twice, and could undo a removal made here.
-    let rows: Vec<&CollectionRow> = pages.iter().flat_map(|p| &p.collection).collect();
-    let mut last = HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        last.insert(CollectionKey::of_row(row), i);
+    let entries = pages.iter().flat_map(|p| &p.collection);
+    for row in latest(entries.clone(), CollectionKey::of_row) {
+        merged.collection_changed |= merge_collection(tx, row)?;
     }
-    for (i, row) in rows.iter().enumerate() {
-        if last[&CollectionKey::of_row(row)] == i {
-            merged.collection_changed |= merge_collection(tx, row)?;
-        }
-        merged.received += 1;
-    }
+    merged.received = decks.count() + slots.count() + entries.count();
     Ok(merged)
+}
+
+/// The last of `rows` with each key, in their order.
+fn latest<'a, R, K: Eq + Hash>(
+    rows: impl Iterator<Item = &'a R> + Clone,
+    key: impl Fn(&'a R) -> K,
+) -> Vec<&'a R> {
+    let mut last = HashMap::new();
+    for (i, row) in rows.clone().enumerate() {
+        last.insert(key(row), i);
+    }
+    rows.enumerate()
+        .filter(|(i, row)| last[&key(row)] == *i)
+        .map(|(_, row)| row)
+        .collect()
 }
 
 /// Drop the base rows that aren't in `pages`, which hold all the server has.
@@ -738,15 +757,19 @@ fn merge_deck(tx: &Transaction, row: &DeckRow) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-fn merge_deck_card(tx: &Transaction, row: &DeckCardRow) -> rusqlite::Result<bool> {
-    let base: i64 = tx
+/// `first_sync`: see [`first_sync`].
+fn merge_deck_card(
+    tx: &Transaction,
+    row: &DeckCardRow,
+    first_sync: bool,
+) -> rusqlite::Result<bool> {
+    let base: Option<i64> = tx
         .prepare_cached(
             "SELECT quantity FROM sync_deck_cards
              WHERE deck_id = ?1 AND board = ?2 AND card_id = ?3",
         )?
         .query_row(params![row.deck_id, row.board, row.card_id], |r| r.get(0))
-        .optional()?
-        .unwrap_or(0);
+        .optional()?;
     // Cards of a deck that's deleted (here or there) don't matter, and a deck
     // that never arrived can only mean it's deleted.
     let wanted: bool = tx
@@ -769,8 +792,16 @@ fn merge_deck_card(tx: &Transaction, row: &DeckCardRow) -> rusqlite::Result<bool
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    let quantity = local.as_ref().map_or(0, |(_, q)| *q);
-    if quantity.min(MAX_QUANTITY) != base || quantity.min(MAX_QUANTITY) == row.quantity {
+    let quantity = local.as_ref().map_or(0, |(_, q)| *q).min(MAX_QUANTITY);
+    let base = match base {
+        Some(base) => base,
+        // Linked afresh: the base was reset, so a local quantity isn't an
+        // edit to keep. The server's wins, as with deck fields in
+        // `merge_deck`. Otherwise no base means the server had none.
+        None if first_sync => quantity,
+        None => 0,
+    };
+    if quantity != base || quantity == row.quantity {
         return Ok(false);
     }
     write_slot(

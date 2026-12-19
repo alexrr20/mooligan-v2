@@ -24,3 +24,8 @@ fancy-regex.workspace = true
 uuid.workspace = true
 keyring.workspace = true
 gethostname.workspace = true
+
+[dev-dependencies]
+# Progress callbacks, to run another connection's work in the middle of a
+# statement in tests.
+rusqlite = { workspace = true, features = ["hooks"] }

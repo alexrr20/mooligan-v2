@@ -249,7 +249,7 @@ fn link(
             None => ask_choice(conflict)?,
         },
     };
-    Ok(sign_in(conn, tokens, client, verified, choice)?)
+    Ok(sign_in(conn, tokens, client, verified, choice)?.1)
 }
 
 fn ask_choice(conflict: Conflict) -> Result<CollectionChoice> {
