@@ -201,6 +201,18 @@ impl CardDetailView {
         cx.notify();
     }
 
+    /// Copies owned, as shown.
+    #[cfg(test)]
+    pub fn owned(&self) -> u32 {
+        let owned = self.owned.as_ref().unwrap();
+        owned.entries.iter().map(|e| e.quantity).sum()
+    }
+
+    #[cfg(test)]
+    pub fn scroll(&self) -> &ListState {
+        &self.list
+    }
+
     /// Load the user's copies of the shown card, the deck list, and the
     /// context slot.
     fn load_owned(&mut self, cx: &mut Context<Self>) {

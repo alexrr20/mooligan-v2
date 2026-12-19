@@ -126,6 +126,22 @@ impl DeckEditor {
         cx.notify();
     }
 
+    /// The shown deck's name and number of main deck cards.
+    #[cfg(test)]
+    pub fn shown(&self) -> Option<(String, u32)> {
+        match &self.state {
+            State::Loaded(page) => {
+                Some((page.list.deck.name.clone(), page.list.count(Board::Main)))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn search_box(&self) -> Entity<InputState> {
+        self.search.clone()
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         let user = self.user.clone();
         let id = self.deck_id.clone();

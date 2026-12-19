@@ -68,6 +68,14 @@ impl DecksView {
         this
     }
 
+    #[cfg(test)]
+    pub fn names(&self) -> Vec<String> {
+        match &self.state {
+            State::Loaded(decks) => decks.iter().map(|d| d.deck.name.clone()).collect(),
+            _ => panic!("no decks loaded"),
+        }
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let user = self.user.clone();
         self.load = Some(run(

@@ -20,6 +20,7 @@ use mooligan_core::decklist::{Exported, ImportReport, Style};
 use mooligan_core::decks::{self, Deck, DeckList, DeckSummary, DeckUpdate};
 use mooligan_core::legality::Issue;
 use mooligan_core::model::Board;
+use mooligan_core::sync::Db;
 use rusqlite::Connection;
 
 use crate::catalog::guard;
@@ -77,6 +78,14 @@ impl UserData {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// A user database in memory, for tests.
+    #[cfg(test)]
+    pub fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -224,6 +233,14 @@ impl UserData {
 
     pub fn export_collection(&self, style: Style) -> Result<Exported> {
         call!(self, |c| collection::export_text(c, style))
+    }
+}
+
+/// For syncing, which takes the lock only while it isn't waiting for the
+/// network.
+impl Db for UserData {
+    fn with<R>(&self, f: impl FnOnce(&Connection) -> R) -> R {
+        f(&self.lock())
     }
 }
 
