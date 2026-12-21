@@ -253,7 +253,12 @@ ALTER TABLE sets ADD COLUMN icon_svg_uri TEXT;
 /// (see [`open_user`]), separate from the catalog, so rebuilding or deleting
 /// the catalog never touches it. Applied in order; the user database's own
 /// `PRAGMA user_version` counts them. Append only.
-const USER_MIGRATIONS: &[&str] = &[USER_SCHEMA_V1, USER_SCHEMA_V2, USER_SCHEMA_V3];
+const USER_MIGRATIONS: &[&str] = &[
+    USER_SCHEMA_V1,
+    USER_SCHEMA_V2,
+    USER_SCHEMA_V3,
+    USER_SCHEMA_V4,
+];
 
 /// Schema version of a fully migrated user database.
 pub const USER_SCHEMA_VERSION: usize = USER_MIGRATIONS.len();
@@ -454,6 +459,13 @@ CREATE TABLE friend_collection (
 ) WITHOUT ROWID;
 
 CREATE INDEX friend_collection_oracle ON friend_collection (oracle_id);
+"#;
+
+/// `friends.copy_id` is random, and another one once the friend's copy is
+/// deleted or they stop sharing: what was being fetched for the copy before
+/// can't bring it back.
+const USER_SCHEMA_V4: &str = r#"
+ALTER TABLE friends ADD COLUMN copy_id INTEGER NOT NULL DEFAULT 0;
 "#;
 
 /// Why [`open_user`] failed.

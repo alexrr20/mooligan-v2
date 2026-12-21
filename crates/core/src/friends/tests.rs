@@ -694,6 +694,65 @@ fn an_older_refresh_does_not_undo_a_newer_one() {
     assert_eq!(cursor(&conn, "ann").0, 4);
 }
 
+/// A page that arrives after another refresh found out they stopped sharing
+/// doesn't bring the collection back, with or without a copy to begin with.
+#[test]
+fn a_late_page_does_not_bring_a_deleted_copy_back() {
+    for had_copy in [false, true] {
+        for again in [false, true] {
+            let conn = signed_in();
+            let server = FakeServer::new();
+            server.befriend("ann", true);
+            server.set("ann", 0, 1);
+            if had_copy {
+                refresh_now(&conn, &server);
+                server.with(|s| s.friends.get_mut("ann").unwrap().epoch = ids::new_id());
+            }
+            let share = |on| server.with(|s| s.friends.get_mut("ann").unwrap().shares = on);
+            let racing = Meanwhile::new(&server, false, || {
+                if again {
+                    // Seen in the social state, and she shares again, but
+                    // reading it fails.
+                    share(false);
+                    refresh_now(&conn, &server);
+                    share(true);
+                    server.fail_next("ann", ApiError::Offline("lost".into()));
+                    refresh(&conn, &server, &me(&conn)).unwrap_err();
+                } else {
+                    // Only seen when reading it.
+                    server.fail_next("ann", refused(ErrorCode::NotFound));
+                    refresh_now(&conn, &server);
+                }
+            });
+            let refreshed = refresh(&conn, &racing, &me(&conn)).unwrap();
+            assert!(refreshed.collections_changed.is_empty(), "{refreshed:?}");
+            assert!(copy(&conn, "ann").is_empty(), "{had_copy} {again}");
+            assert_eq!(cursor(&conn, "ann"), (0, None));
+
+            // Sharing it, she's read as usual.
+            refresh_now(&conn, &server);
+            assert_eq!(copy(&conn, "ann"), server.person("ann").live());
+        }
+    }
+}
+
+/// The other way round: the refusal arrives after a page.
+#[test]
+fn a_refusal_deletes_what_another_refresh_wrote() {
+    let conn = signed_in();
+    let server = FakeServer::new();
+    server.befriend("ann", true);
+    server.set("ann", 0, 1);
+    let (_, _, behind) = store_social(&conn, &me(&conn), None, &server.social().unwrap())
+        .unwrap()
+        .unwrap();
+    refresh_now(&conn, &server);
+    assert_eq!(copy(&conn, "ann").len(), 1);
+    server.fail_next("ann", refused(ErrorCode::NotFound));
+    assert!(refresh_collection(&conn, &server, &me(&conn), &behind[0]).unwrap());
+    assert!(copy(&conn, "ann").is_empty());
+}
+
 #[test]
 fn an_older_answer_does_not_replace_a_newer_one() {
     let conn = signed_in();

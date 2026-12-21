@@ -4,7 +4,7 @@
 //! The server decides who sees what ([`mooligan_protocol`] has the rules);
 //! this keeps the last answer in the user database so the Friends views work
 //! offline, and keeps friends' collections apart from the user's own
-//! (`friend_*` tables, see `USER_SCHEMA_V3` in [`crate::db`]). A friend's
+//! (`friend_*` tables, see `USER_SCHEMA_V3` and later in [`crate::db`]). A friend's
 //! collection is deleted here as soon as the server says it may no longer be
 //! read: unfriended, blocked, made private, or the account gone. Signing out
 //! (or into another account) deletes all of it.
@@ -282,8 +282,10 @@ pub(crate) fn delete_all(conn: &Connection) -> rusqlite::Result<()> {
 /// [`store_social`] found it.
 struct Behind {
     friend_id: String,
-    /// The copy's cursor and epoch when found. Only a copy still at these is
-    /// written to: otherwise another refresh got there first.
+    /// The copy's id, cursor and epoch when found. Only a copy still at these
+    /// is written to: otherwise another refresh got there first, or deleted
+    /// it.
+    copy_id: i64,
     cursor: i64,
     epoch: Option<String>,
     /// Where to read from.
@@ -393,11 +395,13 @@ fn store_social(
     for f in &social.friends {
         let shared = f.collection.as_ref();
         tx.prepare_cached(
-            "INSERT INTO friends (id, username, since, shared_version, shared_epoch)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO friends (id, username, since, shared_version, shared_epoch, copy_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, random())
              ON CONFLICT (id) DO UPDATE SET
                  username = excluded.username, since = excluded.since,
-                 shared_version = excluded.shared_version, shared_epoch = excluded.shared_epoch",
+                 shared_version = excluded.shared_version, shared_epoch = excluded.shared_epoch,
+                 copy_id = CASE WHEN excluded.shared_version IS NULL THEN excluded.copy_id
+                                ELSE copy_id END",
         )?
         .execute(params![
             f.id,
@@ -419,7 +423,7 @@ fn store_social(
     let behind = tx
         .prepare_cached(
             "SELECT id, collection_cursor, collection_epoch, collection_synced_at IS NOT NULL
-                    AND collection_epoch IS shared_epoch
+                    AND collection_epoch IS shared_epoch, copy_id
              FROM friends
              WHERE shared_version IS NOT NULL
                AND (collection_synced_at IS NULL OR collection_epoch IS NOT shared_epoch
@@ -442,6 +446,7 @@ fn store_social(
                         epoch: None,
                     }
                 },
+                copy_id: r.get(4)?,
                 cursor,
                 epoch,
             })
@@ -519,9 +524,11 @@ fn still_as_found(tx: &Transaction, copy: &Behind) -> rusqlite::Result<bool> {
     let now: Option<(i64, Option<String>, bool)> = tx
         .prepare_cached(
             "SELECT collection_cursor, collection_epoch, shared_version IS NOT NULL
-             FROM friends WHERE id = ?1",
+             FROM friends WHERE id = ?1 AND copy_id = ?2",
         )?
-        .query_row([&copy.friend_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(params![copy.friend_id, copy.copy_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
     Ok(now.is_some_and(|(cursor, epoch, shared)| {
         shared && cursor == copy.cursor && epoch == copy.epoch
@@ -602,29 +609,35 @@ fn put_row(tx: &Transaction, friend_id: &str, row: &CollectionRow) -> rusqlite::
     Ok(true)
 }
 
-/// Delete the copy of a collection the server no longer lets us read,
-/// unless another refresh got there first. Returns whether there was one.
+/// Delete the copy of a collection the server no longer lets us read, also
+/// one that another refresh wrote to meanwhile: if they share again after
+/// all, the next refresh reads it anew. A copy started since isn't touched.
+/// Returns whether there was one.
 fn forget_copy(conn: &Connection, identity: &Identity, copy: &Behind) -> Result<bool, sync::Error> {
     let tx = write_tx(conn)?;
     signed_in_as(&tx, identity)?;
-    if !still_as_found(&tx, copy)? {
+    let had_copy: Option<bool> = tx
+        .prepare_cached(&format!(
+            "SELECT {HAS_COPY} FROM friends f WHERE f.id = ?1 AND f.copy_id = ?2"
+        ))?
+        .query_row(params![copy.friend_id, copy.copy_id], |r| r.get(0))
+        .optional()?;
+    let Some(had_copy) = had_copy else {
         return Ok(false);
-    }
-    let had_copy: bool = tx
-        .prepare_cached(&format!("SELECT {HAS_COPY} FROM friends f WHERE f.id = ?1"))?
-        .query_row([&copy.friend_id], |r| r.get(0))?;
+    };
     drop_copy(&tx, &copy.friend_id)?;
     tx.commit()?;
     Ok(had_copy)
 }
 
-/// Delete a friend's copy and where it was read up to.
+/// Delete a friend's copy and where it was read up to. What is being fetched
+/// for it is no longer written.
 fn drop_copy(tx: &Transaction, friend_id: &str) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM friend_collection WHERE friend_id = ?1")?
         .execute([friend_id])?;
     tx.prepare_cached(
         "UPDATE friends SET collection_cursor = 0, collection_epoch = NULL,
-                            collection_synced_at = NULL
+                            collection_synced_at = NULL, copy_id = random()
          WHERE id = ?1",
     )?
     .execute([friend_id])?;
