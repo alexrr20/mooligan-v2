@@ -3,6 +3,7 @@ mod collection;
 mod common;
 mod deck;
 mod friends;
+mod group;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -80,6 +81,11 @@ enum Command {
     Collection {
         #[command(subcommand)]
         command: collection::CollectionCommand,
+    },
+    /// Groups of cards: binders, cards for sale, wishlists.
+    Group {
+        #[command(subcommand)]
+        command: group::GroupCommand,
     },
     /// Your account, for the same decks and collection on every device.
     /// Optional: nothing else here needs one.
@@ -189,6 +195,7 @@ fn run() -> Result<ExitCode> {
         Command::Collection { ref command } => {
             collection::run(&open_user(&cli)?, command)?;
         }
+        Command::Group { ref command } => group::run(&open_user(&cli)?, command)?,
         Command::Account { ref command } => {
             let conn = open_user(&cli)?;
             let tokens = TokenStore::for_database(&user_path(&cli));

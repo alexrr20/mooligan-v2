@@ -12,6 +12,7 @@ use rusqlite::Connection;
 
 use crate::account::{connect, explain, time};
 use crate::collection::{SortArg, list_options, print_entry};
+use crate::group::{pick_group, print_groups};
 
 #[derive(Args)]
 pub struct FriendsArgs {
@@ -33,7 +34,7 @@ pub enum FriendsCommand {
     },
     /// Pick or change your username, which people add you by.
     Username { name: String },
-    /// Who may see your collection.
+    /// Who may see your collection and its groups.
     Visibility {
         #[arg(value_enum)]
         visibility: VisibilityArg,
@@ -57,10 +58,20 @@ pub enum FriendsCommand {
         username: String,
         #[arg(allow_hyphen_values = true)]
         query: Option<String>,
+        /// Only one of their groups: its name, id, or unambiguous id prefix.
+        #[arg(long)]
+        group: Option<String>,
         #[arg(long, value_enum, default_value_t = SortArg::Name)]
         sort: SortArg,
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Use the copy last fetched, without the network.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// The groups in a friend's collection, if they share it.
+    Groups {
+        username: String,
         /// Use the copy last fetched, without the network.
         #[arg(long)]
         offline: bool,
@@ -190,26 +201,34 @@ pub fn run(conn: &Connection, tokens: &TokenStore, args: &FriendsArgs) -> Result
         FriendsCommand::Collection {
             username,
             query,
+            group,
             sort,
             limit,
             offline,
         } => {
-            let snapshot = if *offline {
-                cached(conn)?
-            } else {
-                refresh(conn, tokens)?
-            };
-            let (id, name) = find_friend(&snapshot, username)?;
-            let friend = snapshot.friends.iter().find(|f| f.id == id);
-            if !friend.is_some_and(|f| f.shares_collection) {
-                bail!("{name} doesn't share their collection");
-            }
+            let (id, name) = find_sharing(conn, tokens, username, *offline)?;
             let opts = list_options(query.as_deref(), *sort, *limit);
-            let page = friends::collection(conn, &id, &opts)?;
+            let page = match group {
+                Some(group) => {
+                    let see = format!("mooligan friends groups {name}");
+                    let group = pick_group(&friends::groups(conn, &id)?, group, &see)?;
+                    friends::group_cards(conn, &id, &group.id, &opts)?
+                }
+                None => friends::collection(conn, &id, &opts)?,
+            };
             for e in &page.entries {
                 print_entry(e);
             }
             eprintln!("{} of {} entries", page.entries.len(), page.total);
+        }
+        FriendsCommand::Groups { username, offline } => {
+            let (id, name) = find_sharing(conn, tokens, username, *offline)?;
+            let groups = friends::groups(conn, &id)?;
+            if groups.is_empty() {
+                eprintln!("{name} has no groups");
+            } else {
+                print_groups(&groups);
+            }
         }
     }
     Ok(())
@@ -268,10 +287,30 @@ fn find_friend(snapshot: &Snapshot, username: &str) -> Result<(String, String)> 
         .with_context(|| format!("you aren't friends with {wanted}"))
 }
 
+/// The id and username of a friend who shares their collection.
+fn find_sharing(
+    conn: &Connection,
+    tokens: &TokenStore,
+    username: &str,
+    offline: bool,
+) -> Result<(String, String)> {
+    let snapshot = if offline {
+        cached(conn)?
+    } else {
+        refresh(conn, tokens)?
+    };
+    let (id, name) = find_friend(&snapshot, username)?;
+    let friend = snapshot.friends.iter().find(|f| f.id == id);
+    if !friend.is_some_and(|f| f.shares_collection) {
+        bail!("{name} doesn't share their collection");
+    }
+    Ok((id, name))
+}
+
 fn visibility_text(visibility: Visibility) -> &'static str {
     match visibility {
-        Visibility::Private => "your collection is private",
-        Visibility::Friends => "your friends can see your collection",
+        Visibility::Private => "your collection and groups are private",
+        Visibility::Friends => "your friends can see your collection and groups",
         Visibility::Unknown => "your collection's visibility is new to this version",
     }
 }

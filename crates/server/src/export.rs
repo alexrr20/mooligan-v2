@@ -1,10 +1,11 @@
 //! `GET /v1/export`: everything the server keeps for an account.
 
-use mooligan_protocol::{CollectionRow, DeckCardRow, DeckRow, Export};
+use mooligan_protocol::{CollectionRow, DeckCardRow, DeckRow, Export, GroupRow};
 use uuid::Uuid;
 
 use crate::auth::{self, Session};
 use crate::error::ApiResult;
+use crate::sync::{GroupCard, group_card_row};
 use crate::{App, friends};
 
 pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
@@ -43,6 +44,22 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
         "SELECT card_id, finish, condition, lang, oracle_id, quantity, updated_at
          FROM collection_cards WHERE user_id = $1 AND quantity > 0
          ORDER BY card_id, finish, condition, lang",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let groups: Vec<(Uuid, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT id, name, kind, created_at, updated_at
+         FROM card_groups WHERE user_id = $1 AND NOT deleted ORDER BY created_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Those of deleted groups are gone.
+    let group_cards: Vec<GroupCard> = sqlx::query_as(
+        "SELECT group_id, card_id, finish, condition, lang, oracle_id, quantity, updated_at
+         FROM group_cards WHERE user_id = $1 AND quantity > 0
+         ORDER BY group_id, card_id, finish, condition, lang",
     )
     .bind(user_id)
     .fetch_all(&mut *tx)
@@ -91,6 +108,18 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
                 updated_at: r.6,
             })
             .collect(),
+        groups: groups
+            .into_iter()
+            .map(|r| GroupRow {
+                id: r.0.to_string(),
+                name: r.1,
+                kind: r.2,
+                deleted: false,
+                created_at: r.3,
+                updated_at: r.4,
+            })
+            .collect(),
+        group_cards: group_cards.into_iter().map(group_card_row).collect(),
         social,
     })
 }

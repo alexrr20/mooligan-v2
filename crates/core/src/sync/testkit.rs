@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
 use mooligan_protocol::{
-    Changes, CollectionRow, DeckCardRow, DeckRow, ErrorBody, ErrorCode, MAX_PAGE_ROWS,
-    MAX_QUANTITY, SyncRequest, SyncResponse,
+    Changes, CollectionRow, DeckCardRow, DeckRow, ErrorBody, ErrorCode, GroupCardRow, GroupRow,
+    MAX_PAGE_ROWS, MAX_QUANTITY, SyncRequest, SyncResponse,
 };
 use rusqlite::{Connection, params};
 
@@ -14,7 +14,8 @@ use super::account::{self, CollectionChoice};
 use super::{ApiError, Transport, engine, sync};
 use crate::collection::{self, ImportMode, Slot};
 use crate::decks::{self, DeckUpdate};
-use crate::model::{Board, Condition, Finish};
+use crate::groups::{self, ImportFrom, Kind};
+use crate::model::{Board, Condition, Finish, text};
 use crate::{db, ids};
 
 /// Splitmix64: small, seedable, good enough here.
@@ -62,6 +63,8 @@ struct State {
     decks: BTreeMap<String, (i64, DeckRow)>,
     deck_cards: BTreeMap<[String; 3], (i64, DeckCardRow)>,
     collection: BTreeMap<[String; 4], (i64, CollectionRow)>,
+    groups: BTreeMap<String, (i64, GroupRow)>,
+    group_cards: BTreeMap<[String; 5], (i64, GroupCardRow)>,
 }
 
 /// A [`MemoryServer`]'s data at one time, like a backup.
@@ -202,6 +205,47 @@ impl State {
                 ),
             );
         }
+        for c in &changes.groups {
+            let mut row = match self.groups.get(&c.id) {
+                Some((_, row)) if row.deleted => continue,
+                Some((_, row)) => row.clone(),
+                None => GroupRow {
+                    id: c.id.clone(),
+                    name: String::new(),
+                    kind: c.kind.clone(),
+                    deleted: false,
+                    created_at: c.created_at,
+                    updated_at: now,
+                },
+            };
+            if let Some(name) = &c.name {
+                row.name.clone_from(name);
+            }
+            row.deleted = c.deleted;
+            row.updated_at = now;
+            let version = self.bump();
+            self.groups.insert(c.id.clone(), (version, row));
+        }
+        for c in &changes.group_cards {
+            let key = [&c.group_id, &c.card_id, &c.finish, &c.condition, &c.lang].map(Clone::clone);
+            if self.groups.get(&c.group_id).is_none_or(|(_, g)| g.deleted)
+                || (c.quantity == 0 && !self.group_cards.contains_key(&key))
+            {
+                continue;
+            }
+            let version = self.bump();
+            let row = GroupCardRow {
+                group_id: c.group_id.clone(),
+                card_id: c.card_id.clone(),
+                finish: c.finish.clone(),
+                condition: c.condition.clone(),
+                lang: c.lang.clone(),
+                oracle_id: c.oracle_id.clone(),
+                quantity: c.quantity,
+                updated_at: now,
+            };
+            self.group_cards.insert(key, (version, row));
+        }
     }
 }
 
@@ -245,6 +289,8 @@ impl Transport for MemoryServer {
         let mut versions: Vec<i64> = (state.decks.values().map(|r| r.0))
             .chain(state.deck_cards.values().map(|r| r.0))
             .chain(state.collection.values().map(|r| r.0))
+            .chain(state.groups.values().map(|r| r.0))
+            .chain(state.group_cards.values().map(|r| r.0))
             .filter(|v| *v > request.cursor)
             .collect();
         versions.sort_unstable();
@@ -267,6 +313,8 @@ impl Transport for MemoryServer {
             decks: rows(&state.decks, &page),
             deck_cards: rows(&state.deck_cards, &page),
             collection: rows(&state.collection, &page),
+            groups: rows(&state.groups, &page),
+            group_cards: rows(&state.group_cards, &page),
         })
     }
 }
@@ -316,17 +364,19 @@ pub fn device() -> Connection {
 /// The test catalog's cards, into `conn`'s `cards`.
 pub fn add_test_cards(conn: &Connection) {
     for i in 0..CARDS {
+        let name = format!("Card {}", (b'A' + (i / 2) as u8) as char);
         conn.execute(
             "INSERT INTO cards (id, oracle_id, name, name_folded, set_code, set_name,
                                 collector_number, lang, rarity, released_at, layout, type_line,
                                 cmc, colors, color_identity, finishes)
-             VALUES (?1, ?2, ?3, lower(?3), 'tst', 'Test', ?4, 'en', 'common', '2020-01-01',
+             VALUES (?1, ?2, ?3, ?5, 'tst', 'Test', ?4, 'en', 'common', '2020-01-01',
                      'normal', 'Instant', 1, 0, 0, '[\"nonfoil\",\"foil\"]')",
             params![
                 card_id(i),
                 oracle_id(i),
-                format!("Card {}", (b'A' + (i / 2) as u8) as char),
-                i.to_string()
+                name,
+                i.to_string(),
+                text::fold(&name)
             ],
         )
         .unwrap();
@@ -384,10 +434,85 @@ pub fn decks_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     out
 }
 
+/// Every group's name and kind, and cards with quantities.
+pub fn groups_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for sql in [
+        "SELECT id, name || '|' || kind FROM card_groups WHERE deleted_at IS NULL",
+        "SELECT group_id, card_id || '|' || finish || '|' || condition || '|' || lang || '|'
+                          || quantity
+         FROM group_cards WHERE deleted_at IS NULL ORDER BY card_id, finish, condition, lang",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            out.entry(r.get(0).unwrap())
+                .or_default()
+                .push(r.get(1).unwrap());
+        }
+    }
+    out
+}
+
+/// Entries in groups of owned cards with more copies than the collection has.
+fn overfull_groups(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM group_cards gc JOIN card_groups g ON g.id = gc.group_id
+         LEFT JOIN collection_cards c
+           ON c.card_id = gc.card_id AND c.finish = gc.finish AND c.condition = gc.condition
+              AND c.lang = gc.lang AND c.deleted_at IS NULL
+         WHERE g.kind = 'owned' AND gc.deleted_at IS NULL
+           AND gc.quantity > coalesce(c.quantity, 0)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// One random edit to the groups, which leaves the collection alone.
+fn edit_groups(conn: &Connection, rng: &mut Rng) {
+    let slot = Slot {
+        finish: *rng.pick(&[Finish::Nonfoil, Finish::Foil]),
+        ..Slot::new(card_id(rng.below(CARDS)))
+    };
+    let all = groups::list(conn).unwrap();
+    let group = all.get(rng.below(4)).map(|g| g.group.id.clone());
+    match (rng.below(14), group) {
+        (0, _) | (_, None) => {
+            let kind = *rng.pick(&Kind::ALL);
+            groups::create(conn, &format!("Group {}", rng.below(100)), kind).unwrap();
+        }
+        (1, Some(g)) => groups::rename(conn, &g, &format!("Name {}", rng.below(100))).unwrap(),
+        (2, Some(g)) => {
+            if rng.chance(30) {
+                groups::delete(conn, &g).unwrap();
+            }
+        }
+        (3, Some(g)) => {
+            groups::add(conn, &g, &slot, -1).unwrap();
+        }
+        (4, Some(g)) => {
+            let from = all.get(rng.below(4)).map(|g| g.group.id.as_str());
+            groups::add_matching(conn, &g, from, "").unwrap();
+        }
+        (5, Some(g)) => {
+            let list = "2 Card A\n1 Card B *F*\n3 Card C (TST) 4";
+            groups::import_text(conn, &g, list, ImportFrom::Collection).unwrap();
+        }
+        (_, Some(g)) => match groups::add(conn, &g, &slot, 1 + rng.below(3) as i32) {
+            Ok(_) | Err(groups::Error::NotOwned { .. }) => {}
+            Err(e) => panic!("{e}"),
+        },
+    }
+}
+
 /// One random edit through the functions the apps use. With `additive`, the
 /// collection never loses copies another device may have removed too, so the
 /// exact total is known.
 fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection>) {
+    if rng.chance(30) {
+        return edit_groups(conn, rng);
+    }
     let before = collection_of(conn);
     let card = card_id(rng.below(CARDS));
     let slot = Slot {
@@ -500,9 +625,12 @@ pub fn check_convergence<T: Transport>(
         }
     }
     let (collection, decks) = (collection_of(&devices[0]), decks_of(&devices[0]));
+    let groups = groups_of(&devices[0]);
     for (i, conn) in devices.iter().enumerate() {
         assert_eq!(collection_of(conn), collection, "seed {seed}, device {i}");
         assert_eq!(decks_of(conn), decks, "seed {seed}, device {i}");
+        assert_eq!(groups_of(conn), groups, "seed {seed}, device {i}");
+        assert_eq!(overfull_groups(conn), 0, "seed {seed}, device {i}");
         assert!(
             !engine::has_local_changes(conn).unwrap(),
             "seed {seed}, device {i}"

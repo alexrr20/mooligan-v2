@@ -11,6 +11,7 @@ use super::testkit::*;
 use super::*;
 use crate::collection::{self, Slot};
 use crate::decks::{self, DeckUpdate};
+use crate::groups::{self, Kind};
 use crate::model::{Board, Condition, Finish};
 
 fn account(id: &str, copies: u64) -> Account {
@@ -124,6 +125,48 @@ fn deck_fields_merge_one_by_one_and_deletion_wins() {
     }
     assert!(decks_of(&a).is_empty());
     assert!(decks_of(&b).is_empty());
+}
+
+#[test]
+fn groups_follow_the_account_and_its_collection() {
+    let server = MemoryServer::default();
+    let (a, b) = (signed_in(), signed_in());
+    let slot = Slot::new(card_id(0));
+    collection::add(&a, &slot, 3).unwrap();
+    let binder = groups::create(&a, "Binder", Kind::Owned).unwrap().id;
+    let wish = groups::create(&a, "Wishlist", Kind::Wanted).unwrap().id;
+    groups::add(&a, &binder, &slot, 3).unwrap();
+    groups::add(&a, &wish, &slot, 1).unwrap();
+    sync(&a, &server).unwrap();
+    assert!(sync(&b, &server).unwrap().collection_changed);
+    assert_eq!(groups_of(&a), groups_of(&b));
+
+    // Sold offline on both: 2 copies in all, which neither knows.
+    groups::rename(&a, &binder, "Trades").unwrap();
+    for conn in [&a, &b] {
+        collection::add(conn, &slot, -1).unwrap();
+    }
+    for conn in [&a, &b, &a] {
+        sync(conn, &server).unwrap();
+    }
+    for conn in [&a, &b] {
+        assert_eq!(owned(conn), 1);
+        assert_eq!(groups::stats(conn, &binder).unwrap().copies, 1);
+        assert_eq!(groups::stats(conn, &wish).unwrap().copies, 1);
+        assert!(!engine::has_local_changes(conn).unwrap());
+        let name = groups::group(conn, &binder).unwrap().unwrap().name;
+        assert_eq!(name, "Trades");
+    }
+
+    // Deleting wins over edits made meanwhile.
+    groups::delete(&a, &wish).unwrap();
+    groups::add(&b, &wish, &slot, 5).unwrap();
+    groups::rename(&b, &wish, "Wants").unwrap();
+    for conn in [&a, &b, &a] {
+        sync(conn, &server).unwrap();
+    }
+    assert_eq!(groups_of(&a).len(), 1);
+    assert_eq!(groups_of(&a), groups_of(&b));
 }
 
 #[test]
@@ -289,6 +332,8 @@ fn restore_from_backup(new_epoch: bool) {
         .unwrap()
         .id;
     decks::set_quantity(&a, &deck, Board::Main, &card_id(2), 3).unwrap();
+    let binder = groups::create(&a, "Binder", Kind::Owned).unwrap().id;
+    groups::add(&a, &binder, &Slot::new(card_id(1)), 2).unwrap();
     sync(&a, &server).unwrap();
     sync(&b, &server).unwrap();
     // Only on a.
@@ -321,6 +366,7 @@ fn restore_from_backup(new_epoch: bool) {
             .unwrap()
             .expect("the deck came back");
         assert_eq!(list.count(Board::Main), 3);
+        assert_eq!(groups::stats(conn, &binder).unwrap().copies, 2);
     }
 }
 
@@ -998,6 +1044,7 @@ fn keychain_round_trip() {
 
 #[test]
 fn protocol_keys_match_the_model() {
+    assert_eq!(mooligan_protocol::GROUP_KINDS, Kind::ALL.map(Kind::as_str));
     use mooligan_protocol::{BOARDS, CONDITIONS, FINISHES};
     assert_eq!(BOARDS, Board::ALL.map(Board::as_str));
     assert_eq!(FINISHES, Finish::ALL.map(Finish::as_str));

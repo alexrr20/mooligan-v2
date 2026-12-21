@@ -258,6 +258,8 @@ const USER_MIGRATIONS: &[&str] = &[
     USER_SCHEMA_V2,
     USER_SCHEMA_V3,
     USER_SCHEMA_V4,
+    USER_SCHEMA_V5,
+    USER_SCHEMA_V6,
 ];
 
 /// Schema version of a fully migrated user database.
@@ -466,6 +468,98 @@ CREATE INDEX friend_collection_oracle ON friend_collection (oracle_id);
 /// can't bring it back.
 const USER_SCHEMA_V4: &str = r#"
 ALTER TABLE friends ADD COLUMN copy_id INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Groups of cards ([`crate::groups`]): binders, cards for sale, wishlists.
+///
+/// `card_groups` and `group_cards` follow the conventions of decks and their
+/// cards above. A group's cards are identified like collection entries, by
+/// printing, finish, condition and language.
+///
+/// - `card_groups.kind` is a [`crate::groups::Kind`] key and never changes.
+/// - In a group of owned cards, an entry never has more copies than the
+///   collection has of it: whatever writes to `collection_cards` calls
+///   [`crate::groups::trim`].
+/// - `sync_groups` and `sync_group_cards` are their base, like `sync_decks`
+///   and `sync_deck_cards`.
+const USER_SCHEMA_V5: &str = r#"
+CREATE TABLE card_groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE TABLE group_cards (
+    id         TEXT PRIMARY KEY,
+    group_id   TEXT NOT NULL REFERENCES card_groups (id),
+    card_id    TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    finish     TEXT NOT NULL,
+    condition  TEXT NOT NULL,
+    lang       TEXT NOT NULL,
+    quantity   INTEGER NOT NULL CHECK (quantity > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE UNIQUE INDEX group_cards_slot
+    ON group_cards (group_id, card_id, finish, condition, lang);
+CREATE INDEX group_cards_card ON group_cards (card_id);
+
+CREATE TABLE sync_groups (
+    id      TEXT PRIMARY KEY,
+    name    TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    deleted INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE sync_group_cards (
+    group_id  TEXT NOT NULL,
+    card_id   TEXT NOT NULL,
+    finish    TEXT NOT NULL,
+    condition TEXT NOT NULL,
+    lang      TEXT NOT NULL,
+    quantity  INTEGER NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (group_id, card_id, finish, condition, lang)
+) WITHOUT ROWID;
+"#;
+
+/// Friends' groups, which come with their collection: read-only copies like
+/// `friend_collection`, up to the same `friends.collection_cursor`. A deleted
+/// group has no row, and neither does what was in it. A group's cards don't
+/// refer to it, as they may be read before it is.
+///
+/// Copies made before this have no groups: without an epoch, they are read
+/// from the start.
+const USER_SCHEMA_V6: &str = r#"
+CREATE TABLE friend_groups (
+    friend_id  TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
+    id         TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (friend_id, id)
+) WITHOUT ROWID;
+
+CREATE TABLE friend_group_cards (
+    friend_id  TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
+    group_id   TEXT NOT NULL,
+    card_id    TEXT NOT NULL,
+    finish     TEXT NOT NULL,
+    condition  TEXT NOT NULL,
+    lang       TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    quantity   INTEGER NOT NULL CHECK (quantity > 0),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (friend_id, group_id, card_id, finish, condition, lang)
+) WITHOUT ROWID;
+
+UPDATE friends SET collection_epoch = NULL;
 "#;
 
 /// Why [`open_user`] failed.

@@ -1,9 +1,9 @@
 //! Friends: the signed-in account's friends, requests and blocks, and local,
-//! read-only copies of the collections friends share.
+//! read-only copies of the collections friends share, with their groups.
 //!
 //! The server decides who sees what ([`mooligan_protocol`] has the rules);
 //! this keeps the last answer in the user database so the Friends views work
-//! offline, and keeps friends' collections apart from the user's own
+//! offline, and keeps friends' cards apart from the user's own
 //! (`friend_*` tables, see `USER_SCHEMA_V3` and later in [`crate::db`]). A friend's
 //! collection is deleted here as soon as the server says it may no longer be
 //! read: unfriended, blocked, made private, or the account gone. Signing out
@@ -25,12 +25,14 @@ use std::collections::HashMap;
 
 use mooligan_protocol::{
     BlockedPerson, CollectionRow, ErrorCode, Friend, FriendCollectionPage, FriendCollectionRequest,
-    FriendRequest, MAX_QUANTITY, Profile, SharedCollection, Social, Visibility,
+    FriendRequest, GroupCardRow, GroupRow, MAX_QUANTITY, Profile, SharedCollection, Social,
+    Visibility,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::collection::{self, CollectionPage, ListOptions, Source, Stats};
+use crate::collection::{self, CollectionPage, ListOptions, Source, Stats, known_keys};
+use crate::groups::{self, GroupSummary};
 use crate::ids;
 use crate::sync::{self, ApiError, Client, Db, Identity, TokenStore, account};
 
@@ -77,7 +79,7 @@ impl<T: SocialServer + ?Sized> SocialServer for &T {
 pub struct Refreshed {
     /// The profile, friends, requests or blocks changed.
     pub social_changed: bool,
-    /// Friends whose local collection changed: updated, replaced or deleted.
+    /// Friends whose local collection, or its groups, changed: updated, replaced or deleted.
     pub collections_changed: Vec<String>,
 }
 
@@ -243,6 +245,43 @@ pub fn collection_stats(conn: &Connection, friend_id: &str) -> Result<Stats, col
     collection::stats_from(conn, &copy_of(friend_id))
 }
 
+/// The groups in the local copy of `friend_id`'s collection, in the order of
+/// [`groups::list`].
+pub fn groups(conn: &Connection, friend_id: &str) -> rusqlite::Result<Vec<GroupSummary>> {
+    let mut groups: Vec<GroupSummary> = conn
+        .prepare_cached(&format!(
+            "SELECT {}, (SELECT coalesce(sum(cc.quantity), 0) FROM friend_group_cards cc
+                         WHERE cc.friend_id = g.friend_id AND cc.group_id = g.id AND {})
+             FROM friend_groups g WHERE g.friend_id = ?1",
+            groups::GROUP_COLUMNS,
+            known_keys()
+        ))?
+        .query_map([friend_id], groups::summary_row)?
+        .filter_map(Result::transpose)
+        .collect::<Result<_, _>>()?;
+    groups::sort(&mut groups);
+    Ok(groups)
+}
+
+/// A page of the group `group_id` of `friend_id`, like [`collection`].
+pub fn group_cards(
+    conn: &Connection,
+    friend_id: &str,
+    group_id: &str,
+    opts: &ListOptions,
+) -> Result<CollectionPage, collection::Error> {
+    collection::list_from(conn, &group_of(friend_id, group_id), opts)
+}
+
+/// Totals of a friend's group, like [`collection_stats`].
+pub fn group_stats(
+    conn: &Connection,
+    friend_id: &str,
+    group_id: &str,
+) -> Result<Stats, collection::Error> {
+    collection::stats_from(conn, &group_of(friend_id, group_id))
+}
+
 /// Friends whose local collection copy has the Oracle card `oracle_id`, most
 /// copies first, then by username.
 pub fn owners(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Vec<Owner>> {
@@ -268,6 +307,8 @@ pub fn owners(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Vec<Owner>
 pub(crate) fn delete_all(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM friend_collection;
+         DELETE FROM friend_groups;
+         DELETE FROM friend_group_cards;
          DELETE FROM friends;
          DELETE FROM friend_requests;
          DELETE FROM friend_blocks;
@@ -383,8 +424,7 @@ fn store_social(
     let mut deleted = Vec::new();
     for (id, had) in &had_copy {
         if !now.contains_key(id.as_str()) {
-            tx.prepare_cached("DELETE FROM friend_collection WHERE friend_id = ?1")?
-                .execute([id])?;
+            delete_rows(&tx, id)?;
             tx.prepare_cached("DELETE FROM friends WHERE id = ?1")?
                 .execute([id])?;
             if *had {
@@ -555,13 +595,18 @@ fn apply(
         .query_row([id], |r| r.get(0))?;
     let mut changed = !had_copy;
     if fetched.from_start {
-        changed |= tx
-            .prepare_cached("DELETE FROM friend_collection WHERE friend_id = ?1")?
-            .execute([id])?
-            > 0;
+        changed |= delete_rows(&tx, id)?;
     }
     for row in fetched.pages.iter().flat_map(|p| &p.collection) {
         changed |= put_row(&tx, id, row)?;
+    }
+    // Cards first: they are deleted with their group, which may be on a later
+    // page than they are.
+    for row in fetched.pages.iter().flat_map(|p| &p.group_cards) {
+        changed |= put_group_card(&tx, id, row)?;
+    }
+    for row in fetched.pages.iter().flat_map(|p| &p.groups) {
+        changed |= put_group(&tx, id, row)?;
     }
     let last = fetched.pages.last().expect("at least one page");
     tx.prepare_cached(
@@ -609,6 +654,72 @@ fn put_row(tx: &Transaction, friend_id: &str, row: &CollectionRow) -> rusqlite::
     Ok(true)
 }
 
+/// Write one of a friend's groups, or delete it with its cards. Returns
+/// whether anything changed.
+fn put_group(tx: &Transaction, friend_id: &str, row: &GroupRow) -> rusqlite::Result<bool> {
+    if row.deleted {
+        tx.prepare_cached("DELETE FROM friend_group_cards WHERE friend_id = ?1 AND group_id = ?2")?
+            .execute([friend_id, &row.id])?;
+        return Ok(tx
+            .prepare_cached("DELETE FROM friend_groups WHERE friend_id = ?1 AND id = ?2")?
+            .execute([friend_id, &row.id])?
+            > 0);
+    }
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO friend_groups (friend_id, id, name, kind, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        friend_id,
+        row.id,
+        row.name,
+        row.kind,
+        row.created_at,
+        row.updated_at
+    ])?;
+    Ok(true)
+}
+
+/// [`put_row`], in a friend's group.
+fn put_group_card(tx: &Transaction, friend_id: &str, row: &GroupCardRow) -> rusqlite::Result<bool> {
+    let key = params![
+        friend_id,
+        row.group_id,
+        row.card_id,
+        row.finish,
+        row.condition,
+        row.lang
+    ];
+    if row.quantity <= 0 {
+        return Ok(tx
+            .prepare_cached(
+                "DELETE FROM friend_group_cards
+                 WHERE friend_id = ?1 AND group_id = ?2 AND card_id = ?3 AND finish = ?4
+                   AND condition = ?5 AND lang = ?6",
+            )?
+            .execute(key)?
+            > 0);
+    }
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO friend_group_cards (friend_id, group_id, card_id, finish,
+                                                    condition, lang, oracle_id, quantity,
+                                                    updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        friend_id,
+        row.group_id,
+        row.card_id,
+        row.finish,
+        row.condition,
+        row.lang,
+        row.oracle_id,
+        row.quantity.min(MAX_QUANTITY),
+        row.updated_at
+    ])?;
+    Ok(true)
+}
+
 /// Delete the copy of a collection the server no longer lets us read, also
 /// one that another refresh wrote to meanwhile: if they share again after
 /// all, the next refresh reads it anew. A copy started since isn't touched.
@@ -633,8 +744,7 @@ fn forget_copy(conn: &Connection, identity: &Identity, copy: &Behind) -> Result<
 /// Delete a friend's copy and where it was read up to. What is being fetched
 /// for it is no longer written.
 fn drop_copy(tx: &Transaction, friend_id: &str) -> rusqlite::Result<()> {
-    tx.prepare_cached("DELETE FROM friend_collection WHERE friend_id = ?1")?
-        .execute([friend_id])?;
+    delete_rows(tx, friend_id)?;
     tx.prepare_cached(
         "UPDATE friends SET collection_cursor = 0, collection_epoch = NULL,
                             collection_synced_at = NULL, copy_id = random()
@@ -642,6 +752,17 @@ fn drop_copy(tx: &Transaction, friend_id: &str) -> rusqlite::Result<()> {
     )?
     .execute([friend_id])?;
     Ok(())
+}
+
+/// Delete what a friend's copy holds. Returns whether there was anything.
+fn delete_rows(tx: &Transaction, friend_id: &str) -> rusqlite::Result<bool> {
+    let mut deleted = 0;
+    for table in ["friend_collection", "friend_groups", "friend_group_cards"] {
+        deleted += tx
+            .prepare_cached(&format!("DELETE FROM {table} WHERE friend_id = ?1"))?
+            .execute([friend_id])?;
+    }
+    Ok(deleted > 0)
 }
 
 /// Whether the friend `f` has a local copy (perhaps of an empty collection).
@@ -779,5 +900,20 @@ fn copy_of(friend_id: &str) -> Source {
                  FROM friend_collection) cc",
         scope: |n| format!("cc.friend_id = ?{n}"),
         params: vec![Value::Text(friend_id.to_string())],
+    }
+}
+
+/// A friend's group, as [`copy_of`] their collection.
+fn group_of(friend_id: &str, group_id: &str) -> Source {
+    Source {
+        table: "(SELECT friend_id, group_id,
+                        card_id || '/' || finish || '/' || condition || '/' || lang AS id,
+                        card_id, oracle_id, finish, condition, lang, quantity, updated_at
+                 FROM friend_group_cards) cc",
+        scope: |n| format!("cc.friend_id = ?{n} AND cc.group_id = ?{}", n + 1),
+        params: vec![
+            Value::Text(friend_id.to_string()),
+            Value::Text(group_id.to_string()),
+        ],
     }
 }

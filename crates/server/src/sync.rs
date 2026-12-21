@@ -2,8 +2,10 @@
 
 use mooligan_protocol::{
     Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
-    DeckRow, ErrorCode, MAX_COLLECTION_ENTRIES, MAX_COLLECTION_RECORDS, MAX_DECK_RECORDS,
-    MAX_DECK_SLOT_RECORDS, MAX_DECK_SLOTS, MAX_DECKS, MAX_QUANTITY, SyncRequest, SyncResponse,
+    DeckRow, ErrorCode, GroupCardChange, GroupCardRow, GroupChange, GroupRow,
+    MAX_COLLECTION_ENTRIES, MAX_COLLECTION_RECORDS, MAX_DECK_RECORDS, MAX_DECK_SLOT_RECORDS,
+    MAX_DECK_SLOTS, MAX_DECKS, MAX_GROUP_CARD_RECORDS, MAX_GROUP_CARDS, MAX_GROUP_RECORDS,
+    MAX_GROUPS, MAX_QUANTITY, SyncRequest, SyncResponse,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -36,7 +38,15 @@ pub async fn sync(
                 return Err(stale.handle(db, user_id).await);
             }
         };
-        let page = page(&mut tx, user_id, request.cursor, page_rows, epoch).await?;
+        let page = page(
+            &mut tx,
+            user_id,
+            request.cursor,
+            page_rows,
+            epoch,
+            Rows::All,
+        )
+        .await?;
         tx.commit().await?;
         return Ok(page);
     };
@@ -59,7 +69,15 @@ pub async fn sync(
     // Checked: there's an account.
     let version = account.map_or(0, |a| a.version);
     apply_once(&mut tx, user_id, version, batch).await?;
-    let page = page(&mut tx, user_id, request.cursor, page_rows, epoch).await?;
+    let page = page(
+        &mut tx,
+        user_id,
+        request.cursor,
+        page_rows,
+        epoch,
+        Rows::All,
+    )
+    .await?;
     tx.commit().await?;
     Ok(page)
 }
@@ -194,13 +212,17 @@ async fn apply_once(
         decks,
         deck_cards,
         collection,
+        groups,
+        group_cards,
     } = &batch.changes;
     let before = Usage::of(to.db, user_id, &batch.changes).await?;
     // Decks first: the cards of a new deck need it, those of one deleted
-    // here are dropped.
+    // here are dropped. Likewise groups.
     to.decks(decks).await?;
     to.deck_cards(deck_cards).await?;
     to.collection(collection).await?;
+    to.groups(groups).await?;
+    to.group_cards(group_cards).await?;
     let after = Usage::of(to.db, user_id, &batch.changes).await?;
     if let Some(what) = after.too_much(&before) {
         // The caller's transaction ends without a commit: nothing of the
@@ -356,6 +378,87 @@ impl Writer<'_> {
         self.version += done.rows_affected().cast_signed();
         Ok(())
     }
+
+    async fn groups(&mut self, changes: &[GroupChange]) -> ApiResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let done = sqlx::query(
+            "INSERT INTO card_groups (user_id, id, name, kind, deleted, created_at, updated_at,
+                                      version)
+             SELECT $1, c.id,
+                    CASE WHEN c.deleted THEN '' ELSE coalesce(c.name, old.name, '') END,
+                    c.kind, c.deleted, c.created_at, $3, $2 + row_number() OVER (ORDER BY c.n)
+             FROM unnest($4::uuid[], $5::text[], $6::text[], $7::boolean[], $8::bigint[])
+                  WITH ORDINALITY AS c (id, name, kind, deleted, created_at, n)
+             LEFT JOIN card_groups old ON old.user_id = $1 AND old.id = c.id
+             WHERE old.deleted IS NOT TRUE
+             -- The kind and the creation time stay as they were.
+             ON CONFLICT (user_id, id) DO UPDATE SET
+                 name = excluded.name, deleted = excluded.deleted,
+                 updated_at = excluded.updated_at, version = excluded.version",
+        )
+        .bind(self.user_id)
+        .bind(self.version)
+        .bind(self.now)
+        .bind(uuids(changes, |c| &c.id)?)
+        .bind(column(changes, |c| c.name.as_deref()))
+        .bind(column(changes, |c| c.kind.as_str()))
+        .bind(column(changes, |c| c.deleted))
+        .bind(column(changes, |c| c.created_at))
+        .execute(&mut *self.db)
+        .await?;
+        self.version += done.rows_affected().cast_signed();
+        // As the cards of a deleted deck.
+        let deleted = changes.iter().filter(|c| c.deleted).collect::<Vec<_>>();
+        if !deleted.is_empty() {
+            sqlx::query("DELETE FROM group_cards WHERE user_id = $1 AND group_id = ANY($2)")
+                .bind(self.user_id)
+                .bind(uuids(&deleted, |c| &c.id)?)
+                .execute(&mut *self.db)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn group_cards(&mut self, changes: &[GroupCardChange]) -> ApiResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let done = sqlx::query(
+            "INSERT INTO group_cards (user_id, group_id, card_id, finish, condition, lang,
+                                      oracle_id, quantity, updated_at, version)
+             SELECT $1, c.group_id, c.card_id, c.finish, c.condition, c.lang, c.oracle_id,
+                    c.quantity, $3, $2 + row_number() OVER (ORDER BY c.n)
+             FROM unnest($4::uuid[], $5::uuid[], $6::text[], $7::text[], $8::text[], $9::uuid[],
+                         $10::bigint[])
+                  WITH ORDINALITY
+                  AS c (group_id, card_id, finish, condition, lang, oracle_id, quantity, n)
+             JOIN card_groups g ON g.user_id = $1 AND g.id = c.group_id AND NOT g.deleted
+             LEFT JOIN group_cards old
+                  ON old.user_id = $1 AND old.group_id = c.group_id AND old.card_id = c.card_id
+                 AND old.finish = c.finish AND old.condition = c.condition AND old.lang = c.lang
+             -- An empty entry is only kept to tell devices of a removal.
+             WHERE c.quantity > 0 OR old.quantity IS NOT NULL
+             ON CONFLICT (user_id, group_id, card_id, finish, condition, lang) DO UPDATE SET
+                 oracle_id = excluded.oracle_id, quantity = excluded.quantity,
+                 updated_at = excluded.updated_at, version = excluded.version",
+        )
+        .bind(self.user_id)
+        .bind(self.version)
+        .bind(self.now)
+        .bind(uuids(changes, |c| &c.group_id)?)
+        .bind(uuids(changes, |c| &c.card_id)?)
+        .bind(column(changes, |c| c.finish.as_str()))
+        .bind(column(changes, |c| c.condition.as_str()))
+        .bind(column(changes, |c| c.lang.as_str()))
+        .bind(uuids(changes, |c| &c.oracle_id)?)
+        .bind(column(changes, |c| c.quantity))
+        .execute(&mut *self.db)
+        .await?;
+        self.version += done.rows_affected().cast_signed();
+        Ok(())
+    }
 }
 
 /// How much of each [storage limit](mooligan_protocol::MAX_DECKS) an account
@@ -368,6 +471,10 @@ struct Usage {
     deck_slot_records: i64,
     collection: i64,
     collection_records: i64,
+    groups: i64,
+    group_records: i64,
+    group_cards: i64,
+    group_card_records: i64,
 }
 
 impl Usage {
@@ -394,6 +501,24 @@ impl Usage {
         if !changes.collection.is_empty() {
             (usage.collection, usage.collection_records) = sqlx::query_as(
                 "SELECT count(*) FILTER (WHERE quantity > 0), count(*) FROM collection_cards
+                 WHERE user_id = $1",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *db)
+            .await?;
+        }
+        if !changes.groups.is_empty() {
+            (usage.groups, usage.group_records) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE NOT deleted), count(*) FROM card_groups
+                 WHERE user_id = $1",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *db)
+            .await?;
+        }
+        if !changes.group_cards.is_empty() {
+            (usage.group_cards, usage.group_card_records) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE quantity > 0), count(*) FROM group_cards
                  WHERE user_id = $1",
             )
             .bind(user_id)
@@ -438,6 +563,25 @@ impl Usage {
                 MAX_COLLECTION_RECORDS,
                 "collection entries, removed ones included",
             ),
+            (self.groups, before.groups, MAX_GROUPS, "groups"),
+            (
+                self.group_records,
+                before.group_records,
+                MAX_GROUP_RECORDS,
+                "groups made and deleted",
+            ),
+            (
+                self.group_cards,
+                before.group_cards,
+                MAX_GROUP_CARDS,
+                "cards in groups",
+            ),
+            (
+                self.group_card_records,
+                before.group_card_records,
+                MAX_GROUP_CARD_RECORDS,
+                "cards in groups, removed ones included",
+            ),
         ]
         .into_iter()
         .find(|&(now, then, max, _)| now > max && now > then)
@@ -445,29 +589,45 @@ impl Usage {
     }
 }
 
+/// Which of an account's rows a [`page`] is of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rows {
+    All,
+    /// What friends may see: the collection and its groups, no decks.
+    Shared,
+}
+
 /// The rows after `cursor` with the lowest versions.
-async fn page(
+pub(crate) async fn page(
     db: &mut PgConnection,
     user_id: Uuid,
     cursor: i64,
     page_rows: usize,
     epoch: String,
+    rows: Rows,
 ) -> sqlx::Result<SyncResponse> {
     // One more than fits, to see whether there's more.
     let next: Vec<(i64, i64)> = sqlx::query_as(
         "(SELECT version, octet_length(name) + octet_length(description)::bigint
-          FROM decks WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
+          FROM decks WHERE $4 AND user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
          UNION ALL
          (SELECT version, 0 FROM deck_cards
-          WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
+          WHERE $4 AND user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
          UNION ALL
          (SELECT version, 0 FROM collection_cards
+          WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
+         UNION ALL
+         (SELECT version, octet_length(name) FROM card_groups
+          WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
+         UNION ALL
+         (SELECT version, 0 FROM group_cards
           WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
          ORDER BY version LIMIT $3",
     )
     .bind(user_id)
     .bind(cursor)
     .bind(page_rows as i64 + 1)
+    .bind(rows == Rows::All)
     .fetch_all(&mut *db)
     .await?;
     let last = page_end(&next, page_rows);
@@ -481,49 +641,51 @@ async fn page(
         return Ok(page);
     }
 
-    type Deck = (Uuid, String, Option<String>, String, bool, i64, i64);
-    let decks: Vec<Deck> = sqlx::query_as(
-        "SELECT id, name, format, description, deleted, created_at, updated_at
+    if rows == Rows::All {
+        type Deck = (Uuid, String, Option<String>, String, bool, i64, i64);
+        let decks: Vec<Deck> = sqlx::query_as(
+            "SELECT id, name, format, description, deleted, created_at, updated_at
          FROM decks WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
-    )
-    .bind(user_id)
-    .bind(cursor)
-    .bind(page.cursor)
-    .fetch_all(&mut *db)
-    .await?;
-    page.decks = decks
-        .into_iter()
-        .map(|r| DeckRow {
-            id: r.0.to_string(),
-            name: r.1,
-            format: r.2,
-            description: r.3,
-            deleted: r.4,
-            created_at: r.5,
-            updated_at: r.6,
-        })
-        .collect();
+        )
+        .bind(user_id)
+        .bind(cursor)
+        .bind(page.cursor)
+        .fetch_all(&mut *db)
+        .await?;
+        page.decks = decks
+            .into_iter()
+            .map(|r| DeckRow {
+                id: r.0.to_string(),
+                name: r.1,
+                format: r.2,
+                description: r.3,
+                deleted: r.4,
+                created_at: r.5,
+                updated_at: r.6,
+            })
+            .collect();
 
-    let deck_cards: Vec<(Uuid, String, Uuid, Uuid, i64, i64)> = sqlx::query_as(
-        "SELECT deck_id, board, card_id, oracle_id, quantity, updated_at
+        let deck_cards: Vec<(Uuid, String, Uuid, Uuid, i64, i64)> = sqlx::query_as(
+            "SELECT deck_id, board, card_id, oracle_id, quantity, updated_at
          FROM deck_cards WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
-    )
-    .bind(user_id)
-    .bind(cursor)
-    .bind(page.cursor)
-    .fetch_all(&mut *db)
-    .await?;
-    page.deck_cards = deck_cards
-        .into_iter()
-        .map(|r| DeckCardRow {
-            deck_id: r.0.to_string(),
-            board: r.1,
-            card_id: r.2.to_string(),
-            oracle_id: r.3.to_string(),
-            quantity: r.4,
-            updated_at: r.5,
-        })
-        .collect();
+        )
+        .bind(user_id)
+        .bind(cursor)
+        .bind(page.cursor)
+        .fetch_all(&mut *db)
+        .await?;
+        page.deck_cards = deck_cards
+            .into_iter()
+            .map(|r| DeckCardRow {
+                deck_id: r.0.to_string(),
+                board: r.1,
+                card_id: r.2.to_string(),
+                oracle_id: r.3.to_string(),
+                quantity: r.4,
+                updated_at: r.5,
+            })
+            .collect();
+    }
 
     let collection: Vec<(Uuid, String, String, String, Uuid, i64, i64)> = sqlx::query_as(
         "SELECT card_id, finish, condition, lang, oracle_id, quantity, updated_at
@@ -547,7 +709,55 @@ async fn page(
             updated_at: r.6,
         })
         .collect();
+
+    let groups: Vec<(Uuid, String, String, bool, i64, i64)> = sqlx::query_as(
+        "SELECT id, name, kind, deleted, created_at, updated_at
+         FROM card_groups WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
+    )
+    .bind(user_id)
+    .bind(cursor)
+    .bind(page.cursor)
+    .fetch_all(&mut *db)
+    .await?;
+    page.groups = groups
+        .into_iter()
+        .map(|r| GroupRow {
+            id: r.0.to_string(),
+            name: r.1,
+            kind: r.2,
+            deleted: r.3,
+            created_at: r.4,
+            updated_at: r.5,
+        })
+        .collect();
+
+    let group_cards: Vec<GroupCard> = sqlx::query_as(
+        "SELECT group_id, card_id, finish, condition, lang, oracle_id, quantity, updated_at
+         FROM group_cards WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
+    )
+    .bind(user_id)
+    .bind(cursor)
+    .bind(page.cursor)
+    .fetch_all(&mut *db)
+    .await?;
+    page.group_cards = group_cards.into_iter().map(group_card_row).collect();
     Ok(page)
+}
+
+/// Group, card, finish, condition, language, Oracle id, quantity, updated at.
+pub(crate) type GroupCard = (Uuid, Uuid, String, String, String, Uuid, i64, i64);
+
+pub(crate) fn group_card_row(r: GroupCard) -> GroupCardRow {
+    GroupCardRow {
+        group_id: r.0.to_string(),
+        card_id: r.1.to_string(),
+        finish: r.2,
+        condition: r.3,
+        lang: r.4,
+        oracle_id: r.5.to_string(),
+        quantity: r.6,
+        updated_at: r.7,
+    }
 }
 
 /// Index of the page's last row among `(version, text bytes)` rows: at most

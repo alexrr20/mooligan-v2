@@ -36,8 +36,7 @@ fn pull(client: &Client, cursor: i64) -> SyncResponse {
 
 /// Rows in a page, and its cursor.
 fn rows_of(page: &SyncResponse) -> (usize, i64) {
-    let rows = page.decks.len() + page.deck_cards.len() + page.collection.len();
-    (rows, page.cursor)
+    (page.rows(), page.cursor)
 }
 
 fn cards(deck_id: &str, card_id: &str, quantity: i64) -> Changes {

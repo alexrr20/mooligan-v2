@@ -33,6 +33,8 @@ uuid = { version = "1", features = ["v7"] }
 # and its icon assets, so the app depends on this one crate.
 gpui-kit = "0.13.0"
 futures = "0.3"
+# News feeds (RSS and Atom). Already a dependency of GPUI's.
+roxmltree = "0.21"
 # Sign-in tokens live in the system keychain.
 keyring = "4.2"
 # Default name of this device in the account's device list.

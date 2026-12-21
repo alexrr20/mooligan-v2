@@ -10,8 +10,10 @@ mod deck_editor;
 mod decks_view;
 mod dialogs;
 mod filter_bar;
+mod fonts;
 mod friends;
 mod friends_view;
+mod home_view;
 mod image_cache;
 mod mana;
 mod price_chart;
@@ -31,11 +33,10 @@ use gpui_kit::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions,
     px, size,
 };
+use mooligan_core::news::Feed;
 use mooligan_core::sync::{TokenStore, client};
 
-use crate::app::{
-    MooliganApp, ShowCollection, ShowDecks, ShowFriends, ShowSearch, ShowSets, Startup, Tab,
-};
+use crate::app::{MooliganApp, Startup, Tab};
 use crate::catalog::Catalog;
 use crate::user_data::UserData;
 
@@ -74,6 +75,7 @@ struct Args {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum TabArg {
+    Home,
     Search,
     Decks,
     Collection,
@@ -110,6 +112,7 @@ fn main() {
         query: args.query,
         card: args.card,
         tab: args.tab.map(|t| match t {
+            TabArg::Home => Tab::Home,
             TabArg::Search => Tab::Search,
             TabArg::Decks => Tab::Decks,
             TabArg::Collection => Tab::Collection,
@@ -135,17 +138,12 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            fonts::init(cx);
             image_cache::init(cx);
             user_data::init(cx);
 
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-1", ShowSearch, None),
-                KeyBinding::new("cmd-2", ShowDecks, None),
-                KeyBinding::new("cmd-3", ShowCollection, None),
-                KeyBinding::new("cmd-4", ShowFriends, None),
-                KeyBinding::new("cmd-5", ShowSets, None),
-            ]);
+            app::bind_keys(cx);
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu {
                 name: "Mooligan".into(),
@@ -166,13 +164,14 @@ fn main() {
                     size(px(1280.), px(860.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(880.), px(480.))),
+                window_min_size: Some(size(px(app::MIN_WINDOW_WIDTH), px(480.))),
                 ..app::window_options()
             };
             // The window opens asynchronously; `open_window` wraps the view in
             // the component library's `Root`.
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| MooliganApp::new(catalog, user, startup, window, cx))
+                let news = Feed::new(image_cache::cache_dir().join("news.json"));
+                cx.new(|cx| MooliganApp::new(catalog, user, news, startup, window, cx))
             });
             cx.spawn(async move |cx| {
                 if let Err(e) = opened.await {

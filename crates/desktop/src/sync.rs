@@ -302,8 +302,7 @@ impl Transport for Counted<'_> {
         let response = self.server.sync(request)?;
         let mut total = self.total.lock().unwrap_or_else(PoisonError::into_inner);
         total.sent += request.batch.as_ref().map_or(0, |b| b.changes.len());
-        total.received +=
-            response.decks.len() + response.deck_cards.len() + response.collection.len();
+        total.received += response.rows();
         let _ = self.progress.unbounded_send(*total);
         Ok(response)
     }

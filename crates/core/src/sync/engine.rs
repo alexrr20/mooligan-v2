@@ -12,7 +12,10 @@
 //!    - collection: `local = remote + (local - base)`, so edits made
 //!      anywhere add up;
 //!    - deck slots and fields: `local = remote` where `local == base`;
-//!      otherwise the local edit stays and is sent next.
+//!      otherwise the local edit stays and is sent next;
+//!    - groups and their cards: as decks and theirs. Then groups of owned
+//!      cards lose the copies the merged collection doesn't have
+//!      ([`groups::trim`]), which is a local edit, sent next.
 //!
 //! A round belongs to one sign-in ([`Identity`]): the answer came with its
 //! token, so it's only merged while that sign-in is the database's.
@@ -24,13 +27,14 @@ use std::hash::Hash;
 use mooligan_protocol::validate::clip;
 use mooligan_protocol::{
     Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
-    DeckRow, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_QUANTITY, SyncResponse,
+    DeckRow, GroupCardChange, GroupCardRow, GroupChange, GroupRow, MAX_BATCH_CHANGES,
+    MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, SyncResponse,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::Error;
 use super::account::Identity;
-use crate::ids;
+use crate::{groups, ids};
 
 /// Most text (deck names and descriptions, in bytes) in one batch, to stay
 /// well under the server's request size limit.
@@ -43,13 +47,13 @@ pub struct Round {
     pub cursor: i64,
     pub epoch: Option<String>,
     pub batch: Option<Batch>,
-    /// On the first round after linking: the local decks as they were when
-    /// it began. See [`Snapshot`].
+    /// On the first round after linking: the local decks and groups as they
+    /// were when it began. See [`Snapshot`].
     first: Option<Snapshot>,
 }
 
-/// The local decks and deck slots when a first round began. The base was
-/// reset by linking, so it can't tell edits from what was already here; the
+/// The local decks, groups and their cards when a first round began. The base
+/// was reset by linking, so it can't tell edits from what was already here; the
 /// server's values win over what was already here (see [`merge_deck`]), but
 /// not over edits made while the round was out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +62,10 @@ struct Snapshot {
     decks: HashMap<String, DeckFields>,
     /// (deck, board, card) → quantity; 0 if removed.
     slots: HashMap<[String; 3], i64>,
+    /// Group id → name.
+    groups: HashMap<String, String>,
+    /// (group, card, finish, condition, lang) → quantity; 0 if removed.
+    group_slots: HashMap<[String; 5], i64>,
 }
 
 type DeckFields = (String, Option<String>, String);
@@ -84,6 +92,24 @@ impl Snapshot {
                 .slots
                 .insert([r.get(0)?, r.get(1)?, r.get(2)?], r.get(3)?);
         }
+        let mut groups =
+            conn.prepare("SELECT id, name FROM card_groups WHERE deleted_at IS NULL")?;
+        let mut rows = groups.query([])?;
+        while let Some(r) = rows.next()? {
+            snapshot.groups.insert(r.get(0)?, r.get(1)?);
+        }
+        let mut slots = conn.prepare(
+            "SELECT group_id, card_id, finish, condition, lang,
+                    CASE WHEN deleted_at IS NULL THEN quantity ELSE 0 END
+             FROM group_cards",
+        )?;
+        let mut rows = slots.query([])?;
+        while let Some(r) = rows.next()? {
+            snapshot.group_slots.insert(
+                [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?],
+                r.get(5)?,
+            );
+        }
         Ok(snapshot)
     }
 }
@@ -91,6 +117,7 @@ impl Snapshot {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Merged {
     pub decks_changed: bool,
+    /// The collection or its groups.
     pub collection_changed: bool,
     pub received: usize,
 }
@@ -317,7 +344,20 @@ fn merge_pages(
     for row in latest(entries.clone(), CollectionKey::of_row) {
         merged.collection_changed |= merge_collection(tx, row)?;
     }
-    merged.received = decks.count() + slots.count() + entries.count();
+    let groups = pages.iter().flat_map(|p| &p.groups);
+    for row in latest(groups, |r| r.id.as_str()) {
+        merged.collection_changed |= merge_group(tx, row, first_sync)?;
+    }
+    let group_cards = pages.iter().flat_map(|p| &p.group_cards);
+    for row in latest(group_cards, |r| {
+        [&r.group_id, &r.card_id, &r.finish, &r.condition, &r.lang]
+    }) {
+        merged.collection_changed |= merge_group_card(tx, row, first_sync)?;
+    }
+    if merged.collection_changed {
+        groups::trim(tx, None)?;
+    }
+    merged.received = pages.iter().map(SyncResponse::rows).sum();
     Ok(merged)
 }
 
@@ -395,6 +435,46 @@ fn forget_unseen(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<(
             params![card_id, finish, condition, lang],
         )?;
     }
+    forget_unseen_groups(tx, pages)
+}
+
+/// [`forget_unseen`], for groups and their cards.
+fn forget_unseen_groups(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<()> {
+    let groups: HashSet<&str> = (pages.iter().flat_map(|p| &p.groups))
+        .map(|r| r.id.as_str())
+        .collect();
+    let slots: HashSet<[&str; 5]> = (pages.iter().flat_map(|p| &p.group_cards))
+        .map(|r| {
+            [
+                r.group_id.as_str(),
+                &r.card_id,
+                &r.finish,
+                &r.condition,
+                &r.lang,
+            ]
+        })
+        .collect();
+
+    let known: Vec<String> = tx
+        .prepare("SELECT id FROM sync_groups")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in known.iter().filter(|id| !groups.contains(id.as_str())) {
+        tx.execute("DELETE FROM sync_groups WHERE id = ?1", [id])?;
+    }
+
+    let known: Vec<[String; 5]> = tx
+        .prepare("SELECT group_id, card_id, finish, condition, lang FROM sync_group_cards")?
+        .query_map([], |r| {
+            Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])
+        })?
+        .collect::<Result<_, _>>()?;
+    for key in &known {
+        let key = key.each_ref().map(String::as_str);
+        if !slots.contains(&key) {
+            set_group_card_base(tx, key, 0)?;
+        }
+    }
     Ok(())
 }
 
@@ -402,7 +482,9 @@ fn forget_unseen(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<(
 // Local changes
 
 /// Up to `limit` changes that turn the base into the local tables. Decks come
-/// first so they reach the server no later than their cards.
+/// first so they reach the server no later than their cards, and likewise
+/// groups. Those go after the collection, so that no device gets a group
+/// before the cards in it.
 ///
 /// Rows the server wouldn't take (only possible in a damaged or hand-edited
 /// database) are left out and stay local.
@@ -417,6 +499,12 @@ fn local_changes(conn: &Connection, limit: usize) -> rusqlite::Result<Changes> {
     }
     if changes.len() < limit {
         changes.collection = changed_collection(conn, limit - changes.len())?;
+    }
+    if changes.len() < limit {
+        changes.groups = changed_groups(conn, limit - changes.len())?;
+    }
+    if changes.len() < limit {
+        changes.group_cards = changed_group_cards(conn, &changes.groups, limit - changes.len())?;
     }
     Ok(changes)
 }
@@ -558,6 +646,82 @@ fn changed_collection(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<C
         .collect()
 }
 
+fn changed_groups(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<GroupChange>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT g.id, g.name, g.kind, g.deleted_at IS NOT NULL, g.created_at, b.name
+         FROM card_groups g LEFT JOIN sync_groups b ON b.id = g.id
+         WHERE CASE WHEN b.id IS NULL THEN g.deleted_at IS NULL
+                    ELSE NOT b.deleted AND (g.deleted_at IS NOT NULL OR g.name <> b.name) END
+         ORDER BY g.id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        if out.len() >= limit {
+            break;
+        }
+        let name = clip(&r.get::<_, String>(1)?, MAX_GROUP_NAME);
+        let deleted: bool = r.get(3)?;
+        let base_name: Option<String> = r.get(5)?;
+        let change = GroupChange {
+            id: r.get(0)?,
+            kind: r.get(2)?,
+            deleted,
+            created_at: r.get(4)?,
+            name: (!deleted && base_name.as_ref() != Some(&name)).then_some(name),
+        };
+        // Neither: nothing left once the name is clipped.
+        if (change.deleted || change.name.is_some()) && change.is_valid() {
+            out.push(change);
+        }
+    }
+    Ok(out)
+}
+
+/// As [`changed_deck_cards`]: only for groups the server knows or gets in the
+/// same batch (`sending`).
+fn changed_group_cards(
+    conn: &Connection,
+    sending: &[GroupChange],
+    limit: usize,
+) -> rusqlite::Result<Vec<GroupCardChange>> {
+    let sending: HashSet<&str> = sending.iter().map(|g| g.id.as_str()).collect();
+    let mut stmt = conn.prepare_cached(
+        "SELECT gc.group_id, gc.card_id, gc.finish, gc.condition, gc.lang, gc.oracle_id,
+                CASE WHEN gc.deleted_at IS NULL THEN min(gc.quantity, ?1) ELSE 0 END AS q,
+                bg.id IS NOT NULL
+         FROM group_cards gc
+         JOIN card_groups g ON g.id = gc.group_id AND g.deleted_at IS NULL
+         LEFT JOIN sync_groups bg ON bg.id = gc.group_id
+         LEFT JOIN sync_group_cards b
+           ON b.group_id = gc.group_id AND b.card_id = gc.card_id AND b.finish = gc.finish
+              AND b.condition = gc.condition AND b.lang = gc.lang
+         WHERE bg.deleted IS NOT 1 AND q <> coalesce(b.quantity, 0)
+         ORDER BY gc.group_id, gc.card_id, gc.finish, gc.condition, gc.lang",
+    )?;
+    let mut rows = stmt.query([MAX_QUANTITY])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        if out.len() >= limit {
+            break;
+        }
+        let change = GroupCardChange {
+            group_id: r.get(0)?,
+            card_id: r.get(1)?,
+            finish: r.get(2)?,
+            condition: r.get(3)?,
+            lang: r.get(4)?,
+            oracle_id: r.get(5)?,
+            quantity: r.get(6)?,
+        };
+        let known: bool = r.get(7)?;
+        if (known || sending.contains(change.group_id.as_str())) && change.is_valid() {
+            out.push(change);
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // The base
 
@@ -593,6 +757,52 @@ fn advance_base(tx: &Transaction, changes: &Changes) -> rusqlite::Result<()> {
         let key = CollectionKey::of_change(c);
         let base = collection_base(tx, &key)?;
         set_collection_base(tx, &key, &c.oracle_id, base + c.delta)?;
+    }
+    for g in &changes.groups {
+        // A new group's change has its name.
+        tx.prepare_cached(
+            "INSERT INTO sync_groups (id, name, kind, deleted)
+             VALUES (?1, coalesce(?2, ''), ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET
+                 name = coalesce(?2, name), deleted = deleted OR ?4",
+        )?
+        .execute(params![g.id, g.name, g.kind, g.deleted])?;
+        if g.deleted {
+            forget_group_cards(tx, &g.id)?;
+        }
+    }
+    for c in &changes.group_cards {
+        let key = [&c.group_id, &c.card_id, &c.finish, &c.condition, &c.lang];
+        set_group_card_base(tx, key.map(String::as_str), c.quantity)?;
+    }
+    Ok(())
+}
+
+fn forget_group_cards(tx: &Transaction, group_id: &str) -> rusqlite::Result<()> {
+    tx.prepare_cached("DELETE FROM sync_group_cards WHERE group_id = ?1")?
+        .execute([group_id])?;
+    Ok(())
+}
+
+/// `key`: group, card, finish, condition, language.
+fn set_group_card_base(tx: &Transaction, key: [&str; 5], quantity: i64) -> rusqlite::Result<()> {
+    let [group_id, card_id, finish, condition, lang] = key;
+    if quantity > 0 {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO sync_group_cards
+                 (group_id, card_id, finish, condition, lang, quantity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            group_id, card_id, finish, condition, lang, quantity
+        ])?;
+    } else {
+        tx.prepare_cached(
+            "DELETE FROM sync_group_cards
+             WHERE group_id = ?1 AND card_id = ?2 AND finish = ?3 AND condition = ?4
+               AND lang = ?5",
+        )?
+        .execute(params![group_id, card_id, finish, condition, lang])?;
     }
     Ok(())
 }
@@ -916,13 +1126,144 @@ fn merge_collection(tx: &Transaction, row: &CollectionRow) -> rusqlite::Result<b
     Ok(true)
 }
 
+/// As [`merge_deck`], with the name as the only field. `first_sync`: see
+/// [`first_sync`].
+fn merge_group(
+    tx: &Transaction,
+    row: &GroupRow,
+    first_sync: Option<&Snapshot>,
+) -> rusqlite::Result<bool> {
+    let base: Option<String> = tx
+        .prepare_cached("SELECT name FROM sync_groups WHERE id = ?1")?
+        .query_row([&row.id], |r| r.get(0))
+        .optional()?;
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO sync_groups (id, name, kind, deleted) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![row.id, row.name, row.kind, row.deleted])?;
+    if row.deleted {
+        forget_group_cards(tx, &row.id)?;
+    }
+
+    let local: Option<(String, bool)> = tx
+        .prepare_cached("SELECT name, deleted_at IS NULL FROM card_groups WHERE id = ?1")?
+        .query_row([&row.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((name, live)) = local else {
+        if !row.deleted {
+            tx.prepare_cached(
+                "INSERT INTO card_groups (id, name, kind, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                row.id,
+                row.name,
+                row.kind,
+                row.created_at,
+                row.updated_at
+            ])?;
+        }
+        return Ok(!row.deleted);
+    };
+    if !live {
+        // Deleted here: the deletion is sent if the server doesn't know.
+        return Ok(false);
+    }
+    if row.deleted {
+        for table in [
+            "UPDATE group_cards SET deleted_at = ?2, updated_at = max(?2, updated_at + 1)
+             WHERE group_id = ?1 AND deleted_at IS NULL",
+            "UPDATE card_groups SET deleted_at = ?2, updated_at = max(?2, updated_at + 1)
+             WHERE id = ?1",
+        ] {
+            tx.prepare_cached(table)?
+                .execute(params![row.id, ids::now_ms()])?;
+        }
+        return Ok(true);
+    }
+    let name = clip(&name, MAX_GROUP_NAME);
+    let base = base.unwrap_or_else(|| {
+        let first = first_sync.and_then(|s| s.groups.get(&row.id));
+        clip(first.unwrap_or(&name), MAX_GROUP_NAME)
+    });
+    if name != base || name == row.name {
+        return Ok(false);
+    }
+    tx.prepare_cached(
+        "UPDATE card_groups SET name = ?2, updated_at = max(?3, updated_at) WHERE id = ?1",
+    )?
+    .execute(params![row.id, row.name, row.updated_at])?;
+    Ok(true)
+}
+
+/// As [`merge_deck_card`]. `first_sync`: see [`first_sync`].
+fn merge_group_card(
+    tx: &Transaction,
+    row: &GroupCardRow,
+    first_sync: Option<&Snapshot>,
+) -> rusqlite::Result<bool> {
+    let key = [
+        row.group_id.as_str(),
+        &row.card_id,
+        &row.finish,
+        &row.condition,
+        &row.lang,
+    ];
+    let base: Option<i64> = tx
+        .prepare_cached(
+            "SELECT quantity FROM sync_group_cards
+             WHERE group_id = ?1 AND card_id = ?2 AND finish = ?3 AND condition = ?4
+               AND lang = ?5",
+        )?
+        .query_row(key, |r| r.get(0))
+        .optional()?;
+    let wanted: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM card_groups g JOIN sync_groups b ON b.id = g.id
+                            WHERE g.id = ?1 AND g.deleted_at IS NULL AND NOT b.deleted)",
+        )?
+        .query_row([&row.group_id], |r| r.get(0))?;
+    if !wanted {
+        return Ok(false);
+    }
+    set_group_card_base(tx, key, row.quantity)?;
+
+    let local: Option<(String, i64)> = tx
+        .prepare_cached(
+            "SELECT id, CASE WHEN deleted_at IS NULL THEN quantity ELSE 0 END
+             FROM group_cards
+             WHERE group_id = ?1 AND card_id = ?2 AND finish = ?3 AND condition = ?4
+               AND lang = ?5",
+        )?
+        .query_row(key, |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let quantity = local.as_ref().map_or(0, |(_, q)| *q).min(MAX_QUANTITY);
+    let base = base.unwrap_or_else(|| {
+        first_sync
+            .and_then(|s| s.group_slots.get(&key.map(str::to_string)))
+            .map_or(0, |q| (*q).min(MAX_QUANTITY))
+    });
+    if quantity != base || quantity == row.quantity {
+        return Ok(false);
+    }
+    write_slot(
+        tx,
+        Slot::GroupCard(row),
+        local.map(|(id, _)| id),
+        row.quantity,
+        row.updated_at,
+    )?;
+    Ok(true)
+}
+
 enum Slot<'a> {
     DeckCard(&'a DeckCardRow),
     Collection(&'a CollectionRow),
+    GroupCard(&'a GroupCardRow),
 }
 
 /// Set a slot's local row (`id`, if it has one) to `quantity`, with the same
-/// conventions as the `decks` and `collection` modules: 0 soft-deletes, and a
+/// conventions as the `decks`, `collection` and `groups` modules: 0 soft-deletes, and a
 /// soft-deleted row is revived.
 fn write_slot(
     tx: &Transaction,
@@ -934,6 +1275,7 @@ fn write_slot(
     let table = match slot {
         Slot::DeckCard(_) => "deck_cards",
         Slot::Collection(_) => "collection_cards",
+        Slot::GroupCard(_) => "group_cards",
     };
     match (id, quantity) {
         (None, 0) => {}
@@ -977,6 +1319,24 @@ fn write_slot(
                     )?
                     .execute(params![
                         ids::new_id(),
+                        r.card_id,
+                        r.oracle_id,
+                        r.finish,
+                        r.condition,
+                        r.lang,
+                        quantity,
+                        updated_at
+                    ])?,
+                Slot::GroupCard(r) => tx
+                    .prepare_cached(
+                        "INSERT INTO group_cards (id, group_id, card_id, oracle_id, finish,
+                                                  condition, lang, quantity, created_at,
+                                                  updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                    )?
+                    .execute(params![
+                        ids::new_id(),
+                        r.group_id,
                         r.card_id,
                         r.oracle_id,
                         r.finish,

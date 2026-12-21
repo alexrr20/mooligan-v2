@@ -3,9 +3,9 @@
 //! change out rather than block everything behind it.
 
 use crate::{
-    BOARDS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES,
-    MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_QUANTITY, MAX_USERNAME,
-    MIN_USERNAME,
+    BOARDS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES, GROUP_KINDS,
+    GroupCardChange, GroupChange, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME,
+    MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
 };
 use std::collections::HashSet;
 
@@ -28,6 +28,12 @@ impl Batch {
         if !c.collection.iter().all(CollectionChange::is_valid) {
             return Err("bad collection entry");
         }
+        if !c.groups.iter().all(GroupChange::is_valid) {
+            return Err("bad group");
+        }
+        if !c.group_cards.iter().all(GroupCardChange::is_valid) {
+            return Err("bad group card");
+        }
         let decks: HashSet<_> = c.decks.iter().map(|d| &d.id).collect();
         let deck_cards: HashSet<_> = c
             .deck_cards
@@ -39,7 +45,15 @@ impl Batch {
             .iter()
             .map(|e| (&e.card_id, &e.finish, &e.condition, &e.lang))
             .collect();
-        if decks.len() + deck_cards.len() + collection.len() != c.len() {
+        let groups: HashSet<_> = c.groups.iter().map(|g| &g.id).collect();
+        let group_cards: HashSet<_> = c
+            .group_cards
+            .iter()
+            .map(|e| (&e.group_id, &e.card_id, &e.finish, &e.condition, &e.lang))
+            .collect();
+        let rows =
+            decks.len() + deck_cards.len() + collection.len() + groups.len() + group_cards.len();
+        if rows != c.len() {
             return Err("the same row twice");
         }
         Ok(())
@@ -84,6 +98,29 @@ impl CollectionChange {
             && is_key(&self.lang)
             && self.delta != 0
             && (-MAX_QUANTITY..=MAX_QUANTITY).contains(&self.delta)
+    }
+}
+
+impl GroupChange {
+    pub fn is_valid(&self) -> bool {
+        is_uuid(&self.id)
+            && GROUP_KINDS.contains(&self.kind.as_str())
+            && self
+                .name
+                .as_deref()
+                .is_none_or(|s| is_text(s, MAX_GROUP_NAME))
+    }
+}
+
+impl GroupCardChange {
+    pub fn is_valid(&self) -> bool {
+        is_uuid(&self.group_id)
+            && is_uuid(&self.card_id)
+            && is_uuid(&self.oracle_id)
+            && FINISHES.contains(&self.finish.as_str())
+            && CONDITIONS.contains(&self.condition.as_str())
+            && is_key(&self.lang)
+            && (0..=MAX_QUANTITY).contains(&self.quantity)
     }
 }
 
@@ -185,6 +222,55 @@ mod tests {
         };
         assert!(batch(vec![entry()]).check().is_ok());
         assert!(batch(vec![entry(), entry()]).check().is_err());
+    }
+
+    #[test]
+    fn bad_groups_and_repeats_are_rejected() {
+        let group = GroupChange {
+            id: ID.into(),
+            name: Some("Trade binder".into()),
+            kind: "owned".into(),
+            deleted: false,
+            created_at: 0,
+        };
+        let card = GroupCardChange {
+            group_id: ID.into(),
+            card_id: ID.into(),
+            finish: "foil".into(),
+            condition: "nm".into(),
+            lang: "en".into(),
+            oracle_id: ID.into(),
+            quantity: 0,
+        };
+        let check = |groups: &[&GroupChange], group_cards: &[&GroupCardChange]| {
+            Batch {
+                id: ID.into(),
+                changes: Changes {
+                    groups: groups.iter().map(|g| (*g).clone()).collect(),
+                    group_cards: group_cards.iter().map(|c| (*c).clone()).collect(),
+                    ..Default::default()
+                },
+            }
+            .check()
+        };
+        assert_eq!(check(&[&group], &[&card]), Ok(()));
+        assert!(check(&[&group, &group], &[]).is_err());
+        assert!(check(&[], &[&card, &card]).is_err());
+        let borrowed = GroupChange {
+            kind: "borrowed".into(),
+            ..group.clone()
+        };
+        let long = GroupChange {
+            name: Some("x".repeat(MAX_GROUP_NAME + 1)),
+            ..group.clone()
+        };
+        assert!(check(&[&borrowed], &[]).is_err());
+        assert!(check(&[&long], &[]).is_err());
+        let negative = GroupCardChange {
+            quantity: -1,
+            ..card.clone()
+        };
+        assert!(check(&[], &[&negative]).is_err());
     }
 
     #[test]

@@ -152,7 +152,7 @@ impl ImageStore {
     }
 
     fn new(cx: &mut Context<Self>) -> Self {
-        let dir = cache_dir();
+        let dir = image_dir();
         if let Err(e) = fs::create_dir_all(&dir) {
             eprintln!("image cache: can't create {}: {e}", dir.display());
         }
@@ -256,9 +256,14 @@ impl ImageStore {
     }
 }
 
-/// `~/Library/Caches/mooligan/images` on macOS, the XDG cache dir on Linux,
-/// `%LOCALAPPDATA%` on Windows; the temp dir if none of those is known.
-fn cache_dir() -> PathBuf {
+fn image_dir() -> PathBuf {
+    cache_dir().join("images")
+}
+
+/// Where the app keeps what it can download again: `~/Library/Caches/mooligan`
+/// on macOS, the XDG cache dir on Linux, `%LOCALAPPDATA%` on Windows; the temp
+/// dir if none of those is known.
+pub fn cache_dir() -> PathBuf {
     let env = |k: &str| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
@@ -271,9 +276,7 @@ fn cache_dir() -> PathBuf {
     } else {
         env("XDG_CACHE_HOME").or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
     };
-    base.unwrap_or_else(std::env::temp_dir)
-        .join("mooligan")
-        .join("images")
+    base.unwrap_or_else(std::env::temp_dir).join("mooligan")
 }
 
 fn download_worker(queue: &Queue, tx: &mpsc::UnboundedSender<Done>, agent: &ureq::Agent) {

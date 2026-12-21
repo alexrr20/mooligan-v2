@@ -1,4 +1,4 @@
-//! Blocking access to the user's data (decks and collection), shared by the
+//! Blocking access to the user's data (decks, collection and groups), shared by the
 //! views, plus a revision counter that tells views when that data changed.
 //!
 //! Like [`crate::catalog`]: every method does SQLite work and must run off
@@ -19,6 +19,7 @@ use mooligan_core::db;
 use mooligan_core::decklist::{Exported, ImportReport, Style};
 use mooligan_core::decks::{self, Deck, DeckList, DeckSummary, DeckUpdate};
 use mooligan_core::friends::{self, Owner, Snapshot};
+use mooligan_core::groups::{self, Added, Group, GroupSummary, ImportFrom, Kind, Memberships};
 use mooligan_core::legality::Issue;
 use mooligan_core::model::Board;
 use mooligan_core::sync::Db;
@@ -46,6 +47,38 @@ pub struct CollectionView {
     pub stats: Stats,
 }
 
+/// The groups, and which of them have some piles.
+#[derive(Default)]
+pub struct Groups {
+    pub all: Vec<GroupSummary>,
+    /// Copies of the piles in each group.
+    pub memberships: Memberships,
+    /// Copies of the piles in the collection.
+    pub owned: HashMap<Slot, u32>,
+}
+
+impl Groups {
+    fn load(conn: &Connection, card_ids: &[&str]) -> std::result::Result<Self, groups::Error> {
+        Ok(Self {
+            all: groups::list(conn)?,
+            memberships: groups::memberships(conn, card_ids)?,
+            owned: collection::quantities(conn, card_ids)?,
+        })
+    }
+
+    /// Copies of a pile in a group.
+    pub fn copies(&self, group_id: &str, pile: &Slot) -> u32 {
+        (self.memberships.get(pile))
+            .and_then(|groups| groups.get(group_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn owned(&self, pile: &Slot) -> u32 {
+        self.owned.get(pile).copied().unwrap_or(0)
+    }
+}
+
 type Result<T> = std::result::Result<T, String>;
 
 /// Run a core call under the lock, turning errors and panics into a message.
@@ -57,10 +90,13 @@ macro_rules! call {
     }};
 }
 
-/// A deck that's open in a view or a dialog can be deleted on another device.
+/// A deck or a group that's open in a view or a dialog can be deleted on
+/// another device.
 fn worded(error: String) -> String {
     if error.starts_with("deck not found") {
         "This deck was deleted.".into()
+    } else if error.starts_with("group not found") {
+        "This group was deleted.".into()
     } else {
         error
     }
@@ -212,11 +248,29 @@ impl UserData {
 
     // Collection.
 
-    pub fn collection(&self, opts: &ListOptions) -> Result<CollectionView> {
+    /// A page of the group `id` (of the whole collection without one) plus
+    /// its totals, and the groups of its piles. The group is `None` if it was
+    /// deleted: the page is the collection's then.
+    pub fn collection(
+        &self,
+        id: Option<&str>,
+        opts: &ListOptions,
+    ) -> Result<(Option<Group>, CollectionView, Groups)> {
         call!(self, |c| {
-            let page = collection::list(c, opts)?;
-            let stats = collection::stats(c)?;
-            Ok::<_, collection::Error>(CollectionView { page, stats })
+            let group = match id {
+                Some(id) => groups::group(c, id)?,
+                None => None,
+            };
+            let (page, stats) = match &group {
+                Some(group) => (
+                    groups::cards(c, &group.id, opts)?,
+                    groups::stats(c, &group.id)?,
+                ),
+                None => (collection::list(c, opts)?, collection::stats(c)?),
+            };
+            let ids: Vec<&str> = page.entries.iter().map(|e| e.card_id.as_str()).collect();
+            let groups = Groups::load(c, &ids)?;
+            Ok::<_, groups::Error>((group, CollectionView { page, stats }, groups))
         })
     }
 
@@ -236,19 +290,76 @@ impl UserData {
         call!(self, |c| collection::export_text(c, style))
     }
 
+    // Groups.
+
+    /// The groups, with where the piles of these printings are.
+    pub fn groups(&self, card_ids: &[&str]) -> Result<Groups> {
+        call!(self, |c| Groups::load(c, card_ids))
+    }
+
+    pub fn create_group(&self, name: &str, kind: Kind) -> Result<Group> {
+        call!(self, |c| groups::create(c, name, kind))
+    }
+
+    pub fn rename_group(&self, id: &str, name: &str) -> Result<()> {
+        call!(self, |c| groups::rename(c, id, name))
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<()> {
+        call!(self, |c| groups::delete(c, id))
+    }
+
+    pub fn group_add(&self, id: &str, slot: &Slot, delta: i32) -> Result<u32> {
+        call!(self, |c| groups::add(c, id, slot, delta))
+    }
+
+    pub fn import_group(&self, id: &str, text: &str, from: ImportFrom) -> Result<ImportReport> {
+        call!(self, |c| groups::import_text(c, id, text, from))
+    }
+
+    /// Add what matches `query` in the collection, or in the group `from`.
+    pub fn group_add_matching(&self, id: &str, from: Option<&str>, query: &str) -> Result<Added> {
+        call!(self, |c| groups::add_matching(c, id, from, query))
+    }
+
+    pub fn export_group(&self, id: &str, style: Style) -> Result<Exported> {
+        call!(self, |c| groups::export_text(c, id, style))
+    }
+
     // Friends (local copies of what the server last said).
 
     pub fn friends_snapshot(&self) -> Result<Option<Snapshot>> {
         call!(self, |c| friends::snapshot(c))
     }
 
-    /// A page of a friend's collection plus its totals, like
-    /// [`Self::collection`].
-    pub fn friend_collection(&self, friend_id: &str, opts: &ListOptions) -> Result<CollectionView> {
+    /// A page of a friend's collection, or of their group `group_id`, like
+    /// [`Self::collection`]. Of the [`Groups`], only which there are.
+    pub fn friend_collection(
+        &self,
+        friend_id: &str,
+        group_id: Option<&str>,
+        opts: &ListOptions,
+    ) -> Result<(Option<Group>, CollectionView, Groups)> {
         call!(self, |c| {
-            let page = friends::collection(c, friend_id, opts)?;
-            let stats = friends::collection_stats(c, friend_id)?;
-            Ok::<_, collection::Error>(CollectionView { page, stats })
+            let all = friends::groups(c, friend_id)?;
+            let group = (all.iter().map(|g| &g.group))
+                .find(|g| Some(g.id.as_str()) == group_id)
+                .cloned();
+            let (page, stats) = match &group {
+                Some(group) => (
+                    friends::group_cards(c, friend_id, &group.id, opts)?,
+                    friends::group_stats(c, friend_id, &group.id)?,
+                ),
+                None => (
+                    friends::collection(c, friend_id, opts)?,
+                    friends::collection_stats(c, friend_id)?,
+                ),
+            };
+            let groups = Groups {
+                all,
+                ..Groups::default()
+            };
+            Ok::<_, collection::Error>((group, CollectionView { page, stats }, groups))
         })
     }
 
@@ -270,6 +381,7 @@ impl Db for UserData {
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Revision {
     pub decks: u64,
+    /// The collection and its groups, which change with it.
     pub collection: u64,
 }
 

@@ -1075,5 +1075,6 @@ pub(crate) fn import_report(list: ParsedList, resolved: Resolved) -> ImportRepor
             .collect(),
         unresolved: resolved.unresolved,
         errors: list.errors,
+        short: Vec::new(),
     }
 }

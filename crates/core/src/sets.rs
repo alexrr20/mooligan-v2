@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
 use crate::date;
@@ -98,6 +98,60 @@ pub fn cards(conn: &Connection, code: &str) -> rusqlite::Result<Vec<CardSummary>
     ))?
     .query_map([code], summary_row)?
     .collect()
+}
+
+/// A set to feature, see [`featured`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Featured {
+    pub set: CardSet,
+    /// The art of one of its cards, if any is known.
+    pub art: Option<String>,
+}
+
+/// Kinds of sets that are releases of their own, rather than promos, tokens,
+/// box sets and the like.
+const RELEASES: [&str; 6] = [
+    "core",
+    "expansion",
+    "masters",
+    "draft_innovation",
+    "commander",
+    "eternal",
+];
+
+/// `limit` big paper releases in the order they come out: the latest one that
+/// is out, then the next ones, undated ones last. If fewer are announced, more
+/// of those that are out come first.
+pub fn featured(conn: &Connection, today: i32, limit: usize) -> rusqlite::Result<Vec<Featured>> {
+    let (mut upcoming, mut sets): (Vec<_>, Vec<_>) = list(conn)?
+        .into_iter()
+        .filter(|s| {
+            !s.digital && s.parent_set_code.is_none() && RELEASES.contains(&s.set_type.as_str())
+        })
+        .partition(|s| s.is_upcoming(today));
+    // Already newest first.
+    sets.truncate(limit.saturating_sub(upcoming.len()).max(1));
+    sets.reverse();
+    upcoming.sort_by_key(|s| s.release_day().unwrap_or(i32::MAX));
+    sets.append(&mut upcoming);
+    sets.truncate(limit);
+
+    // The art of a face-of-the-set card: the rarest, legendary ones first.
+    let mut art = conn.prepare_cached(
+        "SELECT i.art_crop
+         FROM cards c JOIN card_images i ON i.card_id = c.id
+         WHERE c.set_code = ?1 AND c.is_default = 1 AND i.art_crop IS NOT NULL
+         ORDER BY CASE c.rarity WHEN 'mythic' THEN 0 WHEN 'rare' THEN 1 ELSE 2 END,
+                  coalesce(c.type_line, '') NOT LIKE 'Legendary%Creature%',
+                  CAST(c.collector_number AS INTEGER), c.collector_number
+         LIMIT 1",
+    )?;
+    sets.into_iter()
+        .map(|set| {
+            let art = art.query_row([&set.code], |r| r.get(0)).optional()?;
+            Ok(Featured { set, art })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +386,60 @@ mod tests {
         // Every printing, though they're all the same card.
         assert_eq!(ids, ["nine", "ten", "ten-a", "token"]);
         assert!(cards(&conn, "nope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn features_the_next_big_releases() {
+        let conn = db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO sets (code, name, set_type, released_at, parent_set_code, digital)
+             VALUES ('old', 'Old', 'expansion', '2026-08-14', NULL, 0),
+                    ('new', 'New', 'masters', '2026-11-13', NULL, 0),
+                    ('soon', 'Soon', 'expansion', '2027-02-05', NULL, 0),
+                    ('sooc', 'Soon Commander', 'commander', '2027-02-05', 'soon', 0),
+                    ('later', 'Later', 'expansion', '2027-04-09', NULL, 0),
+                    ('someday', 'Someday', 'expansion', NULL, NULL, 0),
+                    ('promo', 'Promos', 'promo', '2027-01-01', NULL, 0),
+                    ('arena', 'Arena', 'expansion', '2027-01-01', NULL, 1);",
+        )
+        .unwrap();
+        let add = |id: &str, number: &str, rarity: &str, type_line: &str, art: Option<&str>| {
+            conn.execute(
+                "INSERT INTO cards (id, name, name_folded, lang, layout, set_code, set_name,
+                                    collector_number, rarity, released_at, type_line)
+                 VALUES (?1, ?1, ?1, 'en', 'normal', 'soon', 'Soon', ?2, ?3, '2027-02-05', ?4)",
+                rusqlite::params![id, number, rarity, type_line],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO card_images (card_id, art_crop) VALUES (?1, ?2)",
+                rusqlite::params![id, art],
+            )
+            .unwrap();
+        };
+        add("land", "1", "common", "Land", Some("land"));
+        add("artifact", "2", "mythic", "Artifact", Some("artifact"));
+        add("blank", "3", "mythic", "Legendary Creature — Cat", None);
+        add(
+            "hero",
+            "10",
+            "mythic",
+            "Legendary Creature — Elf",
+            Some("hero"),
+        );
+
+        let today = date::parse_ymd("2026-12-21").unwrap();
+        let featured = |limit| featured(&conn, today, limit).unwrap();
+        let codes =
+            |limit| -> Vec<String> { featured(limit).into_iter().map(|f| f.set.code).collect() };
+        assert_eq!(codes(9), ["old", "new", "soon", "later", "someday"]);
+        assert_eq!(codes(5), ["old", "new", "soon", "later", "someday"]);
+        // The latest is always there.
+        assert_eq!(codes(3), ["new", "soon", "later"]);
+        assert_eq!(codes(1), ["new"]);
+        let two = featured(2);
+        assert_eq!(two[0].art, None);
+        assert_eq!(two[1].art.as_deref(), Some("hero"));
     }
 
     #[test]

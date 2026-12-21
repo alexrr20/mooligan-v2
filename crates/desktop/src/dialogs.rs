@@ -1,5 +1,5 @@
-//! Dialogs: new deck, import (deck or collection), rename/duplicate, and
-//! confirmations. Each form is an entity rendered inside a dialog; it does
+//! Dialogs: new deck, new group, import (deck, collection or group),
+//! rename/duplicate, and confirmations. Each form is an entity rendered inside a dialog; it does
 //! its own (background) work and emits [`FormEvent`] when it's done.
 
 use std::cell::Cell;
@@ -17,7 +17,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use mooligan_core::collection::ImportMode;
-use mooligan_core::decklist::ImportReport;
+use mooligan_core::decklist::{ImportReport, ParsedEntry};
+use mooligan_core::groups::{ImportFrom, Kind};
 
 use crate::ui;
 use crate::user_data::{Revision, UserData, write_in};
@@ -38,6 +39,12 @@ pub enum ImportTarget {
         name: String,
     },
     Collection,
+    /// Add to a group.
+    Group {
+        id: String,
+        name: String,
+        kind: Kind,
+    },
 }
 
 enum Status {
@@ -47,7 +54,7 @@ enum Status {
     Failed(SharedString),
 }
 
-/// Paste a deck list (Arena or MTGO), import it, and show the report.
+/// Paste a card list (Arena or MTGO), import it, and show the report.
 pub struct ImportForm {
     user: UserData,
     target: ImportTarget,
@@ -55,6 +62,8 @@ pub struct ImportForm {
     text: Entity<TextareaState>,
     format: Option<&'static str>,
     mode: ImportMode,
+    /// Where the cards of a group of owned cards come from.
+    from: ImportFrom,
     status: Status,
     created: Option<String>,
 }
@@ -69,13 +78,15 @@ impl ImportForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Deck name (optional)"));
-        let text = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder(
-                    "Paste a deck list, e.g.\n\nDeck\n4 Lightning Bolt (M10) 146\n4 Goblin Guide\n\nSideboard\n2 Smash to Smithereens",
-                )
-                .rows(14)
-        });
+        let example = match target {
+            ImportTarget::NewDeck | ImportTarget::Deck { .. } => {
+                "Paste a deck list, e.g.\n\nDeck\n4 Lightning Bolt (M10) 146\n4 Goblin Guide\n\nSideboard\n2 Smash to Smithereens"
+            }
+            ImportTarget::Collection | ImportTarget::Group { .. } => {
+                "Paste a card list, e.g.\n\n4 Lightning Bolt (M10) 146\n1 Goblin Guide *F*"
+            }
+        };
+        let text = cx.new(|cx| TextareaState::new(window, cx).placeholder(example).rows(14));
         Self {
             user,
             target,
@@ -83,6 +94,7 @@ impl ImportForm {
             text,
             format: None,
             mode: ImportMode::Add,
+            from: ImportFrom::default(),
             status: Status::Editing,
             created: None,
         }
@@ -126,10 +138,11 @@ impl ImportForm {
         let target = self.target.clone();
         let format = self.format;
         let mode = self.mode;
+        let from = self.from;
         self.status = Status::Running;
         let changed = match target {
-            ImportTarget::Collection => Revision::collection_changed,
-            _ => Revision::decks_changed,
+            ImportTarget::Collection | ImportTarget::Group { .. } => Revision::collection_changed,
+            ImportTarget::NewDeck | ImportTarget::Deck { .. } => Revision::decks_changed,
         };
         write_in(
             window,
@@ -144,6 +157,9 @@ impl ImportForm {
                     }
                     ImportTarget::Deck { id, .. } => Ok((None, user.replace_deck(&id, &text)?)),
                     ImportTarget::Collection => Ok((None, user.import_collection(&text, mode)?)),
+                    ImportTarget::Group { id, .. } => {
+                        Ok((None, user.import_group(&id, &text, from)?))
+                    }
                 }
             },
             |this, result, _, cx| {
@@ -207,45 +223,76 @@ impl ImportForm {
                         .into_any_element(),
                 )
             }
-            ImportTarget::Deck { .. } => None,
-            ImportTarget::Collection => {
-                let mode = self.mode;
-                let this = cx.entity().downgrade();
-                Some(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(ui::segmented(
-                            "import-mode",
-                            &["Add to collection", "Replace collection"],
-                            usize::from(mode == ImportMode::Replace),
-                            move |i, _, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.mode = if i == 0 {
-                                        ImportMode::Add
-                                    } else {
-                                        ImportMode::Replace
-                                    };
-                                    cx.notify();
-                                });
-                            },
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(match mode {
-                                    ImportMode::Add => "Quantities are added to what you own.",
-                                    ImportMode::Replace => {
-                                        "Your collection becomes exactly this list."
-                                    }
-                                }),
-                        )
-                        .into_any_element(),
-                )
-            }
+            ImportTarget::Deck { .. }
+            | ImportTarget::Group {
+                kind: Kind::Wanted, ..
+            } => None,
+            ImportTarget::Collection => Some(self.render_choice(
+                "import-mode",
+                [
+                    ("Add to collection", ImportMode::Add),
+                    ("Replace collection", ImportMode::Replace),
+                ],
+                self.mode,
+                match self.mode {
+                    ImportMode::Add => "Quantities are added to what you own.",
+                    ImportMode::Replace => "Your collection becomes exactly this list.",
+                },
+                |this, mode| this.mode = mode,
+                cx,
+            )),
+            ImportTarget::Group {
+                kind: Kind::Owned, ..
+            } => Some(self.render_choice(
+                "import-from",
+                [
+                    ("Cards I have", ImportFrom::Collection),
+                    ("New cards", ImportFrom::New),
+                ],
+                self.from,
+                match self.from {
+                    ImportFrom::Collection => "Takes the copies in your collection.",
+                    ImportFrom::New => "Adds them to your collection too.",
+                },
+                |this, from| this.from = from,
+                cx,
+            )),
         }
+    }
+
+    /// One of two ways to import, and what the one picked does.
+    fn render_choice<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        choices: [(&'static str, T); 2],
+        picked: T,
+        explanation: &'static str,
+        pick: fn(&mut Self, T),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.entity().downgrade();
+        h_flex()
+            .gap_3()
+            .items_center()
+            .child(ui::segmented(
+                id,
+                &choices.map(|(label, _)| label),
+                usize::from(picked == choices[1].1),
+                move |i, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        pick(this, choices[i].1);
+                        cx.notify();
+                    });
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(explanation),
+            )
+            .into_any_element()
     }
 }
 
@@ -254,9 +301,10 @@ impl Render for ImportForm {
         let theme = cx.theme();
         match &self.status {
             Status::Done(report) => {
-                let what = match self.target {
-                    ImportTarget::Collection => "your collection",
-                    _ => "the deck",
+                let what = match &self.target {
+                    ImportTarget::Collection => "your collection".to_string(),
+                    ImportTarget::Group { name, .. } => format!("“{name}”"),
+                    ImportTarget::NewDeck | ImportTarget::Deck { .. } => "the deck".to_string(),
                 };
                 let label = if self.created.is_some() {
                     "Open deck"
@@ -265,7 +313,7 @@ impl Render for ImportForm {
                 };
                 return v_flex()
                     .gap_3()
-                    .child(render_report(report, what, cx))
+                    .child(render_report(report, &what, cx))
                     .child(
                         DialogFooter::new().child(
                             Button::new("import-done").primary().label(label).on_click(
@@ -302,7 +350,7 @@ impl Render for ImportForm {
         let action = match self.target {
             ImportTarget::NewDeck => "Import deck",
             ImportTarget::Deck { .. } => "Replace cards",
-            ImportTarget::Collection => "Import",
+            ImportTarget::Collection | ImportTarget::Group { .. } => "Import",
         };
         let hint = match &self.target {
             ImportTarget::Deck { name, .. } => {
@@ -343,7 +391,8 @@ impl Render for ImportForm {
 /// make it (or made it with another printing).
 pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let problems = report.unresolved.len() + report.errors.len() + report.inexact.len();
+    let problems =
+        report.unresolved.len() + report.errors.len() + report.short.len() + report.inexact.len();
     let headline = format!(
         "Imported {} into {into}.",
         ui::plural(report.cards_added, "card", "cards")
@@ -398,11 +447,30 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
             body = body.child(line(e.line, e.text.clone(), e.message.clone()));
         }
     }
+    if !report.short.is_empty() {
+        body = body.child(
+            ui::section_title(format!("Not enough copies ({})", report.short.len()), cx)
+                .text_color(theme.warning)
+                .pt_2(),
+        );
+        for s in &report.short {
+            let e = &s.line;
+            body = body.child(line(
+                e.entry.line,
+                format!("{} {}{}", e.entry.quantity, e.name, printing(&e.entry)),
+                match (s.added, s.owned) {
+                    (0, 0) => "not in your collection".into(),
+                    (0, _) => "already in the group".into(),
+                    (n, _) => format!("only {n} left to add"),
+                },
+            ));
+        }
+    }
     if !report.inexact.is_empty() {
         body = body.child(
             ui::section_title(
                 format!(
-                    "Printing not found, default used ({})",
+                    "Printing not found, another used ({})",
                     report.inexact.len()
                 ),
                 cx,
@@ -411,15 +479,10 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
             .pt_2(),
         );
         for e in &report.inexact {
-            let asked = match (&e.entry.set_code, &e.entry.collector_number) {
-                (Some(set), Some(n)) => format!(" ({}) {n}", set.to_uppercase()),
-                (Some(set), None) => format!(" ({})", set.to_uppercase()),
-                _ => String::new(),
-            };
             body = body.child(line(
                 e.entry.line,
-                format!("{}{asked}", e.name),
-                "default printing".into(),
+                format!("{}{}", e.name, printing(&e.entry)),
+                "another printing".into(),
             ));
         }
     }
@@ -461,6 +524,16 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
         .into_any_element()
 }
 
+/// The printing a line names, after a space: ` (M10) 146`.
+fn printing(line: &ParsedEntry) -> String {
+    let set = line.set_code.as_ref().map(|s| s.to_uppercase());
+    match (set, &line.collector_number) {
+        (Some(set), Some(n)) => format!(" ({set}) {n}"),
+        (Some(set), None) => format!(" ({set})"),
+        _ => String::new(),
+    }
+}
+
 /// Open the import dialog. `on_event` gets the form's events (e.g. to open
 /// a newly imported deck).
 pub fn open_import(
@@ -474,6 +547,7 @@ pub fn open_import(
         ImportTarget::NewDeck => "Import deck".to_string(),
         ImportTarget::Deck { name, .. } => format!("Replace cards of {name}"),
         ImportTarget::Collection => "Import into collection".to_string(),
+        ImportTarget::Group { name, .. } => format!("Import into {name}"),
     };
     let form = cx.new(|cx| ImportForm::new(user, target, window, cx));
     let sub: Subscription = window_subscribe(&form, window, cx, on_event);
@@ -595,7 +669,7 @@ pub fn open_name_dialog(
     let initial = initial.to_string();
     let form = cx.new(|cx| {
         let name = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Deck name");
+            let mut state = InputState::new(window, cx).placeholder("Name");
             state.set_value(initial, window, cx);
             state
         });
@@ -628,6 +702,123 @@ pub fn open_name_dialog(
             .w(px(420.))
             // Enter submits the form, which closes the dialog. If the dialog
             // closed itself first, the form could be gone by then.
+            .on_ok(|_, _, _| false)
+            .child(form.clone())
+    });
+}
+
+/// Called with the entered name and kind.
+type SubmitGroupFn = dyn Fn(String, Kind, &mut Window, &mut App);
+
+/// A new group: its name, and what its cards are.
+struct GroupForm {
+    name: Entity<InputState>,
+    kind: Kind,
+    submit: Rc<SubmitGroupFn>,
+    _subscription: Subscription,
+}
+
+impl GroupForm {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        window.close_dialog(cx);
+        (self.submit)(name, self.kind, window, cx);
+    }
+}
+
+impl Render for GroupForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let selected = Kind::ALL.iter().position(|k| *k == self.kind).unwrap_or(0);
+        v_flex()
+            .gap_3()
+            .child(Input::new(&self.name))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(ui::segmented(
+                        "group-kind",
+                        &Kind::ALL.map(ui::group_kind),
+                        selected,
+                        move |i, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.kind = Kind::ALL[i];
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(match self.kind {
+                                Kind::Owned => {
+                                    "For binders, boxes or cards to sell. Holds copies from your \
+                                     collection; one you remove there leaves the group too."
+                                }
+                                Kind::Wanted => {
+                                    "For wishlists. Holds any card, and doesn't count toward your \
+                                     collection."
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                DialogFooter::new()
+                    .child(
+                        Button::new("group-form-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("group-form-ok")
+                            .primary()
+                            .label("Create")
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    ),
+            )
+    }
+}
+
+/// Ask for a new group's name and kind, then call `submit` with them.
+pub fn open_new_group(
+    window: &mut Window,
+    cx: &mut App,
+    submit: impl Fn(String, Kind, &mut Window, &mut App) + 'static,
+) {
+    let form = cx.new(|cx| {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. Trade binder"));
+        let subscription = cx.subscribe_in(
+            &name,
+            window,
+            |this: &mut GroupForm, _, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit(window, cx);
+                }
+            },
+        );
+        GroupForm {
+            name,
+            kind: Kind::default(),
+            submit: Rc::new(submit),
+            _subscription: subscription,
+        }
+    });
+    let focus = Cell::new(true);
+    let input = form.read(cx).name.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if focus.replace(false) {
+            input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        dialog
+            .title("New group")
+            .w(px(420.))
+            // As in [`open_name_dialog`].
             .on_ok(|_, _, _| false)
             .child(form.clone())
     });

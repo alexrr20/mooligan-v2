@@ -83,7 +83,7 @@ A change to the protocol that old apps can't follow means raising `PROTOCOL_VERS
 
 Registration is open, so `EMAIL_DAILY_LIMIT` (500) caps the emails sent per day, to anyone. When it's reached, sign-ins wait until it resets, and the log says `the daily limit of … emails is reached`. Raise it if real use gets near it.
 
-Each account can hold 2,000 decks and 200,000 collection entries and deck slots, 400,000 counting emptied ones (`MAX_DECKS` and the others in `crates/protocol`). A device that goes past this keeps its data and says the account is full; removals still sync.
+Each account can hold 2,000 decks and 200,000 collection entries and deck slots, 400,000 counting emptied ones, plus 1,000 groups with as many cards (`MAX_DECKS` and the others in `crates/protocol`). A device that goes past this keeps its data and says the account is full; removals still sync.
 
 ### Backups
 

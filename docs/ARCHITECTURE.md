@@ -72,14 +72,27 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 - Kept series match Scryfall's price fields: USD from TCGplayer, EUR from Cardmarket, TIX from Cardhoarder, retail only, per finish. They are stored compactly (one varint per day, delta-encoded); 90 days for the whole catalog is about 55 MB.
 - The desktop card panel draws the printing's history as an animated line chart with a series picker and hover readout.
 
+### News (read-only, local)
+
+- Source: the RSS or Atom feeds of MTGGoldfish, MTG Salvation, Star City Games and MTG Arena Zone (`crates/core/src/news`). Wizards has no feed, so the app links to its news page. EDHREC has one, but its terms rule out automated requests. The terms of the four sites are still to be reviewed before a public release.
+- Only titles, links and dates are kept, in a JSON file in the cache directory, so the last headlines show offline. A site that can't be reached keeps the stories it had.
+- The desktop app asks for news when its Home tab is looked at, at most once an hour, without an account and without sending anything about the user.
+
+### Home tab
+
+The desktop app opens on it (`crates/desktop/src/home_view.rs`): the latest big set and the next ones (`sets::featured`), the latest decks, the news, friend requests, the collection's totals, and the week's biggest price changes among cards in the collection and in decks (`prices::changes`, as recent as the last `mooligan prices`).
+
 ### User data (synced)
 
-Collections, decks, deck lists, game history, settings. (Friends' collections are cached in the same file but kept apart; see [Social features](#social-features).)
+Collections, groups of cards, decks, deck lists, game history, settings. (Friends' collections are cached in the same file but kept apart; see [Social features](#social-features).)
 
 User data lives in its own SQLite file (`user.sqlite`, next to the catalog by default), not in the catalog. Rebuilding or deleting the catalog never touches it, and sync only has to deal with this file. `db::open_user` opens it and attaches the catalog read-only as schema `catalog`. SQL names every table unqualified, so search and card lookups work on that connection too. The schema and its conventions are documented on `USER_SCHEMA_V1` in `crates/core/src/db.rs`.
 
 - **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe) and printing.
 - **Collection** (`collection_cards`): one row per printing, finish, condition and language.
+- **Groups** (`card_groups`, `group_cards`): the user's own lists of cards, such as binders, a wishlist or cards to sell. A row in one is identified like a collection row and has its own quantity, and a card can be in several groups. A group's kind, picked when it's made, says what its cards are:
+  - `owned`: copies in the collection. A group never holds more of them than the collection does; copies that leave the collection leave its groups (`groups::trim`, called by every collection write). A list imported into one takes copies from the collection and reports what it lacks, or adds new cards to both (`groups::import_text`).
+  - `wanted`: cards to get. They are independent of the collection and don't count in its totals.
 - **Text formats** (`crates/core/src/decklist`): Arena and MTGO deck lists, import and export, with names resolved against the catalog.
 - **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
 
@@ -96,9 +109,9 @@ Works in the core, CLI and desktop app; ready to deploy on Render ([DEPLOYING.md
 
 - **No queue.** The user database keeps a copy of the server's state as last seen, the *base* (`sync_*` tables). What has to be sent is the difference between it and the local tables, so writes need no bookkeeping.
 - **One round:** `POST /v1/sync` sends a batch of changes and a cursor. In one transaction the server applies the batch and returns every row changed since the cursor. Batches have an id and are applied at most once, so a lost answer is simply retried.
-- **Merging:** collection changes are differences that add up. Deck slots and deck fields are last write wins, by order of arrival. A deleted deck stays deleted. This only holds for a user's own data, not for trades (see below).
-- **Identity:** a slot is identified by what it is (printing, finish, condition, language; or deck, board, printing), because two offline devices can each create a row for it. Slot row ids never leave the device.
-- **Accounts:** signing in is optional, and signed out the app makes no account requests. The first sign-in backs up the user database, keeps the decks of both sides, and asks what to do if both have a collection. Signing out keeps all data.
+- **Merging:** collection changes are differences that add up. Decks and groups, and the cards in them, are last write wins, by order of arrival. A deleted deck or group stays deleted. This only holds for a user's own data, not for trades (see below).
+- **Identity:** a slot is identified by what it is (printing, finish, condition, language; or deck, board, printing; in a group, the group too), because two offline devices can each create a row for it. Slot row ids never leave the device.
+- **Accounts:** signing in is optional, and signed out the app makes no account requests. The first sign-in backs up the user database, keeps the decks and groups of both sides, and asks what to do if both have a collection. Signing out keeps all data.
 - **Several programs, one database:** the CLI and the desktop app can share the user database. A sync (all its rounds), signing in, signing out and deleting the account each hold an advisory lock on `<database>.sync-lock` from start to end; whoever finds it taken waits up to 15 seconds, then gives up with "another sync is running" (the desktop app tries again later, off the UI thread). Each round is also tied to the sign-in it began with and refused if that changed.
 - **Server:** no state outside Postgres, rate limits included, so instances can come and go. It knows nothing about cards. Every query is scoped by the user of the session. Accounts have storage limits, and emails a daily cap, as registration is open.
 - **Restores:** the server has an *epoch* that changes when it's restored from a backup. Devices then fetch everything again and resend what the server lost, so a restore neither doubles nor silently drops data.
@@ -113,9 +126,9 @@ Both need an account and build on sync. Friends (step 5) works in the core, CLI 
 - People find each other by a **username** (3 to 20 of `a-z`, `0-9`, `_`, starting with a letter, case-insensitive), never by email. Only someone with a username can send requests. It can be changed, not removed.
 - Friend requests are accepted, declined or cancelled. Asking someone who already asked you makes you friends at once. Removing and declining are idempotent, so retries are harmless.
 - **Blocking** ends the friendship and drops requests both ways. The blocked person isn't told: their new requests look sent to them and never reach you, and unblocking drops them rather than surfacing them.
-- A friend's collection is read-only, and visible only if its owner allows it (*Friends can see my collection*: off by default, one setting for all friends).
+- A friend's collection is read-only, and visible only if its owner allows it (*Share my collection and groups*: off by default, one setting for all friends). Its groups are part of it, wishlists included; decks are never shared.
 - The server enforces who can see what; clients are never trusted to filter. Every read of a friend's collection checks friendship and visibility, and any refusal is the same "not found".
-- A friend's collection is read like a sync without a batch: rows above a cursor, paged, removals as quantity 0. `GET /v1/social` says each shared collection's latest version, so a refresh only downloads collections that changed.
+- A friend's collection is read like a sync without a batch: collection and group rows above a cursor, paged, removals as quantity 0. `GET /v1/social` says each shared collection's latest version, so a refresh only downloads collections that changed.
 - Friends' data is stored locally apart from the user's own (`friend_*` tables in `user.sqlite`), so it never mixes into their collection, works offline, and can be searched with the full syntax. It is deleted when access ends: unfriended, blocked, made private, account deleted, or this device signed out or into another account.
 - The desktop app refreshes friends after every sync, when the Friends tab opens and after each action. The card panel shows which friends have the card.
 - **Locks on the server:** changes between two people take a transaction-level advisory lock per account, in key order, so mutual requests, limits and block-versus-accept can't race; they leave the users' rows alone, so they don't wait for syncs (which now lock the user's row `FOR NO KEY UPDATE`). Account deletion removes friend rows itself, in one fixed order, before the cascade, so two friends deleting at once can't deadlock.
@@ -149,7 +162,7 @@ docs/
 
 1. **Core + CLI.** *Done.* Import Scryfall bulk data into SQLite. Search parser and query engine.
 2. **GPUI shell.** Search box, results grid, card detail view, image cache. *Done.*
-3. **Decks and collection.** Data model, format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
+3. **Decks and collection.** Data model, groups (binders, wishlists), format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
 4. **Accounts and sync.** Optional sign-in, sync server, CLI and desktop support, account deletion and export, recovery from backups: *done*. Deploying on Render: to do (see [DEPLOYING.md](DEPLOYING.md)).
 5. **Friends.** Usernames, friend requests, blocking, collection visibility, read-only copies of friends' collections (core, CLI, desktop): *done*.
 6. **Trades.** Have and want lists, matching with friends, trade proposals.

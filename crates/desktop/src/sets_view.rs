@@ -287,14 +287,19 @@ pub fn type_label(set: &CardSet) -> String {
     label
 }
 
-/// A badge saying how far off the release is, for a dated upcoming set.
+/// How far off the release is, for a dated upcoming set.
+pub fn days_left(set: &CardSet, today: i32) -> Option<String> {
+    match set.release_day()? - today {
+        ..=0 => None,
+        1 => Some("Tomorrow".to_string()),
+        days => Some(format!("In {days} days")),
+    }
+}
+
+/// [`days_left`] as a badge.
 pub fn countdown(set: &CardSet, today: i32, cx: &App) -> Option<impl IntoElement + use<>> {
     let theme = cx.theme();
-    let text = match set.release_day()? - today {
-        ..=0 => return None,
-        1 => "Tomorrow".to_string(),
-        days => format!("In {days} days"),
-    };
+    let text = days_left(set, today)?;
     Some(
         div()
             .flex_none()

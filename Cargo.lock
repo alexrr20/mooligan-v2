@@ -4903,6 +4903,7 @@ dependencies = [
  "keyring",
  "liblzma",
  "mooligan-protocol",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",

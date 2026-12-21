@@ -13,23 +13,26 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, ElementId, Entity, SharedString, TestAppContext,
     VisualTestContext, Window, px, size,
 };
-use mooligan_core::collection::{self, Slot};
+use mooligan_core::collection::{self, ListOptions, Slot};
 use mooligan_core::decks::{self, DeckUpdate};
 use mooligan_core::friends;
+use mooligan_core::groups::{self, Kind};
 use mooligan_core::model::Board;
+use mooligan_core::news::{self, Feed};
 use mooligan_core::sync::account::{self, CollectionChoice};
 use mooligan_core::sync::protocol::validate::normalize_username;
 use mooligan_core::sync::protocol::{
     Account, BlockedPerson, CollectionRow, Device, ErrorBody, ErrorCode, Export, Friend,
-    FriendCollectionPage, FriendCollectionRequest, FriendRequest, Profile, ProfileUpdate,
-    RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse, VerifyResponse,
-    Visibility,
+    FriendCollectionPage, FriendCollectionRequest, FriendRequest, GroupCardRow, GroupRow, Profile,
+    ProfileUpdate, RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse,
+    VerifyResponse, Visibility,
 };
 use mooligan_core::sync::testkit::{self, MemoryServer, card_id};
 use mooligan_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
 use rusqlite::Connection;
 
 use crate::app::{self, MooliganApp, Startup, Tab};
+use crate::card_detail::PANEL_WIDTH;
 use crate::catalog::Catalog;
 use crate::deck_editor::DeckEditor;
 use crate::friends_view::FriendsView;
@@ -68,6 +71,10 @@ struct State {
     devices: Vec<Device>,
     tokens: u32,
     world: World,
+    /// The feed of every news site; without one they can't be reached.
+    news: Option<String>,
+    /// The news sites asked, in order.
+    news_asked: Vec<&'static str>,
 }
 
 /// The friends endpoints' side of the server: everyone else, and how they
@@ -96,6 +103,9 @@ struct Person {
     epoch: String,
     /// Their collection: each entry with the version of its last change.
     collection: Vec<(i64, CollectionRow)>,
+    /// Their groups and what's in them, likewise.
+    groups: Vec<(i64, GroupRow)>,
+    group_cards: Vec<(i64, GroupCardRow)>,
     version: i64,
 }
 
@@ -224,6 +234,8 @@ impl Fake {
             visibility: Visibility::Private,
             epoch: "e1".into(),
             collection: Vec::new(),
+            groups: Vec::new(),
+            group_cards: Vec::new(),
             version: 0,
         });
         id
@@ -261,6 +273,53 @@ impl Fake {
             }
         });
     }
+}
+
+impl Fake {
+    /// They have the group `name` (also its id), with `cards` in it, as in
+    /// [`Self::shares`]; or no longer, without any.
+    fn has_group(&self, username: &str, name: &str, kind: Kind, cards: Option<&[(usize, i64)]>) {
+        self.world(|w| {
+            let person = w.named(username);
+            person.version += 1;
+            person.groups.retain(|(_, g)| g.id != name);
+            person.group_cards.retain(|(_, c)| c.group_id != name);
+            person.groups.push((
+                person.version,
+                GroupRow {
+                    id: name.into(),
+                    name: name.into(),
+                    kind: kind.as_str().into(),
+                    deleted: cards.is_none(),
+                    created_at: 0,
+                    updated_at: 0,
+                },
+            ));
+            for &(i, quantity) in cards.unwrap_or_default() {
+                person.version += 1;
+                person.group_cards.push((
+                    person.version,
+                    GroupCardRow {
+                        group_id: name.into(),
+                        card_id: card_id(i),
+                        finish: "nonfoil".into(),
+                        condition: "nm".into(),
+                        lang: "en".into(),
+                        oracle_id: oracle_of(i),
+                        quantity,
+                        updated_at: 0,
+                    },
+                ));
+            }
+        });
+    }
+}
+
+/// The rows with a version in `page`, in order.
+fn rows_in<T: Clone>(rows: &[(i64, T)], page: &std::ops::RangeInclusive<i64>) -> Vec<T> {
+    let mut rows: Vec<_> = rows.iter().filter(|(v, _)| page.contains(v)).collect();
+    rows.sort_by_key(|(v, _)| *v);
+    rows.into_iter().map(|(_, r)| r.clone()).collect()
 }
 
 fn refused(code: ErrorCode) -> ApiError {
@@ -357,6 +416,8 @@ impl Server for Connected {
             decks: Vec::new(),
             deck_cards: Vec::new(),
             collection: Vec::new(),
+            groups: Vec::new(),
+            group_cards: Vec::new(),
             social: Default::default(),
         })
     }
@@ -466,17 +527,23 @@ impl Server for Connected {
         {
             return Err(refused(ErrorCode::Resync));
         }
-        let mut rows: Vec<&(i64, CollectionRow)> = (person.collection.iter())
-            .filter(|(v, _)| *v > request.cursor)
+        let mut versions: Vec<i64> = (person.collection.iter().map(|r| r.0))
+            .chain(person.groups.iter().map(|r| r.0))
+            .chain(person.group_cards.iter().map(|r| r.0))
+            .filter(|v| *v > request.cursor)
             .collect();
-        rows.sort_by_key(|(v, _)| *v);
-        let more = rows.len() > FRIEND_PAGE;
-        rows.truncate(FRIEND_PAGE);
+        versions.sort_unstable();
+        let more = versions.len() > FRIEND_PAGE;
+        versions.truncate(FRIEND_PAGE);
+        let cursor = versions.last().copied().unwrap_or(request.cursor);
+        let page = request.cursor + 1..=cursor;
         Ok(FriendCollectionPage {
-            cursor: rows.last().map_or(request.cursor, |(v, _)| *v),
+            cursor,
             more,
             epoch: person.epoch.clone(),
-            collection: rows.into_iter().map(|(_, r)| r.clone()).collect(),
+            collection: rows_in(&person.collection, &page),
+            groups: rows_in(&person.groups, &page),
+            group_cards: rows_in(&person.group_cards, &page),
         })
     }
 }
@@ -561,6 +628,8 @@ struct Setup {
     signed_in: bool,
     /// Runs on the database before the app opens it.
     data: Option<fn(&Connection)>,
+    /// Likewise on the catalog.
+    catalog: Option<fn(&Connection)>,
     /// Sets up the server's friends before the app opens.
     world: Option<fn(&Fake)>,
     /// Fetch friends into the database before the app opens: what an earlier
@@ -617,11 +686,24 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
             }
         }),
     };
-    let catalog = Catalog::from_connection(testkit::device());
+    let conn = testkit::device();
+    if let Some(catalog) = setup.catalog {
+        catalog(&conn);
+    }
+    let catalog = Catalog::from_connection(conn);
+    let news = Feed::with_fetch(dir.join("news.json"), {
+        let fake = fake.clone();
+        move |source| {
+            let mut state = fake.state.lock().unwrap();
+            state.news_asked.push(source.name);
+            state.news.clone().ok_or(news::Error::NoStories)
+        }
+    });
     cx.update(|cx| {
         gpui_kit::init(cx);
         image_cache::init(cx);
         user_data::init(cx);
+        app::bind_keys(cx);
         // Dialogs close at once.
         cx.set_reduce_motion(true);
     });
@@ -633,7 +715,14 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
                 ..Startup::default()
             };
             cx.new(|cx| {
-                MooliganApp::new(Ok(catalog), Some(Ok((user, config))), startup, window, cx)
+                MooliganApp::new(
+                    Ok(catalog),
+                    Some(Ok((user, config))),
+                    news,
+                    startup,
+                    window,
+                    cx,
+                )
             })
         })
     });
@@ -811,7 +900,7 @@ impl Ui<'_> {
 
     /// Open the Friends tab with the switcher.
     fn friends_tab(&mut self) {
-        self.click_id(("tabs", 3usize));
+        self.click_id(("tabs", 4usize));
     }
 
     fn friends_view(&mut self) -> Entity<FriendsView> {
@@ -1495,14 +1584,76 @@ fn scrolling_survives_a_remote_change(cx: &mut TestAppContext) {
     assert_eq!(top(&mut ui), (0, px(150.)));
 }
 
-/// The button must not push the search box out of the middle, nor fall off
-/// the window.
+/// The shortcuts work whichever tab is open, whatever has the focus.
+#[gpui_kit::test]
+fn shortcuts_switch_tabs(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let tabs = [
+        ("cmd-1", Tab::Home),
+        ("cmd-2", Tab::Search),
+        ("cmd-3", Tab::Decks),
+        ("cmd-4", Tab::Collection),
+        ("cmd-5", Tab::Friends),
+        ("cmd-6", Tab::Sets),
+    ];
+    let app = ui.app.clone();
+    let mut failed = Vec::new();
+    for (i, _) in tabs.iter().enumerate() {
+        for (key, tab) in tabs {
+            ui.click_id(("tabs", i));
+            ui.press(key);
+            if ui.cx.update(|cx| app.read(cx).tab()) != tab {
+                failed.push((tabs[i].1, key));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Right after launch nothing has been clicked yet.
+#[gpui_kit::test]
+fn shortcuts_work_at_launch(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let app = ui.app.clone();
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Decks);
+    ui.press("cmd-4");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Collection);
+}
+
+/// The box being typed in goes away with the page it was on.
+#[gpui_kit::test]
+fn shortcuts_survive_losing_the_focus(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let app = ui.app.clone();
+    let deck = ui.db(|c| decks::create_deck(c, "Burn", None).unwrap().id);
+    ui.open_deck(&deck);
+    ui.in_editor(|e, window, cx| e.search_box().update(cx, |i, cx| i.focus(window, cx)));
+    ui.click("deck-back");
+    assert!(ui.cx.update(|cx| app.read(cx).editor()).is_none());
+    ui.press("cmd-4");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Collection);
+}
+
+/// They leave the tabs alone while a dialog is open, and work again after.
+#[gpui_kit::test]
+fn shortcuts_wait_for_dialogs(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let app = ui.app.clone();
+    ui.click("account");
+    ui.press("cmd-4");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Decks);
+    ui.press("escape");
+    ui.press("cmd-4");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Collection);
+}
+
+/// The button must stay at the window's right edge, next to the search box.
 #[gpui_kit::test]
 fn the_button_fits_the_smallest_window(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
-    for tab in 0..5usize {
+    for tab in 0..6usize {
         ui.click_id(("tabs", tab));
-        for width in [880., 1280.] {
+        for width in [app::MIN_WINDOW_WIDTH, 1280.] {
             ui.resize(width, 480.);
             let (bounds, first, last) = ui
                 .window
@@ -1510,15 +1661,17 @@ fn the_button_fits_the_smallest_window(cx: &mut TestAppContext) {
                     (
                         window.find("account").bounds(),
                         window.find(("tabs", 0usize)).bounds(),
-                        window.find(("tabs", 4usize)).bounds(),
+                        window.find(("tabs", 5usize)).bounds(),
                     )
                 })
                 .unwrap();
             assert!(bounds.right() <= px(width - 8.), "{bounds:?}");
             assert!(bounds.left() > px(width - 60.), "{bounds:?}");
-            // The switcher stays within its side of the bar.
+            // The switcher stays within its side of the bar. Text is wider
+            // here than in the app's typeface, by this much for all labels.
+            let wider = 33.;
             assert!(
-                last.right() <= first.left() + px(app::TITLE_BAR_SIDE),
+                last.right() <= first.left() + px(app::TITLE_BAR_SIDE + wider),
                 "{first:?} {last:?}"
             );
         }
@@ -1700,7 +1853,7 @@ fn choosing_a_username(cx: &mut TestAppContext) {
     ui.sees_no("Choose a username");
     ui.sees("alex_1");
     assert!(ui.has("friends-visibility"));
-    ui.sees("Your collection is private");
+    ui.sees("Your collection and groups are private");
 
     // And changed later.
     ui.click("friends-change-username");
@@ -1851,6 +2004,8 @@ fn a_shared_collection_is_read_only(cx: &mut TestAppContext) {
     );
     assert!(!ui.has("collection-import"));
     assert!(!ui.has("collection-export"));
+    assert!(!ui.has("collection-new-group"));
+    assert!(!ui.has("friend-collection-group-all"));
     assert!(
         !ui.text().lines().any(|l| l == "+" || l == "−"),
         "no editing"
@@ -1881,6 +2036,57 @@ fn a_shared_collection_is_read_only(cx: &mut TestAppContext) {
     assert_eq!(ui.owners(), [("bob".to_string(), 3)]);
     // Nothing went into my own collection.
     assert_eq!(ui.copies(), 0);
+}
+
+#[gpui_kit::test]
+fn a_friends_groups_are_read_only_too(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.click(&format!("friend-{bob}"));
+    assert!(!ui.has("friend-collection-groups"), "no groups, no strip");
+
+    ui.fake
+        .has_group("bob", "Trades", Kind::Owned, Some(&[(0, 1), (4, 2)]));
+    // A printing he doesn't have.
+    ui.fake
+        .has_group("bob", "Wishlist", Kind::Wanted, Some(&[(5, 1)]));
+    ui.wait(1000.);
+    ui.leave_and_come_back();
+    assert!(ui.has("friend-collection-group-all"));
+    ui.click("friend-collection-group-Trades");
+    ui.sees("bob · Trades");
+    ui.sees("2 cards · 3 copies");
+    assert_eq!(ui.friend_cards().unwrap(), ["Card A", "Card C"]);
+    for id in [
+        "collection-new-group",
+        "collection-group-menu",
+        "collection-import",
+        "collection-export",
+    ] {
+        assert!(!ui.has(id), "{id}");
+    }
+    assert!(
+        !ui.text().lines().any(|l| l == "+" || l.starts_with("of ")),
+        "no editing"
+    );
+    ui.click("friend-collection-group-Wishlist");
+    ui.sees("1 card · 1 copy");
+    assert_eq!(ui.friend_cards().unwrap(), ["Card C"]);
+    // They aren't mine.
+    ui.collection_tab();
+    assert_eq!(ui.groups(), []);
+    ui.friends_tab();
+
+    // Bob deletes the group shown: back to his collection.
+    ui.fake.has_group("bob", "Wishlist", Kind::Wanted, None);
+    ui.wait(1000.);
+    ui.leave_and_come_back();
+    ui.sees("bob's collection");
+    assert_eq!(
+        ui.friend_cards().unwrap(),
+        ["Card A", "Card B", "Card B", "Card C"]
+    );
+    assert!(!ui.has("friend-collection-group-Wishlist"));
+    assert!(ui.has("friend-collection-group-Trades"));
 }
 
 #[gpui_kit::test]
@@ -1984,7 +2190,7 @@ fn a_sign_out_that_fails_is_tried_again(cx: &mut TestAppContext) {
     ui.db(|c| c.pragma_update(None, "query_only", true).unwrap());
     ui.fake
         .set(|s| s.world.refuse = Some(ErrorCode::Unauthorized));
-    ui.click_id(("tabs", 1usize));
+    ui.click_id(("tabs", 2usize));
     ui.friends_tab();
     assert_eq!(ui.fake.take_social(), ["social"]);
     // Still signed in here, and it says what went wrong.
@@ -2078,4 +2284,570 @@ fn a_signed_out_device_stops_asking(cx: &mut TestAppContext) {
     ui.wait(1000.);
     assert_eq!(ui.fake.take(), [""; 0]);
     assert_eq!(ui.fake.take_social(), [""; 0]);
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+
+impl Ui<'_> {
+    /// Open the Collection tab with the switcher.
+    fn collection_tab(&mut self) {
+        self.click_id(("tabs", 3usize));
+    }
+
+    /// What the Collection tab shows: the group, if any, and the cards.
+    fn shown(&mut self) -> (Option<String>, Vec<String>) {
+        self.frame();
+        let app = self.app.clone();
+        self.cx.update(|cx| {
+            let view = app.read(cx).collection();
+            let view = view.read(cx);
+            (view.shown_group(), view.names())
+        })
+    }
+
+    /// The groups in the strip.
+    fn groups(&mut self) -> Vec<(String, u32)> {
+        self.frame();
+        let app = self.app.clone();
+        self.cx
+            .update(|cx| app.read(cx).collection().read(cx).groups())
+    }
+
+    /// The groups the card panel says the printing is in.
+    fn in_groups(&mut self) -> Vec<(String, u32)> {
+        self.frame();
+        let app = self.app.clone();
+        self.cx
+            .update(|cx| app.read(cx).detail().unwrap().read(cx).in_groups())
+    }
+
+    fn group_id(&self, name: &str) -> String {
+        self.db(|c| {
+            let groups = groups::list(c).unwrap();
+            let group = groups.into_iter().find(|g| g.group.name == name);
+            group.unwrap().group.id
+        })
+    }
+
+    fn show_group(&mut self, name: &str) {
+        let id = self.group_id(name);
+        self.click(&format!("collection-group-{id}"));
+    }
+
+    /// The row id of the only pile of a card: in a group, or the collection.
+    fn row(&self, group: Option<&str>, card: usize) -> String {
+        let opts = ListOptions {
+            limit: 100,
+            ..ListOptions::default()
+        };
+        let group = group.map(|g| self.group_id(g));
+        let page = self.db(|c| match &group {
+            Some(id) => groups::cards(c, id, &opts).unwrap(),
+            None => collection::list(c, &opts).unwrap(),
+        });
+        let mut rows = (page.entries.into_iter()).filter(|e| e.card_id == card_id(card));
+        let row = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        row.id
+    }
+
+    /// Fill in the new group dialog.
+    fn name_group(&mut self, name: &str, kind: Kind) {
+        assert!(self.has("group-form-ok"));
+        if kind == Kind::Wanted {
+            self.click_id(("group-kind", 1usize));
+        }
+        self.input(name);
+        self.click("group-form-ok");
+    }
+
+    fn new_group(&mut self, name: &str, kind: Kind) {
+        self.click("collection-new-group");
+        self.name_group(name, kind);
+    }
+
+    /// Import a list into what's shown.
+    fn import(&mut self, list: &str) {
+        self.click("collection-import");
+        self.paste_list(list);
+    }
+
+    /// Fill in the open import dialog, and see it through.
+    fn paste_list(&mut self, list: &str) {
+        self.input(list);
+        self.click("import-run");
+        self.click("import-done");
+    }
+
+    fn filter(&mut self, query: &str) {
+        let app = self.app.clone();
+        let filter = (self.cx).update(|cx| app.read(cx).collection().read(cx).filter_box());
+        (self.window)
+            .update(self.cx, |_, window, cx| {
+                filter.update(cx, |i, cx| {
+                    i.set_value(query.to_string(), window, cx);
+                    i.focus(window, cx);
+                })
+            })
+            .unwrap();
+        self.press("enter");
+    }
+
+    /// Open a menu, and pick the item `nth` of those that can be.
+    fn pick(&mut self, menu: &str, nth: usize) {
+        self.click(menu);
+        for _ in 0..nth {
+            self.press("down");
+        }
+        self.press("enter");
+    }
+}
+
+fn named(groups: &[(&str, u32)]) -> Vec<(String, u32)> {
+    groups.iter().map(|(g, n)| (g.to_string(), *n)).collect()
+}
+
+/// Four of Card A and one of Card B.
+fn some_cards(conn: &Connection) {
+    add_cards(conn, 4);
+    collection::add(conn, &Slot::new(card_id(2)), 1).unwrap();
+}
+
+#[gpui_kit::test]
+fn groups_hold_cards_of_the_collection(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(some_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    ui.new_group("Trade binder", Kind::Owned);
+    assert_eq!(ui.shown(), (Some("Trade binder".into()), vec![]));
+    ui.sees("“Trade binder” is empty");
+    assert!(!ui.has("collection-add-all"), "there's nothing to add");
+
+    // A row's menu puts the whole pile in, and doesn't open the card.
+    ui.click("collection-group-all");
+    assert_eq!(ui.shown().1, ["Card A", "Card B"]);
+    let menu = format!("entry-groups-{}", ui.row(None, 0));
+    ui.pick(&menu, 1);
+    assert_eq!(ui.groups(), named(&[("Trade binder", 4)]));
+    let app = ui.app.clone();
+    assert!(ui.cx.update(|cx| app.read(cx).detail()).is_none());
+
+    // − and + change the group and not the collection, up to what's there.
+    ui.show_group("Trade binder");
+    assert_eq!(
+        ui.shown(),
+        (Some("Trade binder".into()), vec!["Card A".to_string()])
+    );
+    ui.sees("1 card · 4 copies");
+    ui.sees("of 4");
+    let row = ui.row(Some("Trade binder"), 0);
+    ui.click(&format!("entry-inc-{row}"));
+    assert_eq!(ui.groups(), named(&[("Trade binder", 4)]));
+    ui.click(&format!("entry-dec-{row}"));
+    ui.click(&format!("entry-dec-{row}"));
+    ui.click(&format!("entry-inc-{row}"));
+    assert_eq!(ui.groups(), named(&[("Trade binder", 3)]));
+    assert_eq!(ui.copies(), 5);
+
+    // Copies that leave the collection leave the group.
+    ui.click("collection-group-all");
+    let row = ui.row(None, 0);
+    ui.click(&format!("entry-dec-{row}"));
+    ui.click(&format!("entry-dec-{row}"));
+    assert_eq!(ui.groups(), named(&[("Trade binder", 2)]));
+
+    // The menu takes them out again; its last item makes another group.
+    let menu = format!("entry-groups-{row}");
+    ui.pick(&menu, 1);
+    assert_eq!(ui.groups(), named(&[("Trade binder", 0)]));
+    assert_eq!(ui.copies(), 3);
+    ui.pick(&menu, 2);
+    ui.name_group("Selling", Kind::Owned);
+    assert_eq!(ui.groups(), named(&[("Selling", 2), ("Trade binder", 0)]));
+    assert_eq!(ui.shown().0, None);
+}
+
+#[gpui_kit::test]
+fn a_wishlist_doesnt_need_the_cards(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.collection_tab();
+    ui.new_group("Binder", Kind::Owned);
+    ui.new_group("Wishlist", Kind::Wanted);
+    ui.sees("add the cards you're after");
+
+    // The card panel adds a copy; a card that isn't owned can't be in the
+    // binder, so that item is skipped.
+    ui.open_card(&card_id(4));
+    assert_eq!(ui.in_groups(), []);
+    ui.pick("add-to-group", 1);
+    assert_eq!(ui.in_groups(), named(&[("Wishlist", 1)]));
+    assert_eq!(
+        ui.shown(),
+        (Some("Wishlist".into()), vec!["Card C".to_string()])
+    );
+    assert_eq!(ui.copies(), 0);
+    let key = format!("{}-nonfoil-nm-en", ui.group_id("Wishlist"));
+    ui.click(&format!("group-inc-{key}"));
+    assert_eq!(ui.groups(), named(&[("Binder", 0), ("Wishlist", 2)]));
+
+    // Once owned, it can.
+    ui.click("owned-add");
+    ui.pick("add-to-group", 1);
+    assert_eq!(ui.in_groups(), named(&[("Binder", 1), ("Wishlist", 2)]));
+    // Removing the copy leaves the wishlist as it is.
+    ui.click("owned-remove");
+    assert_eq!(ui.in_groups(), named(&[("Wishlist", 2)]));
+}
+
+#[gpui_kit::test]
+fn a_list_is_imported_into_a_group(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(some_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    ui.new_group("Trade binder", Kind::Owned);
+    // The copies there are: four of the six, and no Card C.
+    ui.import("6 Card A\n1 Card C");
+    assert_eq!(ui.groups(), named(&[("Trade binder", 4)]));
+    assert_eq!(ui.copies(), 5);
+
+    // New ones go in both.
+    ui.click("collection-import");
+    ui.click_id(("import-from", 1usize));
+    ui.paste_list("1 Card C");
+    assert_eq!(ui.groups(), named(&[("Trade binder", 5)]));
+    assert_eq!(ui.copies(), 6);
+
+    // A wishlist has no such choice, and leaves the collection alone.
+    ui.new_group("Wishlist", Kind::Wanted);
+    ui.import("3 Card B");
+    assert_eq!(ui.groups(), named(&[("Trade binder", 5), ("Wishlist", 3)]));
+    assert_eq!(ui.copies(), 6);
+}
+
+#[gpui_kit::test]
+fn all_that_matches_goes_in_a_group_at_once(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(some_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    // Into a new group, which doesn't take over from what's listed.
+    ui.filter("\"card a\"");
+    assert_eq!(ui.shown().1, ["Card A"]);
+    ui.click("collection-add-all");
+    ui.press("down");
+    ui.press("enter");
+    ui.name_group("Trade binder", Kind::Owned);
+    assert_eq!(ui.groups(), named(&[("Trade binder", 4)]));
+    assert_eq!(ui.shown(), (None, vec!["Card A".into()]));
+
+    // The rest, without a filter, on top of what's there.
+    ui.filter("");
+    ui.pick("collection-add-all", 1);
+    assert_eq!(ui.groups(), named(&[("Trade binder", 5)]));
+
+    // From a group to another one: it isn't offered itself.
+    ui.new_group("Wishlist", Kind::Wanted);
+    ui.show_group("Trade binder");
+    ui.pick("collection-add-all", 1);
+    assert_eq!(ui.groups(), named(&[("Trade binder", 5), ("Wishlist", 2)]));
+    assert_eq!(ui.copies(), 5);
+
+    // The toolbar fits next to the card panel.
+    ui.resize(app::MIN_WINDOW_WIDTH, 480.);
+    let row = ui.row(Some("Trade binder"), 0);
+    ui.click(&format!("collection-entry-{row}"));
+    let (add_all, prev) = ui
+        .window
+        .update(ui.cx, |_, window, _| {
+            (
+                window.find("collection-add-all").bounds(),
+                window.find("collection-prev").bounds(),
+            )
+        })
+        .unwrap();
+    assert!(add_all.right() < prev.left(), "{add_all:?} {prev:?}");
+}
+
+#[gpui_kit::test]
+fn a_group_is_renamed_and_deleted(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| {
+                some_cards(conn);
+                let group = groups::create(conn, "Selling", Kind::Owned).unwrap();
+                groups::add(conn, &group.id, &Slot::new(card_id(0)), 2).unwrap();
+            }),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    ui.show_group("Selling");
+    ui.pick("collection-group-menu", 1);
+    assert!(ui.has("name-form-ok"));
+    ui.input(" soon");
+    ui.press("enter");
+    assert_eq!(ui.shown().0.unwrap(), "Selling soon");
+
+    // A filter that can't be read doesn't keep another group's cards shown.
+    let app = ui.app.clone();
+    let filter = (ui.cx).update(|cx| app.read(cx).collection().read(cx).filter_box());
+    (ui.window)
+        .update(ui.cx, |_, window, cx| {
+            filter.update(cx, |i, cx| i.focus(window, cx))
+        })
+        .unwrap();
+    ui.input("nope:");
+    ui.press("enter");
+    ui.click("collection-group-all");
+    assert_eq!(ui.shown().1, ["Card A", "Card B"]);
+    ui.show_group("Selling soon");
+
+    ui.pick("collection-group-menu", 2);
+    ui.press("enter");
+    assert_eq!(ui.groups(), []);
+    assert_eq!(ui.shown().0, None);
+    assert_eq!(ui.shown().1, ["Card A", "Card B"]);
+    assert_eq!(ui.copies(), 5);
+}
+
+#[gpui_kit::test]
+fn groups_come_and_go_with_other_devices(cx: &mut TestAppContext) {
+    let mut ui = signed_in(cx);
+    ui.collection_tab();
+    ui.new_group("Binder", Kind::Owned);
+    ui.wait(4.);
+    assert_eq!(ui.fake.take(), ["sync"]);
+
+    let other = Other::new(&ui.fake);
+    let id = ui.group_id("Binder");
+    other.edit(|c| {
+        add_cards(c, 2);
+        groups::add(c, &id, &Slot::new(card_id(0)), 2).unwrap();
+    });
+    ui.wait(1000.);
+    ui.leave_and_come_back();
+    assert_eq!(
+        ui.shown(),
+        (Some("Binder".into()), vec!["Card A".to_string()])
+    );
+
+    // Deleted there while it's shown here: back to the collection.
+    other.edit(|c| groups::delete(c, &id).unwrap());
+    ui.wait(1000.);
+    ui.leave_and_come_back();
+    assert_eq!(ui.shown(), (None, vec!["Card A".to_string()]));
+    assert_eq!(ui.groups(), []);
+}
+
+// ---------------------------------------------------------------------------
+// Home
+
+const NEWS: &str = "<rss><channel><item><title>Set revealed</title>
+    <link>https://news.invalid/set</link>
+    <pubDate>Mon, 21 Dec 2026 12:00:00 GMT</pubDate>
+    <category>Magic: The Gathering</category></item></channel></rss>";
+
+fn upcoming_set(conn: &Connection) {
+    conn.execute(
+        "INSERT INTO sets (code, name, set_type, released_at)
+         VALUES ('soon', 'Soon', 'expansion', '2999-01-01')",
+        [],
+    )
+    .unwrap();
+}
+
+impl Ui<'_> {
+    fn home_tab(&mut self) {
+        self.click_id(("tabs", 0usize));
+    }
+
+    fn tab(&mut self) -> Tab {
+        let app = self.app.clone();
+        self.cx.update(|cx| app.read(cx).tab())
+    }
+}
+
+#[gpui_kit::test]
+fn home_opens_what_it_shows(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(upcoming_set),
+            data: Some(two_cards),
+            ..Setup::default()
+        },
+    );
+    ui.home_tab();
+    ui.sees("No decks yet.");
+    let decks: Vec<String> = ui.db(|c| {
+        (0..9)
+            .map(|i| {
+                decks::create_deck(c, &format!("Deck {i}"), None)
+                    .unwrap()
+                    .id
+            })
+            .collect()
+    });
+    // Shows up without leaving the page.
+    ui.edit(|_| ());
+    ui.frame();
+    assert!(ui.has(&format!("home-deck-{}", decks[8])));
+    assert!(!ui.has(&format!("home-deck-{}", decks[0])));
+    ui.click(&format!("home-deck-{}", decks[8]));
+    assert_eq!(ui.tab(), Tab::Decks);
+    assert_eq!(ui.deck(), Some(("Deck 8".into(), 0)));
+
+    // To the list, not the deck that was open.
+    ui.home_tab();
+    ui.click("home-decks");
+    assert_eq!(ui.tab(), Tab::Decks);
+    assert!(!ui.has("deck-back"));
+
+    ui.home_tab();
+    ui.click("home-set-soon");
+    assert_eq!(ui.tab(), Tab::Sets);
+    ui.click("set-back");
+    assert!(!ui.has("set-back"));
+
+    ui.home_tab();
+    ui.click("home-collection");
+    assert_eq!(ui.tab(), Tab::Collection);
+}
+
+/// Canceling leaves everything as it was.
+#[gpui_kit::test]
+fn a_new_deck_from_home(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.home_tab();
+    ui.click("home-new-deck");
+    ui.press("escape");
+    ui.wait(1.);
+    assert_eq!(ui.tab(), Tab::Home);
+    ui.click("home-new-deck");
+    ui.input("Burn");
+    ui.press("enter");
+    ui.wait(1.);
+    assert_eq!(ui.tab(), Tab::Decks);
+    assert_eq!(ui.deck(), Some(("Burn".into(), 0)));
+}
+
+#[gpui_kit::test]
+fn home_asks_for_news_when_looked_at(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let asked = |ui: &mut Ui| {
+        let mut asked = Vec::new();
+        ui.fake.set(|s| asked = std::mem::take(&mut s.news_asked));
+        asked.sort();
+        asked
+    };
+    let mut everyone: Vec<_> = news::SOURCES.iter().map(|s| s.name).collect();
+    everyone.sort();
+
+    assert_eq!(asked(&mut ui), [""; 0]);
+    ui.home_tab();
+    assert_eq!(asked(&mut ui), everyone);
+    ui.sees("Couldn't get the news.");
+    // Not again right away, unless told to.
+    ui.leave_and_come_back();
+    assert_eq!(asked(&mut ui), [""; 0]);
+    ui.fake.set(|s| s.news = Some(NEWS.into()));
+    ui.click("home-refresh-news");
+    assert_eq!(asked(&mut ui), everyone);
+    ui.sees_no("Couldn't get the news.");
+    ui.click_id(("home-story", 0usize));
+    assert_eq!(
+        ui.cx.opened_url().as_deref(),
+        Some("https://news.invalid/set")
+    );
+
+    // What was there stays when a check fails.
+    ui.fake.set(|s| s.news = None);
+    ui.click("home-refresh-news");
+    ui.sees("Couldn't check for news");
+    assert!(
+        ui.window
+            .update(ui.cx, |_, window, _| {
+                window.try_find(("home-story", 0usize)).is_some()
+            })
+            .unwrap()
+    );
+    asked(&mut ui);
+    ui.click_id(("tabs", 1usize));
+    ui.home_tab();
+    ui.leave_and_come_back();
+    assert_eq!(asked(&mut ui), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn home_shows_friend_requests(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            signed_in: true,
+            world: Some(|fake| {
+                let bob = fake.person("bob");
+                fake.world(|w| w.incoming.push(bob));
+            }),
+            ..Setup::default()
+        },
+    );
+    ui.home_tab();
+    ui.click("home-friend-requests");
+    assert_eq!(ui.tab(), Tab::Friends);
+}
+
+/// Nothing sticks out, however narrow the page.
+#[gpui_kit::test]
+fn home_fits_the_window(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(upcoming_set),
+            data: Some(two_cards),
+            ..Setup::default()
+        },
+    );
+    ui.fake.set(|s| s.news = Some(NEWS.into()));
+    let deck = ui.db(|c| decks::create_deck(c, "Burn", None).unwrap().id);
+    ui.home_tab();
+    for card in [false, true] {
+        if card {
+            ui.open_card(&card_id(0));
+        }
+        for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+            ui.resize(width, 900.);
+            let page = if card { width - PANEL_WIDTH } else { width };
+            for id in [
+                "home-set-soon",
+                &format!("home-deck-{deck}"),
+                "home-collection",
+            ] {
+                let id = SharedString::from(id.to_string());
+                let bounds = ui
+                    .window
+                    .update(ui.cx, |_, window, _| window.find(id.clone()).bounds())
+                    .unwrap();
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(page),
+                    "{id} at {width}: {bounds:?}"
+                );
+            }
+        }
+    }
 }

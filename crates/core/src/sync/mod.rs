@@ -1,4 +1,4 @@
-//! Sync of decks and the collection with the user's account.
+//! Sync of decks, the collection and its groups with the user's account.
 //!
 //! Signing in is optional; nothing here runs or touches the network until
 //! the user does. See docs/ARCHITECTURE.md for the design and
@@ -102,6 +102,7 @@ impl<T: Db> Db for Arc<T> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub decks_changed: bool,
+    /// The collection or its groups.
     pub collection_changed: bool,
     /// Changes sent.
     pub sent: usize,

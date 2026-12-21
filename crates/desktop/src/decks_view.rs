@@ -21,7 +21,7 @@ use crate::user_data::{Revision, UserData, run, run_in};
 
 const TILE_WIDTH: f32 = 260.;
 /// Scryfall art crops are about 626×457.
-const ART_ASPECT: f32 = 457. / 626.;
+pub const ART_ASPECT: f32 = 457. / 626.;
 
 pub enum DecksEvent {
     Open(String),
@@ -91,7 +91,7 @@ impl DecksView {
         ));
     }
 
-    fn new_deck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_deck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let user = self.user.clone();
         let this = cx.entity().downgrade();
         dialogs::open_name_dialog(
@@ -215,27 +215,8 @@ impl DecksView {
         let width = px(TILE_WIDTH);
         let art_height = width * ART_ASPECT;
         let id = deck.deck.id.clone();
-        let image = deck.cover_image.as_deref().map(|url| {
-            let key = ImageKey::new(&art_key(url), 0, ImageSize::ArtCrop);
-            self.images.update(cx, |store, _| store.request(&key, url))
-        });
+        let cover = cover(deck, &self.images, &self.decoded, cx);
         let theme = cx.theme();
-        let picture = match image {
-            Some(ImageState::Ready(path)) => Some(
-                img(path)
-                    .image_cache(&self.decoded)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .rounded_t(theme.radius_lg),
-            ),
-            _ => None,
-        };
-        let format = ui::format_name(deck.deck.format.as_deref());
-        let mut counts = ui::plural(deck.main_count, "card", "cards");
-        if deck.sideboard_count > 0 {
-            counts.push_str(&format!(" · {} side", deck.sideboard_count));
-        }
         let open =
             |id: String| cx.listener(move |_, _, _, cx| cx.emit(DecksEvent::Open(id.clone())));
         let menu_deck = deck.clone();
@@ -252,39 +233,11 @@ impl DecksView {
             .child(
                 div()
                     .id(ElementId::Name(format!("deck-art-{id}").into()))
-                    .relative()
                     .w(width)
                     .h(art_height)
-                    .bg(theme.muted)
                     .cursor_pointer()
                     .on_click(open(id.clone()))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.muted_foreground)
-                            .text_sm()
-                            .child(if deck.cover_image.is_some() {
-                                ""
-                            } else {
-                                "Empty deck"
-                            }),
-                    )
-                    .children(picture)
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_2()
-                            .left_2()
-                            .px_1()
-                            .py(px(3.))
-                            .rounded_full()
-                            .bg(gpui_kit::black().opacity(0.45))
-                            .child(mana::color_pips(deck.color_identity, 15.)),
-                    ),
+                    .child(cover),
             )
             .child(
                 h_flex()
@@ -311,7 +264,7 @@ impl DecksView {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
-                                    .child(format!("{format} · {counts}")),
+                                    .child(facts(deck)),
                             ),
                     )
                     .child(
@@ -346,6 +299,77 @@ impl DecksView {
             )
             .into_any_element()
     }
+}
+
+/// A deck's format and size, on one line.
+pub fn facts(deck: &DeckSummary) -> String {
+    let format = ui::format_name(deck.deck.format.as_deref());
+    let mut facts = format!(
+        "{format} · {}",
+        ui::plural(deck.main_count, "card", "cards")
+    );
+    if deck.sideboard_count > 0 {
+        facts.push_str(&format!(" · {} side", deck.sideboard_count));
+    }
+    facts
+}
+
+/// The top of a deck's tile: its art and colors. Fills its container, which
+/// should have the proportions [`ART_ASPECT`].
+pub fn cover(
+    deck: &DeckSummary,
+    images: &Entity<ImageStore>,
+    decoded: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    let image = deck.cover_image.as_deref().map(|url| {
+        let key = ImageKey::new(&art_key(url), 0, ImageSize::ArtCrop);
+        images.update(cx, |store, _| store.request(&key, url))
+    });
+    let theme = cx.theme();
+    let picture = match image {
+        Some(ImageState::Ready(path)) => Some(
+            img(path)
+                .image_cache(decoded)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .rounded_t(theme.radius_lg),
+        ),
+        _ => None,
+    };
+    div()
+        .relative()
+        .size_full()
+        .rounded_t(theme.radius_lg)
+        .bg(theme.muted)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.muted_foreground)
+                .text_sm()
+                .child(if deck.cover_image.is_some() {
+                    ""
+                } else {
+                    "Empty deck"
+                }),
+        )
+        .children(picture)
+        .child(
+            div()
+                .absolute()
+                .bottom_2()
+                .left_2()
+                .px_1()
+                .py(px(3.))
+                .rounded_full()
+                .bg(gpui_kit::black().opacity(0.45))
+                .child(mana::color_pips(deck.color_identity, 15.)),
+        )
 }
 
 /// Run a write in the background, then refresh deck views or say why it
