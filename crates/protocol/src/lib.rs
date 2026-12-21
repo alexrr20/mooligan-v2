@@ -45,6 +45,8 @@
 //! - A slot reaching 0 is still reported, with quantity 0. One that was
 //!   never there stays absent: setting it to 0, or removing copies of it,
 //!   changes nothing.
+//! - Groups and the cards in them follow the rules of decks and their cards.
+//!   What a group's cards may be, given the collection, is up to the clients.
 //! - Restoring the server from a backup changes the epoch. A request with
 //!   another epoch, or a cursor past the account's last version, is refused
 //!   with [`ErrorCode::Resync`]; the latter also changes the epoch of the
@@ -68,16 +70,18 @@
 //!   ([`ErrorCode::Blocked`]).
 //! - **Collections** are private by default. With
 //!   [`Visibility::Friends`], every friend can read yours, never change it.
+//!   Its groups go with it, whatever they hold: there's no setting of theirs.
 //!   The server checks friendship and visibility on every read; a collection
 //!   you may not read is [`ErrorCode::NotFound`], whatever the reason, and a
 //!   client then deletes its copy.
 //! - A friend's collection is read like a sync with no batch: rows with a
 //!   version above the cursor, in version order and pages, removed entries
-//!   as quantity 0. [`SharedCollection`] in [`Social`] tells whether there's
+//!   as quantity 0, and groups and their cards likewise. Cards may come before
+//!   the group they're in. [`SharedCollection`] in [`Social`] tells whether there's
 //!   anything new. The epoch is the friend's; a stale one, or a cursor past
 //!   the friend's last version, is refused with [`ErrorCode::Resync`] (the
 //!   friend's epoch isn't changed). Reading from cursor 0 returns the whole
-//!   collection: a client replaces its copy with it.
+//!   collection: a client replaces its copy with it. Decks are never shared.
 //! - Deleting an account removes its friendships, requests and blocks.
 
 pub mod validate;
@@ -85,13 +89,15 @@ pub mod validate;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Raised when old clients or servers can no longer understand new ones.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// - 2: groups. A server that ignored them would look like it had them.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Request header with the client's [`PROTOCOL_VERSION`].
 pub const VERSION_HEADER: &str = "x-mooligan-protocol";
 
 /// Most copies in one slot.
 pub const MAX_QUANTITY: i64 = 1_000_000;
-/// Most changes in one [`Batch`], counting decks, deck cards and collection.
+/// Most changes in one [`Batch`], of every kind together.
 pub const MAX_BATCH_CHANGES: usize = 2_000;
 /// Most rows in one [`SyncResponse`], likewise.
 pub const MAX_PAGE_ROWS: usize = 5_000;
@@ -101,6 +107,8 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DECK_NAME: usize = 500;
 /// In characters.
 pub const MAX_DECK_DESCRIPTION: usize = 20_000;
+/// In characters.
+pub const MAX_GROUP_NAME: usize = 100;
 /// In characters.
 pub const MAX_DEVICE_NAME: usize = 100;
 /// Storage per account. A batch that would grow the account past one of
@@ -123,6 +131,14 @@ pub const MAX_COLLECTION_ENTRIES: i64 = 200_000;
 /// Collection entries, emptied ones included, which the server keeps for
 /// the same reason.
 pub const MAX_COLLECTION_RECORDS: i64 = 400_000;
+/// Groups not deleted.
+pub const MAX_GROUPS: i64 = 1_000;
+/// Groups ever made, deleted ones included, as for decks.
+pub const MAX_GROUP_RECORDS: i64 = 10_000;
+/// Entries with cards in them, over all the groups.
+pub const MAX_GROUP_CARDS: i64 = 200_000;
+/// Entries over all the groups, emptied ones included, as for decks.
+pub const MAX_GROUP_CARD_RECORDS: i64 = 400_000;
 /// Digits in a sign-in code.
 pub const CODE_LENGTH: usize = 6;
 /// Usernames are 3 to 20 of `a-z`, `0-9` and `_`, starting with a letter,
@@ -145,6 +161,8 @@ pub const BOARDS: &[&str] = &["commander", "companion", "main", "side", "maybe"]
 pub const FINISHES: &[&str] = &["nonfoil", "foil", "etched"];
 /// `collection_cards.condition` keys.
 pub const CONDITIONS: &[&str] = &["nm", "lp", "mp", "hp", "dmg"];
+/// `card_groups.kind` keys.
+pub const GROUP_KINDS: &[&str] = &["owned", "wanted"];
 
 // ---------------------------------------------------------------------------
 // Accounts
@@ -285,18 +303,25 @@ pub struct Batch {
     pub changes: Changes,
 }
 
-/// Each deck and slot appears at most once. The server applies decks first.
+/// Each deck, group and slot appears at most once. The server applies decks
+/// before their cards, and groups before theirs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Changes {
     pub decks: Vec<DeckChange>,
     pub deck_cards: Vec<DeckCardChange>,
     pub collection: Vec<CollectionChange>,
+    pub groups: Vec<GroupChange>,
+    pub group_cards: Vec<GroupCardChange>,
 }
 
 impl Changes {
     pub fn len(&self) -> usize {
-        self.decks.len() + self.deck_cards.len() + self.collection.len()
+        self.decks.len()
+            + self.deck_cards.len()
+            + self.collection.len()
+            + self.groups.len()
+            + self.group_cards.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -352,6 +377,34 @@ pub struct CollectionChange {
     pub delta: i64,
 }
 
+/// A new, renamed or deleted group of cards. A new one (an id the server
+/// hasn't seen) has a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupChange {
+    pub id: String,
+    /// Absent if unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// One of [`GROUP_KINDS`]. Only used for a new group: it never changes.
+    pub kind: String,
+    #[serde(default)]
+    pub deleted: bool,
+    /// Unix ms, by the client's clock. Only used for a new group.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCardChange {
+    pub group_id: String,
+    pub card_id: String,
+    pub finish: String,
+    pub condition: String,
+    pub lang: String,
+    pub oracle_id: String,
+    /// The new quantity; 0 removes the entry.
+    pub quantity: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncResponse {
     /// Version of the last row returned, or the request's if there's none.
@@ -365,6 +418,19 @@ pub struct SyncResponse {
     pub decks: Vec<DeckRow>,
     pub deck_cards: Vec<DeckCardRow>,
     pub collection: Vec<CollectionRow>,
+    pub groups: Vec<GroupRow>,
+    pub group_cards: Vec<GroupCardRow>,
+}
+
+impl SyncResponse {
+    /// How many rows it has, of every kind together.
+    pub fn rows(&self) -> usize {
+        self.decks.len()
+            + self.deck_cards.len()
+            + self.collection.len()
+            + self.groups.len()
+            + self.group_cards.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,10 +469,35 @@ pub struct CollectionRow {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub deleted: bool,
+    /// Unix ms.
+    pub created_at: i64,
+    /// Unix ms, by the server's clock.
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCardRow {
+    pub group_id: String,
+    pub card_id: String,
+    pub finish: String,
+    pub condition: String,
+    pub lang: String,
+    pub oracle_id: String,
+    pub quantity: i64,
+    /// Unix ms, by the server's clock.
+    pub updated_at: i64,
+}
+
 // ---------------------------------------------------------------------------
 // Friends
 
-/// Who may read a collection.
+/// Who may read a collection and its groups.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
@@ -466,7 +557,7 @@ pub struct Friend {
 /// date without reading it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedCollection {
-    /// The version of its last change; 0 if it never had one. A copy read up
+    /// The version of its last change, or its groups'; 0 if it never had one. A copy read up
     /// to this cursor, in this epoch, is current.
     pub version: i64,
     /// The friend's epoch, as [`FriendCollectionPage::epoch`].
@@ -536,13 +627,18 @@ pub struct FriendCollectionPage {
     pub epoch: String,
     /// Entries that changed, in version order; quantity 0 for removed ones.
     pub collection: Vec<CollectionRow>,
+    /// Groups that changed, those deleted included.
+    pub groups: Vec<GroupRow>,
+    /// Entries of groups that changed, as `collection`'s.
+    pub group_cards: Vec<GroupCardRow>,
 }
 
 // ---------------------------------------------------------------------------
 // Export
 
-/// What `GET /v1/export` returns: the account, its devices, and its decks and
-/// collection as they are now (without deleted decks or empty slots).
+/// What `GET /v1/export` returns: the account, its devices, and its decks,
+/// collection and groups as they are now (without deleted decks and groups or
+/// empty slots).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Export {
     pub account: Account,
@@ -552,6 +648,10 @@ pub struct Export {
     pub decks: Vec<DeckRow>,
     pub deck_cards: Vec<DeckCardRow>,
     pub collection: Vec<CollectionRow>,
+    #[serde(default)]
+    pub groups: Vec<GroupRow>,
+    #[serde(default)]
+    pub group_cards: Vec<GroupCardRow>,
     /// Profile, friends, requests and blocks. Friends' `collection` is
     /// always `None` here.
     #[serde(default)]

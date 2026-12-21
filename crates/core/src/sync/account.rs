@@ -46,7 +46,8 @@ pub struct Identity {
 }
 
 /// What to do with this device's collection when the account has one too.
-/// Decks are always kept from both sides.
+/// Decks and groups are always kept from both sides, though groups of owned
+/// cards only keep what's then in the collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionChoice {
     /// Add the quantities up. Doubles a collection that's on both sides.
@@ -114,7 +115,7 @@ fn resumes(conn: &Connection, account_id: &str) -> rusqlite::Result<bool> {
 /// Returns the link made, as it was when made: another process may change
 /// it right after.
 ///
-/// A database with decks or cards is first copied next to itself
+/// A database with decks, cards or groups is first copied next to itself
 /// (`user-before-sign-in-<time>.sqlite`), unless it resumes; the copy's path
 /// is in the result. `choice` only matters if [`needs_choice`] said so.
 pub fn link(
@@ -166,6 +167,8 @@ fn replace_link(
          DELETE FROM sync_decks;
          DELETE FROM sync_deck_cards;
          DELETE FROM sync_collection;
+         DELETE FROM sync_groups;
+         DELETE FROM sync_group_cards;
          DELETE FROM sync_state;",
     )?;
     friends::delete_all(tx)?;
@@ -184,7 +187,7 @@ fn replace_link(
     Ok(())
 }
 
-/// Sign out. Decks and collection stay, and so does what was synced, so
+/// Sign out. Decks, collection and groups stay, and so does what was synced, so
 /// signing back into the same account carries on. Friends' data goes: it may
 /// only be read while signed in. The caller drops the token.
 ///
@@ -223,7 +226,8 @@ fn back_up(conn: &Connection) -> Result<Option<PathBuf>, Error> {
     };
     let has_data: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM decks WHERE deleted_at IS NULL)
-             OR EXISTS (SELECT 1 FROM collection_cards WHERE deleted_at IS NULL)",
+             OR EXISTS (SELECT 1 FROM collection_cards WHERE deleted_at IS NULL)
+             OR EXISTS (SELECT 1 FROM card_groups WHERE deleted_at IS NULL)",
         [],
         |r| r.get(0),
     )?;

@@ -3,7 +3,8 @@
 //!
 //! Stored in the user database ([`crate::db::open_user`]); every function
 //! takes a user connection. Writes follow the sync conventions documented
-//! on the user schema in [`crate::db`].
+//! on the user schema in [`crate::db`], and take copies that are gone out of
+//! the groups they were in ([`crate::groups`]).
 //!
 //! Writes run in a transaction of their own (`unchecked_transaction`), so
 //! they must not be called while the connection is already inside one.
@@ -17,10 +18,10 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
-use crate::decklist::{self, ExportEntry, Exported, ImportReport, Style};
-use crate::ids;
+use crate::decklist::{self, ExportEntry, Exported, ImportReport, Resolved, Style};
 use crate::model::{Board, CardSummary, Condition, Finish};
 use crate::search;
+use crate::{groups, ids};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -82,6 +83,16 @@ pub struct CollectionEntry {
 }
 
 impl CollectionEntry {
+    /// The pile it is, with its language spelled out.
+    pub fn slot(&self) -> Slot {
+        Slot {
+            card_id: self.card_id.clone(),
+            finish: self.finish,
+            condition: self.condition,
+            lang: Some(self.lang.clone()),
+        }
+    }
+
     /// Price of one copy in USD for its finish (foil/etched use
     /// `usd_foil`), if known.
     pub fn unit_usd(&self) -> Option<f64> {
@@ -109,6 +120,7 @@ pub fn add(conn: &Connection, slot: &Slot, delta: i32) -> Result<u32, Error> {
         check_finish(&tx, &key)?;
     }
     set_slot(&tx, &key, quantity)?;
+    groups::trim(&tx, Some(&key.card_id))?;
     tx.commit()?;
     Ok(quantity)
 }
@@ -121,6 +133,7 @@ pub fn set_quantity(conn: &Connection, slot: &Slot, quantity: u32) -> Result<(),
         check_finish(&tx, &key)?;
     }
     set_slot(&tx, &key, quantity)?;
+    groups::trim(&tx, Some(&key.card_id))?;
     tx.commit()?;
     Ok(())
 }
@@ -130,7 +143,7 @@ pub fn set_quantity(conn: &Connection, slot: &Slot, quantity: u32) -> Result<(),
 ///
 /// The entry's row is changed in place unless the new slot already has a
 /// row: then that row (revived if it was deleted) takes the copies and the
-/// entry's row is soft-deleted.
+/// entry's row is soft-deleted. Copies in groups of owned cards stay in them.
 pub fn update_entry(conn: &Connection, entry_id: &str, slot: &Slot) -> Result<(), Error> {
     let tx = conn.unchecked_transaction()?;
     let (current, quantity): ([String; 4], u32) = tx
@@ -182,6 +195,7 @@ pub fn update_entry(conn: &Connection, entry_id: &str, slot: &Slot) -> Result<()
             ])?;
         }
     }
+    groups::follow(&tx, current.each_ref().map(String::as_str), &target)?;
     tx.commit()?;
     Ok(())
 }
@@ -240,8 +254,8 @@ pub fn list(conn: &Connection, opts: &ListOptions) -> Result<CollectionPage, Err
 }
 
 /// Where entries are read from: the user's collection, or another table
-/// laid out like it (a friend's, see [`crate::friends`]), listed and totalled
-/// the same way.
+/// laid out like it (a friend's, see [`crate::friends`], or a group's, see
+/// [`crate::groups`]), listed, totalled and exported the same way.
 pub(crate) struct Source {
     /// A table or subquery aliased `cc`, with the columns [`ENTRY_COLUMNS`]
     /// reads.
@@ -254,7 +268,7 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn own() -> Source {
+    pub fn own() -> Source {
         Source {
             table: "collection_cards cc",
             scope: |_| "cc.deleted_at IS NULL".to_string(),
@@ -383,6 +397,36 @@ pub fn owned_counts(conn: &Connection, oracle_ids: &[&str]) -> Result<HashMap<St
     Ok(counts)
 }
 
+/// Copies in the collection of each pile of these printings. The languages of
+/// the slots are spelled out, as [`CollectionEntry::slot`]'s.
+pub fn quantities(conn: &Connection, card_ids: &[&str]) -> Result<HashMap<Slot, u32>, Error> {
+    // One bound JSON array rather than a variable number of placeholders.
+    let ids = serde_json::Value::from(card_ids.to_vec()).to_string();
+    let mut found = HashMap::new();
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT cc.card_id, cc.finish, cc.condition, cc.lang, cc.quantity
+         FROM collection_cards cc
+         WHERE cc.card_id IN (SELECT value FROM json_each(?1)) AND cc.deleted_at IS NULL AND {}",
+        known_keys()
+    ))?;
+    let mut rows = stmt.query([ids])?;
+    while let Some(r) = rows.next()? {
+        found.insert(slot_columns(r)?, r.get(4)?);
+    }
+    Ok(found)
+}
+
+/// The slot in a row's first four columns: printing, finish, condition and
+/// language.
+pub(crate) fn slot_columns(r: &Row) -> rusqlite::Result<Slot> {
+    Ok(Slot {
+        card_id: r.get(0)?,
+        finish: Finish::from_key(&r.get::<_, String>(1)?).unwrap_or_default(),
+        condition: Condition::from_key(&r.get::<_, String>(2)?).unwrap_or_default(),
+        lang: Some(r.get(3)?),
+    })
+}
+
 /// Every entry of an Oracle card, for a card detail view: newest printing
 /// first, then by finish, condition and language.
 pub fn entries_for_card(conn: &Connection, oracle_id: &str) -> Result<Vec<CollectionEntry>, Error> {
@@ -419,21 +463,7 @@ pub fn import_text(conn: &Connection, text: &str, mode: ImportMode) -> Result<Im
     let resolved = decklist::resolve(conn, &list)?;
 
     let tx = conn.unchecked_transaction()?;
-    // One slot per printing and finish, quantities summed, in list order.
-    let mut slots: Vec<(SlotKey, u32)> = Vec::new();
-    let mut index: HashMap<(String, Finish), usize> = HashMap::new();
-    for e in resolved.entries.iter().filter(|e| e.entry.quantity > 0) {
-        let finish = e.entry.finish.unwrap_or_default();
-        match index.get(&(e.card_id.clone(), finish)) {
-            Some(&i) => slots[i].1 = slots[i].1.saturating_add(e.entry.quantity),
-            None => {
-                let mut slot = Slot::new(e.card_id.clone());
-                slot.finish = finish;
-                index.insert((e.card_id.clone(), finish), slots.len());
-                slots.push((resolve_slot(&tx, &slot)?, e.entry.quantity));
-            }
-        }
-    }
+    let slots = listed_slots(&tx, &resolved)?;
 
     if mode == ImportMode::Replace {
         let keep: HashSet<(&str, &str, &str, &str)> = slots
@@ -468,8 +498,33 @@ pub fn import_text(conn: &Connection, text: &str, mode: ImportMode) -> Result<Im
         };
         set_slot(&tx, key, quantity)?;
     }
+    groups::trim(&tx, None)?;
     tx.commit()?;
     Ok(crate::decks::import_report(list, resolved))
+}
+
+/// What a list adds when its copies are new: near mint, in the printing's
+/// language. One slot per printing and finish, quantities summed, in list
+/// order.
+pub(crate) fn listed_slots(
+    conn: &Connection,
+    list: &Resolved,
+) -> Result<Vec<(SlotKey, u32)>, Error> {
+    let mut slots: Vec<(SlotKey, u32)> = Vec::new();
+    let mut index: HashMap<(&str, Finish), usize> = HashMap::new();
+    for e in list.entries.iter().filter(|e| e.entry.quantity > 0) {
+        let finish = e.entry.finish.unwrap_or_default();
+        match index.get(&(e.card_id.as_str(), finish)) {
+            Some(&i) => slots[i].1 = slots[i].1.saturating_add(e.entry.quantity),
+            None => {
+                let mut slot = Slot::new(e.card_id.clone());
+                slot.finish = finish;
+                index.insert((&e.card_id, finish), slots.len());
+                slots.push((resolve_slot(conn, &slot)?, e.entry.quantity));
+            }
+        }
+    }
+    Ok(slots)
 }
 
 /// The whole collection as a card list, one line per printing and finish,
@@ -478,17 +533,30 @@ pub fn import_text(conn: &Connection, text: &str, mode: ImportMode) -> Result<Im
 /// Conditions and languages of the same printing and finish are summed
 /// into one line (the text formats can't express them).
 pub fn export_text(conn: &Connection, style: Style) -> Result<Exported, Error> {
+    export_from(conn, &Source::own(), style)
+}
+
+/// [`export_text`], over `source`.
+pub(crate) fn export_from(
+    conn: &Connection,
+    source: &Source,
+    style: Style,
+) -> Result<Exported, Error> {
     let sql = format!(
         "SELECT cc.card_id, min(cc.oracle_id), cc.finish, sum(cc.quantity)
-         FROM collection_cards cc LEFT JOIN cards c ON c.id = cc.card_id
-         WHERE cc.deleted_at IS NULL
+         FROM {} LEFT JOIN cards c ON c.id = cc.card_id
+         WHERE {}
          GROUP BY cc.card_id, cc.finish
          ORDER BY {NAME_ORDER}, cc.card_id, {}",
+        source.table,
+        (source.scope)(1),
         finish_rank()
     );
     let rows: Vec<(String, String, String, u32)> = conn
         .prepare_cached(&sql)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map(params_from_iter(&source.params), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<Result<_, _>>()?;
     let entries: Vec<ExportEntry> = rows
         .into_iter()
@@ -509,16 +577,16 @@ pub fn export_text(conn: &Connection, style: Style) -> Result<Exported, Error> {
 /// A slot as stored: keys as strings, language resolved, plus the card's
 /// Oracle id.
 #[derive(Debug, Clone)]
-struct SlotKey {
-    card_id: String,
-    oracle_id: String,
-    finish: &'static str,
-    condition: &'static str,
-    lang: String,
+pub(crate) struct SlotKey {
+    pub card_id: String,
+    pub oracle_id: String,
+    pub finish: &'static str,
+    pub condition: &'static str,
+    pub lang: String,
 }
 
 impl SlotKey {
-    fn new(card_id: &str, oracle_id: String, slot: &Slot, lang: String) -> Self {
+    pub fn new(card_id: &str, oracle_id: String, slot: &Slot, lang: String) -> Self {
         SlotKey {
             card_id: card_id.to_string(),
             oracle_id,
@@ -535,7 +603,7 @@ impl SlotKey {
 /// A printing missing from the catalog is [`Error::UnknownCard`], unless
 /// the slot names its language and already has live copies (then the row
 /// supplies the Oracle id).
-fn resolve_slot(conn: &Connection, slot: &Slot) -> Result<SlotKey, Error> {
+pub(crate) fn resolve_slot(conn: &Connection, slot: &Slot) -> Result<SlotKey, Error> {
     let lang = slot
         .lang
         .as_deref()
@@ -569,7 +637,7 @@ fn resolve_slot(conn: &Connection, slot: &Slot) -> Result<SlotKey, Error> {
 /// where the catalog can't tell: a printing that left the catalog, or one
 /// with no finishes listed. (Removing copies is never checked, and list
 /// imports aren't either: they keep what the list says.)
-fn check_finish(conn: &Connection, key: &SlotKey) -> Result<(), Error> {
+pub(crate) fn check_finish(conn: &Connection, key: &SlotKey) -> Result<(), Error> {
     let finishes: Option<String> = conn
         .prepare_cached("SELECT finishes FROM cards WHERE id = ?1")?
         .query_row([&key.card_id], |r| r.get(0))
@@ -614,7 +682,7 @@ fn slot_row(conn: &Connection, key: &SlotKey) -> rusqlite::Result<Option<SlotRow
     .optional()
 }
 
-fn live_quantity(conn: &Connection, key: &SlotKey) -> rusqlite::Result<u32> {
+pub(crate) fn live_quantity(conn: &Connection, key: &SlotKey) -> rusqlite::Result<u32> {
     Ok(slot_row(conn, key)?
         .filter(|r| r.live)
         .map_or(0, |r| r.quantity))
@@ -622,7 +690,7 @@ fn live_quantity(conn: &Connection, key: &SlotKey) -> rusqlite::Result<u32> {
 
 /// Set a slot to `quantity`: 0 soft-deletes it, a soft-deleted row is
 /// revived rather than a new one inserted, an unchanged one isn't written.
-fn set_slot(conn: &Connection, key: &SlotKey, quantity: u32) -> rusqlite::Result<()> {
+pub(crate) fn set_slot(conn: &Connection, key: &SlotKey, quantity: u32) -> rusqlite::Result<()> {
     let now = ids::now_ms();
     match slot_row(conn, key)? {
         Some(r) if r.live && r.quantity == quantity => Ok(()),
@@ -726,7 +794,7 @@ fn rank<const N: usize>(column: &str, keys: [&str; N]) -> String {
 
 /// Rows whose finish and condition this version knows (a newer version
 /// syncing a new key mustn't break listing).
-fn known_keys() -> String {
+pub(crate) fn known_keys() -> String {
     let list = |keys: &[&str]| {
         keys.iter()
             .map(|k| format!("'{k}'"))

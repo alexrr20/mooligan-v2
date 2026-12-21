@@ -141,11 +141,18 @@ pub fn print_report(report: &ImportReport) {
     }
     for r in &report.inexact {
         eprintln!(
-            "line {}: printing {} {} of {} not found; imported the default printing",
+            "line {}: printing {} {} of {} not found; imported another",
             r.entry.line,
             r.entry.set_code.as_deref().unwrap_or("").to_uppercase(),
             r.entry.collector_number.as_deref().unwrap_or(""),
             r.name
+        );
+    }
+    for s in &report.short {
+        let e = &s.line.entry;
+        eprintln!(
+            "line {}: {} of {} {} imported; the collection has {}",
+            e.line, s.added, e.quantity, s.line.name, s.owned
         );
     }
     let skipped = report.errors.len() + report.unresolved.len();

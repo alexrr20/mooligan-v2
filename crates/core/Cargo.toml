@@ -24,6 +24,7 @@ unicode-normalization.workspace = true
 fancy-regex.workspace = true
 uuid.workspace = true
 keyring.workspace = true
+roxmltree.workspace = true
 gethostname.workspace = true
 
 [dev-dependencies]

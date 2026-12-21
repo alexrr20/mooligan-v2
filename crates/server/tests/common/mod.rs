@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, Router, routing::post};
 use mooligan_core::sync::Client;
 use mooligan_core::sync::protocol::{
-    Account, Batch, Changes, CollectionChange, DeckChange, ErrorBody, ErrorCode, MAX_PAGE_ROWS,
-    PROTOCOL_VERSION, ProfileUpdate, VERSION_HEADER, VerifyResponse,
+    Account, Batch, Changes, CollectionChange, DeckChange, ErrorBody, ErrorCode, GroupCardChange,
+    GroupChange, MAX_PAGE_ROWS, PROTOCOL_VERSION, ProfileUpdate, VERSION_HEADER, VerifyResponse,
 };
 use mooligan_server::{App, Config, mail::Mailer};
 use serde_json::{Value, json};
@@ -339,5 +339,27 @@ pub fn deck(id: &str, name: &str) -> DeckChange {
         description: None,
         deleted: false,
         created_at: 1,
+    }
+}
+
+pub fn group(id: &str, name: &str) -> GroupChange {
+    GroupChange {
+        id: id.into(),
+        name: Some(name.into()),
+        kind: "owned".into(),
+        deleted: false,
+        created_at: 1,
+    }
+}
+
+pub fn in_group(group_id: &str, card_id: &str, quantity: i64) -> GroupCardChange {
+    GroupCardChange {
+        group_id: group_id.into(),
+        card_id: card_id.into(),
+        finish: "nonfoil".into(),
+        condition: "nm".into(),
+        lang: "en".into(),
+        oracle_id: card_id.into(),
+        quantity,
     }
 }

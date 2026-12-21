@@ -44,6 +44,8 @@ Two offline devices can add the same card and create two different row ids for o
 | Deck | its UUID |
 | Deck card | deck, board, printing |
 | Collection entry | printing, finish, condition, language |
+| Group | its UUID |
+| Card in a group | group, printing, finish, condition, language |
 
 ### Conflicts
 
@@ -52,11 +54,14 @@ Two offline devices can add the same card and create two different row ids for o
 | Collection quantity | Differences add up, never below 0 | Laptop adds 2, desktop adds 1: total 3 |
 | Deck card quantity | Last write to reach the server wins, per slot | Both set 4 copies: 4, not 8 |
 | Deck name, format, description | Last write to reach the server wins, per field | Rename on one, change format on the other: both kept |
-| Deleted deck | Delete wins over edits | |
+| Group name, quantity in a group | As for decks | |
+| Deleted deck or group | Delete wins over edits | |
 
 "Last" means order of arrival, so a wrong device clock can't win. The cost: an old offline edit that arrives late overrides a newer one to the same deck slot.
 
 The collection rule replaces last-write-wins per row, which would lose one of the two additions above.
+
+A group of owned cards can't hold more copies than the collection. The server doesn't check that. Each device does after merging, and what it takes out is an edit like any other, sent next.
 
 ### One sync round
 
@@ -89,7 +94,7 @@ The result: what the backup has wins, since restoring is how damage such as a ma
 ### First sign-in
 
 - **Only one side has data:** copy it to the other, no question asked.
-- **Both have decks:** keep all of them.
+- **Both have decks or groups:** keep all of them. After *Use the account's* below, groups of owned cards only keep what's in the account's collection.
 - **Both have a collection:** ask. *Combine* adds the quantities; *Use the account's* replaces the local collection. The dialog must say that combining two copies of the same collection doubles it.
 - The local user database is backed up first.
 
@@ -98,6 +103,7 @@ Signing out keeps local data and the base, so signing back into the same account
 ### Local schema (`USER_SCHEMA_V2`)
 
 - `sync_collection`, `sync_decks`, `sync_deck_cards`: the base, keyed by the identities above.
+- `sync_groups`, `sync_group_cards` (`USER_SCHEMA_V5`): the same for groups.
 - `sync_outbox`: the batch in flight, at most one.
 - `sync_state`: account, server, cursor, last sync time.
 
@@ -112,17 +118,17 @@ New crates: `crates/protocol` (request and response types shared by client and s
 | `login_codes` | code hash, expiry, attempts |
 | `rate_limits` | counters per address and IP, as hashes |
 | `applied_batches` | batch ids already applied, per user |
-| `decks`, `deck_cards`, `collection_cards` | user data with `user_id` and `version` |
+| `decks`, `deck_cards`, `collection_cards`, `card_groups`, `group_cards` | user data with `user_id` and `version` |
 
 - Removed cards stay as rows marked deleted, so other devices learn about the removal. Cards that were never there leave no row.
 - The server has no card catalog. It checks shape and limits (valid ids, known finishes and boards, maximum quantity and batch size), not whether a card exists. Clients already cope with cards missing from their catalog.
 - Every query is scoped by the user id from the session, never from the request body.
-- **Limits per account**, as registration is open: 2,000 decks, 20,000 decks made including deleted ones, 200,000 deck slots and collection entries, and 400,000 of each counting emptied ones. Removing cards that were never there leaves nothing behind. A batch that would grow past one is refused as a whole with `account_full`. The device drops that batch, says the account is full, and works out its changes again next time, so removals get through.
-- A deleted deck keeps only its id and the deleted mark; its cards are removed.
+- **Limits per account**, as registration is open: 2,000 decks, 20,000 decks made including deleted ones, 200,000 deck slots and collection entries, and 400,000 of each counting emptied ones; 1,000 groups, 10,000 made, and as many cards in them as in decks. Removing cards that were never there leaves nothing behind. A batch that would grow past one is refused as a whole with `account_full`. The device drops that batch, says the account is full, and works out its changes again next time, so removals get through.
+- A deleted deck or group keeps only its id and the deleted mark; its cards are removed.
 
 ### Account data
 
-- `GET /v1/export`: the account, its devices, decks and collection, as JSON.
+- `GET /v1/export`: the account, its devices, decks, collection and groups, as JSON.
 - `DELETE /v1/account`: removes every row of the account in one transaction. Devices are signed out and keep their local data. The log records the account id, so that a restore from an older backup can delete it again.
 
 ### Sign-in

@@ -2,10 +2,10 @@
 
 mod common;
 
-use common::{Server, batch, copies, deck, new_id};
+use common::{Server, batch, copies, deck, group, in_group, new_id};
 use mooligan_core::sync::protocol::{
-    Changes, DeckCardChange, DeckChange, ErrorCode, MAX_BATCH_CHANGES, MAX_COLLECTION_RECORDS,
-    MAX_DECK_SLOT_RECORDS, MAX_DECKS, SyncRequest,
+    Changes, DeckCardChange, DeckChange, ErrorCode, GroupChange, MAX_BATCH_CHANGES,
+    MAX_COLLECTION_RECORDS, MAX_DECK_SLOT_RECORDS, MAX_DECKS, SyncRequest,
 };
 use mooligan_core::sync::{ApiError, Client, Transport};
 use serde_json::json;
@@ -31,19 +31,23 @@ fn slot(deck_id: &str, card_id: &str, quantity: i64) -> DeckCardChange {
     }
 }
 
-/// An account with a deck of two cards, one of them removed again, and two
-/// collection entries, one of them empty.
+/// An account with a deck of two cards, one of them removed again, two
+/// collection entries, one of them empty, and a group of both.
 fn fill(client: &Client) -> String {
     let (id, card, gone) = (new_id(), new_id(), new_id());
+    let binder = new_id();
     let changes = Changes {
         decks: vec![deck(&id, "Burn")],
         deck_cards: vec![slot(&id, &card, 4), slot(&id, &gone, 1)],
         collection: vec![copies(&card, 3), copies(&gone, 1)],
+        groups: vec![group(&binder, "Binder")],
+        group_cards: vec![in_group(&binder, &card, 2), in_group(&binder, &gone, 1)],
     };
     push(client, changes).unwrap();
     let changes = Changes {
         deck_cards: vec![slot(&id, &gone, 0)],
         collection: vec![copies(&gone, -1)],
+        group_cards: vec![in_group(&binder, &gone, 0)],
         ..Default::default()
     };
     push(client, changes).unwrap();
@@ -62,6 +66,8 @@ fn rows_of(server: &Server, user_id: &str) -> i64 {
             "decks WHERE user_id = $1",
             "deck_cards WHERE user_id = $1",
             "collection_cards WHERE user_id = $1",
+            "card_groups WHERE user_id = $1",
+            "group_cards WHERE user_id = $1",
         ] {
             let sql = format!("SELECT count(*) FROM {table}");
             let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -195,6 +201,12 @@ fn an_export_has_what_is_there_now() {
     assert_eq!(export.deck_cards[0].quantity, 4);
     assert_eq!(export.collection.len(), 1);
     assert_eq!(export.collection[0].quantity, 3);
+    let groups: Vec<_> = (export.groups.iter())
+        .map(|g| (g.name.as_str(), g.kind.as_str()))
+        .collect();
+    assert_eq!(groups, [("Binder", "owned")]);
+    assert_eq!(export.group_cards.len(), 1);
+    assert_eq!(export.group_cards[0].quantity, 2);
     // Nothing anyone else signed in sees.
     let text = serde_json::to_string(&export).unwrap();
     assert!(!text.contains("token"), "{text}");
@@ -496,6 +508,7 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
         decks: vec![deck(&id, "Churn")],
         deck_cards: vec![slot(&id, &old_slot, 1)],
         collection: vec![copies(&old_entry, 1)],
+        ..Default::default()
     };
     push(&client, add).unwrap();
     // Emptied rows, as many add-then-remove rounds would leave, up to the
@@ -550,4 +563,70 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
         };
         push(&client, edit).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn a_deleted_group_keeps_only_a_marker() {
+    let server = Server::start();
+    let (client, _) = server.sign_in("groups@x.test");
+    let (id, card) = (new_id(), new_id());
+    let pull = |cursor| {
+        client
+            .sync(&SyncRequest {
+                cursor,
+                batch: None,
+                epoch: None,
+            })
+            .unwrap()
+    };
+    let with = |groups, group_cards| Changes {
+        groups,
+        group_cards,
+        ..Default::default()
+    };
+    push(
+        &client,
+        with(
+            vec![group(&id, "Binder")],
+            // One that was never there leaves nothing.
+            vec![in_group(&id, &card, 2), in_group(&id, &new_id(), 0)],
+        ),
+    )
+    .unwrap();
+    // The kind and the creation time are set once; the name can change.
+    let renamed = GroupChange {
+        kind: "wanted".into(),
+        created_at: 9,
+        ..group(&id, "Trades")
+    };
+    push(&client, with(vec![renamed], vec![])).unwrap();
+    let page = pull(0);
+    let [row] = page.groups.as_slice() else {
+        panic!("{page:?}")
+    };
+    assert_eq!(
+        (row.name.as_str(), row.kind.as_str(), row.created_at),
+        ("Trades", "owned", 1)
+    );
+    assert_eq!(page.group_cards.len(), 1);
+    assert_eq!(page.group_cards[0].quantity, 2);
+
+    let delete = GroupChange {
+        deleted: true,
+        name: None,
+        ..group(&id, "")
+    };
+    push(&client, with(vec![delete], vec![])).unwrap();
+    // Late edits don't bring it back.
+    push(
+        &client,
+        with(vec![group(&id, "Back")], vec![in_group(&id, &card, 4)]),
+    )
+    .unwrap();
+    let page = pull(page.cursor);
+    assert_eq!(page.groups.len(), 1);
+    assert!(page.groups[0].deleted && page.groups[0].name.is_empty());
+    assert!(page.group_cards.is_empty());
+    assert_eq!(server.number("SELECT count(*) FROM group_cards"), 0);
 }

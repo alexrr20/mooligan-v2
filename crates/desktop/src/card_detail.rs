@@ -1,7 +1,7 @@
 //! The card detail side panel: one printing's image, rules text, set info,
 //! prices and legality, plus the list of other printings. With user data, it
-//! also shows (and changes) how many copies are owned, adds the card to a
-//! deck, and, when opened from a deck, edits that deck slot. Signed in, it
+//! also shows (and changes) how many copies are owned and which groups they
+//! are in, adds the card to a deck, and, when opened from a deck, edits that deck slot. Signed in, it
 //! lists the friends who have the card. Below the
 //! printing info, an animated chart shows the printing's price history.
 //!
@@ -32,12 +32,14 @@ use mooligan_core::cards::{CardDetail, CardFace};
 use mooligan_core::collection::{CollectionEntry, Slot};
 use mooligan_core::decks::DeckSummary;
 use mooligan_core::friends::Owner;
+use mooligan_core::groups::{GroupSummary, Kind};
 use mooligan_core::model::format::{self, Status};
 use mooligan_core::model::{Board, CardSummary, Condition, Currency, Finish};
 use mooligan_core::prices::{PricePoint, PriceSeries};
 
 use crate::card_grid::CARD_ASPECT;
 use crate::catalog::{CardPage, Catalog};
+use crate::dialogs;
 use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
@@ -80,9 +82,15 @@ pub struct DeckSlot {
 /// The user's data about the shown card.
 #[derive(Default)]
 struct Owned {
+    /// The printing it was loaded for, which may be the one shown before.
+    card_id: String,
     /// Every collection entry of the card (any printing).
     entries: Vec<CollectionEntry>,
     decks: Vec<DeckSummary>,
+    groups: Vec<GroupSummary>,
+    /// Where copies of the shown printing are: the group, and the pile's
+    /// copies there.
+    in_groups: Vec<(GroupSummary, Slot, u32)>,
     /// Name of the context deck and copies in the context slot.
     slot: Option<(String, u32)>,
 }
@@ -287,6 +295,15 @@ impl CardDetailView {
         owned.entries.iter().map(|e| e.quantity).sum()
     }
 
+    /// Copies of the shown printing in each group.
+    #[cfg(test)]
+    pub fn in_groups(&self) -> Vec<(String, u32)> {
+        let owned = self.owned.as_ref().unwrap();
+        (owned.in_groups.iter())
+            .map(|(g, _, n)| (g.group.name.clone(), *n))
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn scroll(&self) -> &ListState {
         &self.list
@@ -303,12 +320,24 @@ impl CardDetailView {
             .oracle_id
             .clone()
             .unwrap_or_else(|| page.card.id.clone());
+        let card_id = page.card.id.clone();
         let slot = self.slot.clone();
         self.owned_load = Some(run(
             cx,
             move || -> Result<Owned, String> {
                 let entries = user.collection_entries(&oracle_id)?;
                 let decks = user.list_decks()?;
+                let groups = user.groups(&[&card_id])?;
+                let mut in_groups = Vec::new();
+                for group in &groups.all {
+                    let mut piles: Vec<(GroupSummary, Slot, u32)> = (groups.memberships.keys())
+                        .map(|pile| (pile, groups.copies(&group.group.id, pile)))
+                        .filter(|(_, copies)| *copies > 0)
+                        .map(|(pile, copies)| (group.clone(), pile.clone(), copies))
+                        .collect();
+                    piles.sort_by_key(|(_, pile, _)| pile_order(pile));
+                    in_groups.extend(piles);
+                }
                 let slot = match slot {
                     Some(s) => user.deck(&s.deck_id)?.map(|list| {
                         let n = list
@@ -322,8 +351,11 @@ impl CardDetailView {
                     None => None,
                 };
                 Ok(Owned {
+                    card_id,
                     entries,
                     decks,
+                    groups: groups.all,
+                    in_groups,
                     slot,
                 })
             },
@@ -349,11 +381,7 @@ impl CardDetailView {
             return;
         };
         let mut slot = Slot::new(self.card_id.clone());
-        slot.finish = if self.foil {
-            Finish::Foil
-        } else {
-            Finish::Nonfoil
-        };
+        slot.finish = self.finish();
         write_in(
             window,
             cx,
@@ -373,13 +401,24 @@ impl CardDetailView {
         cx: &mut Context<Self>,
         work: impl FnOnce(&UserData) -> Result<String, String> + Send + 'static,
     ) {
+        self.write(window, cx, Revision::decks_changed, work);
+    }
+
+    /// Run a write in the background, then show its message, if it has one.
+    fn write(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        changed: fn(&mut App),
+        work: impl FnOnce(&UserData) -> Result<String, String> + Send + 'static,
+    ) {
         let Some(user) = self.user.clone() else {
             return;
         };
         write_in(
             window,
             cx,
-            Revision::decks_changed,
+            changed,
             move || work(&user),
             |_, result, window, cx| match result {
                 Ok(message) if !message.is_empty() => {
@@ -409,6 +448,90 @@ impl CardDetailView {
                 "Added {card_name} to {name} ({})",
                 board.display_name().to_lowercase()
             ))
+        });
+    }
+
+    /// The pile of the shown printing, in the finish picked, that groups of
+    /// owned cards take from: the near-mint one if there are several.
+    fn owned_pile(&self) -> Option<Slot> {
+        let State::Loaded(page) = &self.state else {
+            return None;
+        };
+        let finish = self.finish();
+        let entries = &self.owned.as_ref()?.entries;
+        (entries.iter())
+            .filter(|e| e.card_id == page.card.id && e.finish == finish)
+            .min_by_key(|e| e.condition != Condition::NearMint)
+            .map(CollectionEntry::slot)
+    }
+
+    fn finish(&self) -> Finish {
+        if self.foil {
+            Finish::Foil
+        } else {
+            Finish::Nonfoil
+        }
+    }
+
+    /// Add a copy of the shown printing to a group of this kind. `add` does it
+    /// and gives the group's name; it gets no pile if the card isn't owned.
+    fn add_to_group(
+        &mut self,
+        kind: Kind,
+        add: impl FnOnce(&UserData, Option<&Slot>) -> Result<String, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let State::Loaded(page) = &self.state else {
+            return;
+        };
+        let card_name = page.card.name.clone();
+        let any = Slot {
+            finish: self.finish(),
+            ..Slot::new(page.card.id.clone())
+        };
+        let pile = match kind {
+            Kind::Owned => self.owned_pile(),
+            Kind::Wanted => Some(any),
+        };
+        self.write(window, cx, Revision::collection_changed, move |user| {
+            let name = add(user, pile.as_ref())?;
+            Ok(match pile {
+                Some(_) => format!("Added {card_name} to {name}"),
+                // Only a new group can be picked then.
+                None => format!("Created {name}, without {card_name}: it isn't in your collection"),
+            })
+        });
+    }
+
+    fn new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        dialogs::open_new_group(window, cx, move |name, kind, window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let create = move |user: &UserData, pile: Option<&Slot>| {
+                    let group = match pile {
+                        Some(pile) => user.create_group_with(&name, kind, pile, 1)?,
+                        None => user.create_group(&name, kind)?,
+                    };
+                    Ok(group.name)
+                };
+                this.add_to_group(kind, create, window, cx)
+            });
+        });
+    }
+
+    fn change_group(
+        &mut self,
+        group: &str,
+        pile: &Slot,
+        delta: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (group, pile) = (group.to_string(), pile.clone());
+        self.write(window, cx, Revision::collection_changed, move |user| {
+            user.group_add(&group, &pile, delta)?;
+            Ok(String::new())
         });
     }
 
@@ -452,11 +575,7 @@ impl CardDetailView {
                 .sum()
         };
         let (nonfoil, foil) = (this_printing(Finish::Nonfoil), this_printing(Finish::Foil));
-        let finish = if self.foil {
-            Finish::Foil
-        } else {
-            Finish::Nonfoil
-        };
+        let finish = self.finish();
         let removable = entries.iter().any(|e| {
             e.card_id == card.id && e.finish == finish && e.condition == Condition::NearMint
         });
@@ -583,6 +702,9 @@ impl CardDetailView {
                 cx,
             ));
 
+        let groups = self.render_groups(cx);
+        let theme = cx.theme();
+
         let slot =
             self.slot
                 .as_ref()
@@ -703,10 +825,137 @@ impl CardDetailView {
                 .bg(theme.secondary.opacity(0.5))
                 .child(collection)
                 .child(add)
+                .child(groups)
                 .children(slot)
                 .children(owners)
                 .into_any_element(),
         )
+    }
+
+    /// "Add to group", and the groups the shown printing is in.
+    fn render_groups(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let groups = (self.owned.as_ref()).map_or_else(Vec::new, |o| o.groups.clone());
+        // The buttons change the printing they're for, so not the previous one's.
+        let in_groups = match (&self.owned, &self.state) {
+            (Some(owned), State::Loaded(page)) if owned.card_id == page.card.id => {
+                owned.in_groups.as_slice()
+            }
+            _ => &[],
+        };
+        let owns_it = self.owned_pile().is_some();
+        let this = cx.entity().downgrade();
+        let add = Button::new("add-to-group")
+            .small()
+            .outline()
+            .icon(IconName::Plus)
+            .label("Add to group…")
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let new_group = {
+                    let this = this.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |this, cx| this.new_group(window, cx));
+                    }
+                };
+                ui::group_menu(
+                    menu,
+                    &groups,
+                    |g| {
+                        let (this, group) = (this.clone(), g.group.clone());
+                        PopupMenuItem::new(g.group.name.clone())
+                            .disabled(g.group.kind == Kind::Owned && !owns_it)
+                            .on_click(move |_, window, cx| {
+                                let (id, name) = (group.id.clone(), group.name.clone());
+                                let _ = this.update(cx, |this, cx| {
+                                    this.add_to_group(
+                                        group.kind,
+                                        move |user, pile| {
+                                            if let Some(pile) = pile {
+                                                user.group_add(&id, pile, 1)?;
+                                            }
+                                            Ok(name)
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            })
+                    },
+                    new_group,
+                )
+            });
+        let row = |(group, pile, copies): &(GroupSummary, Slot, u32)| {
+            let id = &group.group.id;
+            let key = format!(
+                "{id}-{}-{}-{}",
+                pile.finish.as_str(),
+                pile.condition.as_str(),
+                pile.lang.as_deref().unwrap_or_default()
+            );
+            let button = |name: &str, icon: IconName, delta: i32| {
+                let (id, pile) = (id.clone(), pile.clone());
+                ui::icon_button(ElementId::Name(format!("group-{name}-{key}").into()), icon)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.change_group(&id, &pile, delta, window, cx)
+                    }))
+            };
+            // All there are to put in it.
+            let full = group.group.kind == Kind::Owned
+                && self.owned.as_ref().is_some_and(|owned| {
+                    (owned.entries.iter()).any(|e| e.slot() == *pile && e.quantity <= *copies)
+                });
+            let finish = match pile.finish {
+                Finish::Nonfoil => "",
+                Finish::Foil => "Foil · ",
+                Finish::Etched => "Etched · ",
+            };
+            let lang = match pile.lang.as_deref() {
+                None | Some("en") => String::new(),
+                Some(lang) => format!(" · {}", lang.to_uppercase()),
+            };
+            let what = format!("{finish}{}{lang}", pile.condition.label());
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Label::new(group.group.name.clone())
+                        .id(ElementId::Name(format!("group-name-{key}").into()))
+                        .min_w_0()
+                        .text_sm()
+                        .truncate(),
+                )
+                .child(
+                    Label::new(what)
+                        .id(ElementId::Name(format!("group-pile-{key}").into()))
+                        .flex_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(button("dec", IconName::Minus, -1))
+                .child(
+                    div()
+                        .w(px(28.))
+                        .text_center()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(copies.to_string()),
+                )
+                .child(button("inc", IconName::Plus, 1).disabled(full))
+        };
+        v_flex()
+            .gap_2()
+            .items_start()
+            .child(add)
+            .when(!in_groups.is_empty(), |s| {
+                s.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .children(in_groups.iter().map(row)),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_image(
@@ -1111,6 +1360,15 @@ impl CardDetailView {
             )
             .into_any_element()
     }
+}
+
+/// Piles of one printing sort by finish, condition (best first) and language.
+fn pile_order(pile: &Slot) -> (Option<usize>, Option<usize>, Option<String>) {
+    (
+        Finish::ALL.iter().position(|f| *f == pile.finish),
+        Condition::ALL.iter().position(|c| *c == pile.condition),
+        pile.lang.clone(),
+    )
 }
 
 fn faces_with_images(card: &CardDetail) -> Vec<&CardFace> {

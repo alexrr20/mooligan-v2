@@ -201,7 +201,17 @@ pub fn export(
     exporter::export(conn, name, entries, style)
 }
 
-/// What an import into a deck or the collection did.
+/// A line of a list that asked for more copies than there were to take.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShortLine {
+    pub line: ResolvedEntry,
+    /// Copies imported, fewer than the line's.
+    pub added: u32,
+    /// Copies in the collection of the printing and finish the line names.
+    pub owned: u32,
+}
+
+/// What an import into a deck, the collection or a group did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImportReport {
     /// Total quantity of cards added.
@@ -210,6 +220,11 @@ pub struct ImportReport {
     pub unresolved: Vec<ParsedEntry>,
     /// Lines that couldn't be parsed (not imported).
     pub errors: Vec<LineError>,
-    /// Imported with the default printing because the named one wasn't found.
+    /// Imported with another printing (the default one, unless copies the user
+    /// has were asked for) because the named one wasn't found.
     pub inexact: Vec<ResolvedEntry>,
+    /// Lines the collection doesn't have enough copies for, or has no more
+    /// that aren't in the group already. Only when importing into a group from
+    /// the collection.
+    pub short: Vec<ShortLine>,
 }

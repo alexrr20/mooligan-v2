@@ -5,7 +5,8 @@ mod common;
 use std::thread;
 
 use common::{Call, Server, new_ip};
-use mooligan_core::sync::{ApiError, Client, protocol::ErrorCode};
+use mooligan_core::sync::protocol::{ErrorCode, PROTOCOL_VERSION};
+use mooligan_core::sync::{ApiError, Client};
 use serde_json::{Value, json};
 
 /// Something other than `code`.
@@ -332,7 +333,7 @@ fn every_refusal_is_an_error_body() {
         ),
         (
             Call {
-                version: Some("2".into()),
+                version: Some((PROTOCOL_VERSION + 1).to_string()),
                 ..Call::post("/v1/auth/code", json!({}))
             },
             UpdateRequired,
@@ -428,11 +429,11 @@ fn every_refusal_is_an_error_body() {
 fn a_large_request_hears_why_it_is_refused() {
     let server = Server::start();
     for (version, code) in [
-        ("1", ErrorCode::Unauthorized),
-        ("0", ErrorCode::UpdateRequired),
+        (PROTOCOL_VERSION, ErrorCode::Unauthorized),
+        (PROTOCOL_VERSION - 1, ErrorCode::UpdateRequired),
     ] {
         let call = Call {
-            version: Some(version.into()),
+            version: Some(version.to_string()),
             token: Some("gone".into()),
             body: vec![b' '; 7 * 1024 * 1024],
             ..Call::new("POST", "/v1/sync")

@@ -17,7 +17,7 @@ use mooligan_core::db;
 use mooligan_core::model::CardSummary;
 use mooligan_core::prices::{self, PriceSeries};
 use mooligan_core::search::{self, SearchOptions};
-use mooligan_core::sets::{self, CardSet};
+use mooligan_core::sets::{self, CardSet, Featured};
 use rusqlite::Connection;
 
 /// Maximum number of results shown in the grid.
@@ -144,6 +144,12 @@ impl Catalog {
     pub fn sets(&self) -> Result<Vec<CardSet>, String> {
         let conn = self.lock();
         guard(|| sets::list(&conn)).map_err(|e| e.to_string())
+    }
+
+    /// The next and latest big sets, see [`sets::featured`].
+    pub fn featured_sets(&self, today: i32, limit: usize) -> Result<Vec<Featured>, String> {
+        let conn = self.lock();
+        guard(|| sets::featured(&conn, today, limit)).map_err(|e| e.to_string())
     }
 
     /// Every card in a set, see [`sets::cards`].

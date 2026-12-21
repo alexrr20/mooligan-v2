@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Barrier;
 use std::thread;
 
-use common::{Call, Server, batch, copies, deck, new_id};
+use common::{Call, Server, batch, copies, deck, group, in_group, new_id};
 use mooligan_core::sync::protocol::{
     Account, Changes, ErrorCode, FriendCollectionPage, FriendCollectionRequest, MAX_BLOCKS,
     MAX_FRIENDS, MAX_OUTGOING_REQUESTS, Profile, ProfileUpdate, RequestOutcome, Social,
@@ -458,7 +458,7 @@ fn only_friends_read_a_shared_collection() {
 
     share(&ann, Visibility::Friends);
     let page = read(&bob, &ann_account, 0, None).unwrap();
-    // Only the collection: no decks, no email.
+    // Only the collection (and its groups): no decks, no email.
     assert_eq!(page.collection.len(), 1);
     assert_eq!(page.collection[0].card_id, card);
     assert_eq!(page.collection[0].quantity, 3);
@@ -589,6 +589,116 @@ fn a_friends_collection_is_read_in_pages() {
     assert_eq!(shared().epoch, before);
     // Bob's own account is no friend of his.
     assert_eq!(code(read(&bob, &bob_account, 0, None)), ErrorCode::NotFound);
+}
+
+/// Groups are read with the collection, under the same rules, and change its
+/// version.
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn a_shared_collection_comes_with_its_groups() {
+    let server = Server::with_page_rows(2);
+    let (ann, ann_account) = server.person("ann");
+    let (bob, bob_account) = server.person("bob");
+    ann.send_friend_request("bob").unwrap();
+    bob.accept_friend_request(&ann_account.id).unwrap();
+    let (card, wanted) = (new_id(), new_id());
+    let (binder, wish) = (new_id(), new_id());
+    let deck_id = new_id();
+    let mut wishlist = group(&wish, "Wishlist");
+    wishlist.kind = "wanted".into();
+    push(
+        &ann,
+        Changes {
+            decks: vec![deck(&deck_id, "Burn")],
+            collection: vec![copies(&card, 3)],
+            groups: vec![group(&binder, "Binder"), wishlist],
+            group_cards: vec![in_group(&binder, &card, 2), in_group(&wish, &wanted, 1)],
+            ..Default::default()
+        },
+    );
+    assert_eq!(code(read(&bob, &ann_account, 0, None)), ErrorCode::NotFound);
+
+    share(&ann, Visibility::Friends);
+    let shared = || bob.social().unwrap().friends[0].collection.clone().unwrap();
+    let read_from = |mut cursor: i64| {
+        let mut all = FriendCollectionPage::default();
+        loop {
+            let page = read(&bob, &ann_account, cursor, None).unwrap();
+            let rows = page.collection.len() + page.groups.len() + page.group_cards.len();
+            assert!(rows <= 2, "{page:?}");
+            cursor = page.cursor;
+            all.collection.extend(page.collection);
+            all.groups.extend(page.groups);
+            all.group_cards.extend(page.group_cards);
+            if !page.more {
+                all.cursor = cursor;
+                return all;
+            }
+        }
+    };
+    let all = read_from(0);
+    assert_eq!(all.cursor, shared().version);
+    assert_eq!(all.collection.len(), 1);
+    let groups: Vec<_> = (all.groups.iter())
+        .map(|g| (g.id.as_str(), g.name.as_str(), g.kind.as_str(), g.deleted))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (binder.as_str(), "Binder", "owned", false),
+            (wish.as_str(), "Wishlist", "wanted", false)
+        ]
+    );
+    let cards: Vec<_> = (all.group_cards.iter())
+        .map(|c| (c.group_id.as_str(), c.card_id.as_str(), c.quantity))
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            (binder.as_str(), card.as_str(), 2),
+            (wish.as_str(), wanted.as_str(), 1)
+        ]
+    );
+    let text = serde_json::to_string(&all).unwrap();
+    assert!(!text.contains(&deck_id), "{text}");
+
+    // Decks don't make it look changed; groups and their cards do.
+    push(
+        &ann,
+        Changes {
+            decks: vec![deck(&new_id(), "Elves")],
+            ..Default::default()
+        },
+    );
+    assert_eq!(shared().version, all.cursor);
+    push(
+        &ann,
+        Changes {
+            group_cards: vec![in_group(&wish, &wanted, 0)],
+            ..Default::default()
+        },
+    );
+    let emptied = read_from(all.cursor);
+    assert_eq!(emptied.cursor, shared().version);
+    assert!(emptied.cursor > all.cursor);
+    assert_eq!(emptied.group_cards[0].quantity, 0);
+    let mut deleted = group(&binder, "Binder");
+    deleted.deleted = true;
+    push(
+        &ann,
+        Changes {
+            groups: vec![deleted],
+            ..Default::default()
+        },
+    );
+    let after = read_from(emptied.cursor);
+    assert_eq!(after.cursor, shared().version);
+    assert!(after.groups[0].deleted && after.groups[0].name.is_empty());
+    assert!(after.collection.is_empty() && after.group_cards.is_empty());
+
+    share(&ann, Visibility::Private);
+    assert_eq!(code(read(&bob, &ann_account, 0, None)), ErrorCode::NotFound);
+    assert_eq!(code(read(&ann, &bob_account, 0, None)), ErrorCode::NotFound);
 }
 
 #[test]

@@ -640,9 +640,10 @@ impl FriendsView {
             .unwrap_or(snapshot.profile.collection_visibility);
         let shared = visibility == Visibility::Friends;
         let explanation = if shared {
-            "Every friend can see your cards and how many you have. They can't change anything."
+            "Every friend can see your cards, how many you have, and all your groups, wishlists \
+             included. They can't change anything."
         } else {
-            "Your collection is private: only you can see it."
+            "Your collection and groups are private: only you can see them."
         };
         v_flex()
             .gap_2()
@@ -650,7 +651,7 @@ impl FriendsView {
             .child(username)
             .child(
                 Switch::new("friends-visibility")
-                    .label("Friends can see my collection")
+                    .label("Share my collection and groups")
                     .checked(shared)
                     .disabled(self.visibility_pending.is_some())
                     .on_click(

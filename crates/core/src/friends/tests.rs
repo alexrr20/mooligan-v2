@@ -50,6 +50,10 @@ struct Person {
     version: i64,
     /// By slot: the version of its last change, and the row.
     rows: BTreeMap<[String; 4], (i64, CollectionRow)>,
+    /// By id.
+    groups: BTreeMap<String, (i64, GroupRow)>,
+    /// By group and card.
+    group_cards: BTreeMap<[String; 2], (i64, GroupCardRow)>,
 }
 
 impl Person {
@@ -102,6 +106,8 @@ impl FakeServer {
                 epoch: ids::new_id(),
                 version: 0,
                 rows: BTreeMap::new(),
+                groups: BTreeMap::new(),
+                group_cards: BTreeMap::new(),
             },
         );
     }
@@ -135,6 +141,47 @@ impl FakeServer {
                 row.lang.clone(),
             ];
             p.rows.insert(key, (p.version, row));
+        });
+    }
+
+    /// Make a group of the friend `id`, or rename it; without a name, delete
+    /// it.
+    fn set_group(&self, id: &str, group: &str, name: Option<&str>) {
+        self.with(|s| {
+            let p = s.friends.get_mut(id).unwrap();
+            p.version += 1;
+            let row = GroupRow {
+                id: group.into(),
+                name: name.unwrap_or_default().into(),
+                kind: if group == "wish" { "wanted" } else { "owned" }.into(),
+                deleted: name.is_none(),
+                created_at: 1,
+                updated_at: p.version,
+            };
+            p.groups.insert(group.into(), (p.version, row));
+            if name.is_none() {
+                p.group_cards.retain(|k, _| k[0] != group);
+            }
+        });
+    }
+
+    /// Set a card's copies in a group of the friend `id` (nonfoil, nm, en).
+    fn set_in_group(&self, id: &str, group: &str, card: usize, quantity: i64) {
+        self.with(|s| {
+            let p = s.friends.get_mut(id).unwrap();
+            p.version += 1;
+            let row = GroupCardRow {
+                group_id: group.into(),
+                card_id: card_id(card),
+                finish: "nonfoil".into(),
+                condition: "nm".into(),
+                lang: "en".into(),
+                oracle_id: format!("oracle-{}", card / 2),
+                quantity,
+                updated_at: p.version,
+            };
+            let key = [group.into(), row.card_id.clone()];
+            p.group_cards.insert(key, (p.version, row));
         });
     }
 
@@ -188,19 +235,35 @@ impl SocialServer for FakeServer {
         if request.epoch.as_ref().is_some_and(|e| *e != p.epoch) || request.cursor > p.version {
             return Err(refused(ErrorCode::Resync));
         }
-        let mut rows: Vec<&(i64, CollectionRow)> = (p.rows.values())
-            .filter(|(v, _)| *v > request.cursor)
+        let mut versions: Vec<i64> = (p.rows.values().map(|r| r.0))
+            .chain(p.groups.values().map(|r| r.0))
+            .chain(p.group_cards.values().map(|r| r.0))
+            .filter(|v| *v > request.cursor)
             .collect();
-        rows.sort_by_key(|(v, _)| *v);
-        let more = rows.len() > self.page_rows;
-        rows.truncate(self.page_rows);
+        versions.sort_unstable();
+        let more = versions.len() > self.page_rows;
+        versions.truncate(self.page_rows);
+        let cursor = versions.last().copied().unwrap_or(request.cursor);
+        let page = request.cursor + 1..=cursor;
         Ok(FriendCollectionPage {
-            cursor: rows.last().map_or(request.cursor, |(v, _)| *v),
+            cursor,
             more,
             epoch: p.epoch.clone(),
-            collection: rows.into_iter().map(|(_, r)| r.clone()).collect(),
+            collection: rows_in(p.rows.values(), &page),
+            groups: rows_in(p.groups.values(), &page),
+            group_cards: rows_in(p.group_cards.values(), &page),
         })
     }
+}
+
+/// The rows with a version in `page`, in order.
+fn rows_in<'a, T: Clone + 'a>(
+    rows: impl Iterator<Item = &'a (i64, T)>,
+    page: &std::ops::RangeInclusive<i64>,
+) -> Vec<T> {
+    let mut rows: Vec<_> = rows.filter(|(v, _)| page.contains(v)).collect();
+    rows.sort_by_key(|(v, _)| *v);
+    rows.into_iter().map(|(_, r)| r.clone()).collect()
 }
 
 /// Runs `during` once, after the server answered the first read of a
@@ -265,6 +328,13 @@ fn copy(conn: &Connection, friend: &str) -> BTreeMap<[String; 4], i64> {
     .unwrap()
 }
 
+/// The local copy of `friend`'s groups: name → copies.
+fn groups_copy(conn: &Connection, friend: &str) -> Vec<(String, u32)> {
+    (groups(conn, friend).unwrap().into_iter())
+        .map(|g| (g.group.name, g.copies))
+        .collect()
+}
+
 /// Where the copy of `friend`'s collection is read up to.
 fn cursor(conn: &Connection, friend: &str) -> (i64, Option<String>) {
     conn.query_row(
@@ -288,6 +358,8 @@ fn assert_empty(conn: &Connection) {
         "friend_requests",
         "friend_blocks",
         "friend_collection",
+        "friend_groups",
+        "friend_group_cards",
     ] {
         assert_eq!(count(conn, table), 0, "{table}");
     }
@@ -406,6 +478,75 @@ fn new_entries_merge_and_a_new_epoch_replaces_the_copy() {
     assert_eq!(server.take_requests(), [("ann".into(), request(0, None))]);
     assert_eq!(copy(&conn, "ann"), server.person("ann").live());
     assert_eq!(cursor(&conn, "ann"), (2, Some(server.person("ann").epoch)));
+}
+
+#[test]
+fn groups_come_with_the_collection() {
+    // One row a page: cards come without the group they're in, if it was
+    // renamed since.
+    for page_rows in [1, 2, 1000] {
+        let conn = signed_in();
+        let server = FakeServer::with_page_rows(page_rows);
+        server.befriend("ann", true);
+        server.befriend("bob", true);
+        server.set("ann", 0, 3);
+        server.set_group("ann", "bind", Some("Binder"));
+        server.set_in_group("ann", "bind", 0, 2);
+        server.set_group("ann", "wish", Some("A wishlist"));
+        server.set_in_group("ann", "wish", 4, 1);
+        server.set_in_group("ann", "wish", 5, 1);
+        server.set_group("ann", "bind", Some("Trades"));
+        server.set_group("bob", "bind", Some("Bob's"));
+        assert_eq!(
+            refresh_now(&conn, &server).collections_changed,
+            ["ann", "bob"]
+        );
+        let named = |groups: &[(&str, u32)]| -> Vec<(String, u32)> {
+            groups.iter().map(|(g, n)| (g.to_string(), *n)).collect()
+        };
+        assert_eq!(
+            groups_copy(&conn, "ann"),
+            named(&[("Trades", 2), ("A wishlist", 2)])
+        );
+        assert_eq!(groups_copy(&conn, "bob"), named(&[("Bob's", 0)]));
+        // They're not the user's, and don't add to what ann has.
+        assert!(crate::groups::list(&conn).unwrap().is_empty());
+        assert!(!crate::sync::engine::has_local_changes(&conn).unwrap());
+        assert_eq!(snapshot(&conn).unwrap().unwrap().friends[0].copies, 3);
+
+        // A change of only the groups is one too.
+        server.set_in_group("ann", "wish", 4, 0);
+        server.set_in_group("ann", "wish", 5, 3);
+        server.set_group("ann", "bind", None);
+        assert_eq!(refresh_now(&conn, &server).collections_changed, ["ann"]);
+        assert_eq!(groups_copy(&conn, "ann"), named(&[("A wishlist", 3)]));
+        assert_eq!(count(&conn, "friend_group_cards"), 1);
+        assert_eq!(refresh_now(&conn, &server), Refreshed::default());
+
+        // Restored from a backup: replaced, like the collection.
+        server.with(|s| {
+            let ann = s.friends.get_mut("ann").unwrap();
+            ann.epoch = ids::new_id();
+            ann.groups.clear();
+            ann.group_cards.clear();
+        });
+        refresh_now(&conn, &server);
+        assert!(groups_copy(&conn, "ann").is_empty());
+        assert_eq!(count(&conn, "friend_group_cards"), 0);
+
+        // They go with the collection.
+        server.set_group("ann", "bind", Some("Binder"));
+        server.set_in_group("ann", "bind", 0, 1);
+        refresh_now(&conn, &server);
+        assert_eq!(groups_copy(&conn, "ann"), named(&[("Binder", 1)]));
+        server.with(|s| s.friends.get_mut("ann").unwrap().shares = false);
+        refresh_now(&conn, &server);
+        assert!(groups_copy(&conn, "ann").is_empty());
+        assert_eq!(count(&conn, "friend_group_cards"), 0);
+        server.with(|s| s.friends.remove("bob"));
+        refresh_now(&conn, &server);
+        assert_eq!(count(&conn, "friend_groups"), 0);
+    }
 }
 
 #[test]
@@ -954,6 +1095,46 @@ fn copy_stats_match_the_collection() {
     collection::add(&conn, &Slot::new("krenko"), 1).unwrap();
     assert_eq!(collection_stats(&conn, "ann").unwrap().copies, 25);
     assert_eq!(collection::stats(&conn).unwrap().copies, 26);
+}
+
+#[test]
+fn a_friends_group_lists_like_the_collection() {
+    let conn = crate::decks::tests::catalog();
+    put_own(&conn, ROWS);
+    put_copy(&conn, "ann", &[]);
+    conn.execute_batch(
+        "INSERT INTO friend_groups VALUES ('ann', 'g', 'Binder', 'owned', 1, 1),
+                                          ('ann', 'h', 'New kind', 'borrowed', 1, 1);
+         INSERT INTO friend_group_cards
+             SELECT 'ann', 'g', card_id, finish, condition, lang, oracle_id, quantity, updated_at
+             FROM collection_cards;
+         INSERT INTO friend_group_cards
+             VALUES ('ann', 'h', 'guide', 'nonfoil', 'nm', 'en', 'o-guide', 7, 1);",
+    )
+    .unwrap();
+    // The unknown finish isn't counted, nor the unknown kind of group shown.
+    assert_eq!(groups_copy(&conn, "ann"), [("Binder".to_string(), 24)]);
+    let opts = ListOptions {
+        query: "t:instant".into(),
+        limit: 2,
+        offset: 1,
+        ..Default::default()
+    };
+    let cards = |page: CollectionPage| -> Vec<_> {
+        (page.entries.into_iter())
+            .map(|e| (e.slot(), e.quantity))
+            .collect()
+    };
+    let own = collection::list(&conn, &opts).unwrap();
+    let theirs = group_cards(&conn, "ann", "g", &opts).unwrap();
+    assert_eq!(theirs.total, own.total);
+    assert_eq!(cards(theirs), cards(own));
+    assert_eq!(
+        group_stats(&conn, "ann", "g").unwrap(),
+        collection::stats(&conn).unwrap()
+    );
+    assert_eq!(group_stats(&conn, "bob", "g").unwrap(), Stats::default());
+    assert_eq!(collection_stats(&conn, "ann").unwrap(), Stats::default());
 }
 
 #[test]

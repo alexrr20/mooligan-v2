@@ -1,14 +1,16 @@
 //! The main window's root view and router: a custom title bar with the
-//! Search / Decks / Collection / Friends / Sets switcher (and the search box on the Search
+//! Home / Search / Decks / Collection / Friends / Sets switcher (and the search box on the Search
 //! tab), the current tab's view below, and the card detail panel on the
 //! right when a card is open (on any tab).
 
-use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, TitlebarOptions, Window,
-    WindowOptions, div, point, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
+    Subscription, TitlebarOptions, Window, WindowOptions, div, point, px, rgb,
 };
+use mooligan_core::news::Feed;
 use mooligan_core::sets::CardSet;
 
 use crate::account_dialog;
@@ -21,6 +23,7 @@ use crate::decks_view::{DecksEvent, DecksView};
 use crate::filter_bar::FilterBar;
 use crate::friends::Friends;
 use crate::friends_view::{FriendsEvent, FriendsView};
+use crate::home_view::{HomeEvent, HomeView};
 use crate::image_cache::LruImageCache;
 use crate::search_view::{SearchEvent, SearchView};
 use crate::set_page::{SetPage, SetPageEvent};
@@ -35,11 +38,17 @@ const DECODED_IMAGES: usize = 160;
 
 /// Height of the title bar, which doubles as the search toolbar.
 const TITLE_BAR_HEIGHT: f32 = 44.;
-/// Width of the title bar's side slots (the tab switcher, and the search
-/// summary and account button). Equal widths keep the search box centered in the window.
-/// The switcher's five tabs must fit (checked by a test).
-pub(crate) const TITLE_BAR_SIDE: f32 = 330.;
-/// Padding on either side of each tab's label in the switcher.
+/// Width of the title bar's slot for the tab switcher, whose six tabs must
+/// fit (checked by a test).
+pub(crate) const TITLE_BAR_SIDE: f32 = 450.;
+/// The narrowest window that leaves room for the search box beside the tabs.
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 1055.;
+/// The search box's widest; it narrows with the window.
+const SEARCH_WIDTH: f32 = 480.;
+/// Width kept for the search summary, so the search box doesn't resize as the
+/// summary changes.
+const SUMMARY_WIDTH: f32 = 160.;
+/// Padding on either side of each tab in the switcher.
 const TAB_PADDING: f32 = 8.;
 /// macOS traffic light buttons are this tall; they're centered in the bar.
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
@@ -60,17 +69,16 @@ pub fn window_options() -> WindowOptions {
 }
 
 /// The window's title bar: `start` (the tab switcher, or the app name),
-/// `center` (the search box), and `end` (the search summary and the account
-/// button). It drags the window, zooms it on double click, and draws the window buttons on Windows
-/// and Linux.
+/// and, on the right, `search` (the search summary and box) and `account` (the
+/// account button). It drags the window, zooms it on double click, and draws
+/// the window buttons on Windows and Linux.
 fn title_bar(
     start: Option<AnyElement>,
-    center: Option<AnyElement>,
-    end: impl IntoIterator<Item = AnyElement>,
+    search: Option<(AnyElement, AnyElement)>,
+    account: Option<AnyElement>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let side = px(TITLE_BAR_SIDE);
     let bar = TitleBar::new().h(px(TITLE_BAR_HEIGHT));
     // Clear the traffic lights, which sit further in than in a stock bar.
     #[cfg(target_os = "macos")]
@@ -79,7 +87,7 @@ fn title_bar(
         .border_color(theme.border)
         .child(
             h_flex()
-                .w(side)
+                .w(px(TITLE_BAR_SIDE))
                 .flex_shrink_0()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -90,17 +98,26 @@ fn title_bar(
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .justify_center()
-                .children(center.map(|c| div().w_full().max_w(px(640.)).child(c))),
-        )
-        .child(
-            h_flex()
-                .w(side)
-                .flex_shrink_0()
                 .justify_end()
                 .gap_2()
                 .pr_3()
-                .children(end),
+                .when_some(search, |bar, (summary, input)| {
+                    bar.child(
+                        h_flex()
+                            .w(px(SUMMARY_WIDTH))
+                            .flex_shrink_0()
+                            .justify_end()
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(SEARCH_WIDTH))
+                            .child(input),
+                    )
+                })
+                .children(account),
         )
 }
 
@@ -109,6 +126,7 @@ fn title_bar(
 pub struct Startup {
     pub query: Option<String>,
     pub card: Option<String>,
+    /// Without one: Search if there's a query, otherwise Home.
     pub tab: Option<Tab>,
     pub deck: Option<String>,
     /// A deck list to import through the import dialog (dev flag).
@@ -118,6 +136,7 @@ pub struct Startup {
 /// The top-level sections, in switcher order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Home,
     Search,
     Decks,
     Collection,
@@ -126,18 +145,59 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
+        Tab::Home,
         Tab::Search,
         Tab::Decks,
         Tab::Collection,
         Tab::Friends,
         Tab::Sets,
     ];
-    const LABELS: [&'static str; 5] = ["Search", "Decks", "Collection", "Friends", "Sets"];
+
+    /// The tab's button in the switcher.
+    fn segment(self) -> ui::Segment {
+        let (label, icon): (_, &'static [u8]) = match self {
+            Tab::Home => ("Home", include_bytes!("../assets/icons/home.svg")),
+            Tab::Search => ("Search", include_bytes!("../assets/icons/search.svg")),
+            Tab::Decks => ("Decks", include_bytes!("../assets/icons/decks.svg")),
+            Tab::Collection => (
+                "Collection",
+                include_bytes!("../assets/icons/collection.svg"),
+            ),
+            Tab::Friends => ("Friends", include_bytes!("../assets/icons/friends.svg")),
+            Tab::Sets => ("Sets", include_bytes!("../assets/icons/sets.svg")),
+        };
+        ui::Segment {
+            label,
+            icon: Some(icon),
+            colors: Some(self.colors()),
+        }
+    }
+
+    /// The tab's colors while selected, each pair from one of the stickers in
+    /// Allo's specimen, but for Home's yellow. They bring their own background, so they suit light
+    /// and dark themes alike.
+    fn colors(self) -> ui::SegmentColors {
+        let (fill, ink) = match self {
+            Tab::Home => (0xffe14a, 0x5a3e00),
+            Tab::Search => (0x00a6ff, 0x020a77),
+            Tab::Decks => (0xff9f2e, 0x732600),
+            Tab::Collection => (0x12ffa2, 0x025a37),
+            Tab::Friends => (0xff5585, 0x690019),
+            Tab::Sets => (0xd3cbff, 0x5d10ba),
+        };
+        ui::SegmentColors {
+            fill: rgb(fill),
+            ink: rgb(ink),
+        }
+    }
 }
 
 pub struct MooliganApp {
     content: Content,
+    /// Has the focus when nothing in particular does: shortcuts only reach
+    /// the app while something inside it is focused.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -161,6 +221,7 @@ struct Ready {
     catalog: Catalog,
     decoded: Entity<LruImageCache>,
     tab: Tab,
+    home: Entity<HomeView>,
     search: Entity<SearchView>,
     filters: Entity<FilterBar>,
     grid: Entity<CardGrid>,
@@ -174,6 +235,7 @@ impl MooliganApp {
     pub fn new(
         catalog: Result<Catalog, OpenError>,
         user: Option<Result<(UserData, sync::Config), String>>,
+        news: Feed,
         startup: Startup,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -183,6 +245,12 @@ impl MooliganApp {
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
         })];
+        // What had the focus was closed. A dialog looks after its own.
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            if !window.has_active_dialog(cx) {
+                this.focus.focus(window, cx);
+            }
+        }));
 
         let content = match catalog {
             Ok(catalog) => {
@@ -223,10 +291,28 @@ impl MooliganApp {
                     Some(Err(e)) => Err(e),
                     None => Err("no user database".to_string()),
                 };
+                let home = cx.new(|cx| {
+                    let user = (user.as_ref().ok()).map(|v| (v.user.clone(), v.friends.clone()));
+                    HomeView::new(catalog.clone(), user, news, decoded.clone(), cx)
+                });
+                subscriptions.push(
+                    cx.subscribe_in(&home, window, |this, _, event, window, cx| {
+                        this.home_event(event, window, cx)
+                    }),
+                );
+                subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+                    if window.is_window_active()
+                        && let Some(ready) = this.ready()
+                        && ready.tab == Tab::Home
+                    {
+                        ready.home.update(cx, |home, cx| home.show(cx));
+                    }
+                }));
                 Content::Ready(Box::new(Ready {
                     catalog,
                     decoded,
-                    tab: Tab::Search,
+                    tab: Tab::Home,
+                    home,
                     search,
                     filters,
                     grid,
@@ -241,6 +327,7 @@ impl MooliganApp {
 
         let mut this = Self {
             content,
+            focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
         if let Some(ready) = this.ready()
@@ -249,10 +336,13 @@ impl MooliganApp {
             let search = ready.search.clone();
             search.update(cx, |search, cx| search.set_query(query, window, cx));
         }
-        if let Some(tab) = startup.tab {
-            this.set_tab(tab, window, cx);
-        }
+        let tab = startup.tab.unwrap_or(match startup.query {
+            Some(_) => Tab::Search,
+            None => Tab::Home,
+        });
+        this.set_tab(tab, window, cx);
         if let Some(deck) = startup.deck {
+            this.set_tab(Tab::Decks, window, cx);
             this.open_deck(deck, window, cx);
         }
         if let Some(id) = &startup.card {
@@ -266,6 +356,46 @@ impl MooliganApp {
             .detach();
         }
         this
+    }
+
+    fn home_event(&mut self, event: &HomeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            HomeEvent::OpenSet(set) => {
+                self.set_tab(Tab::Sets, window, cx);
+                self.open_set(set.clone(), window, cx);
+            }
+            HomeEvent::OpenDeck(id) => {
+                self.set_tab(Tab::Decks, window, cx);
+                self.open_deck(id.clone(), window, cx);
+            }
+            HomeEvent::OpenCard(id) => self.open_card(id, None, cx),
+            HomeEvent::Show(tab) => self.show_list(*tab, window, cx),
+            // The Decks tab opens the deck once there is one.
+            HomeEvent::NewDeck | HomeEvent::ImportDeck => {
+                let Some(ready) = self.ready() else { return };
+                let Ok(views) = &ready.user else { return };
+                views.decks.clone().update(cx, |decks, cx| {
+                    if matches!(event, HomeEvent::NewDeck) {
+                        decks.new_deck(window, cx);
+                    } else {
+                        decks.open_import(window, cx);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Go to a tab, and there to the list of everything rather than the deck
+    /// or set that was open.
+    fn show_list(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ready) = self.ready() {
+            match (tab, &mut ready.user) {
+                (Tab::Decks, Ok(views)) => views.editor = None,
+                (Tab::Sets, _) => ready.set_page = None,
+                _ => {}
+            }
+        }
+        self.set_tab(tab, window, cx);
     }
 
     fn import_deck(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,6 +467,14 @@ impl MooliganApp {
     }
 
     #[cfg(test)]
+    pub fn tab(&self) -> Tab {
+        match &self.content {
+            Content::Ready(ready) => ready.tab,
+            Content::NoCatalog(_) => panic!("no catalog"),
+        }
+    }
+
+    #[cfg(test)]
     pub fn account(&self) -> Entity<AccountSync> {
         self.user_views_for_test().account.clone()
     }
@@ -344,6 +482,11 @@ impl MooliganApp {
     #[cfg(test)]
     pub fn decks(&self) -> Entity<DecksView> {
         self.user_views_for_test().decks.clone()
+    }
+
+    #[cfg(test)]
+    pub fn collection(&self) -> Entity<CollectionView> {
+        self.user_views_for_test().collection.clone()
     }
 
     #[cfg(test)]
@@ -373,6 +516,7 @@ impl MooliganApp {
     }
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.focus.clone();
         let Some(ready) = self.ready() else { return };
         if ready.tab == tab {
             // Clicking Decks again goes back to the deck list.
@@ -387,6 +531,11 @@ impl MooliganApp {
             }
         }
         ready.tab = tab;
+        // Unless the tab has something better to focus.
+        window.focus(&focus, cx);
+        if tab == Tab::Home {
+            ready.home.update(cx, |home, cx| home.show(cx));
+        }
         if tab == Tab::Search {
             let search = ready.search.clone();
             search.update(cx, |search, cx| search.focus(window, cx));
@@ -523,17 +672,23 @@ impl MooliganApp {
         }
     }
 
-    fn render_tab_switcher(&self, tab: Tab, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tab_switcher(
+        &self,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let this = cx.entity().downgrade();
         let selected = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
-        ui::segmented_padded(
+        ui::segmented_sliding(
             "tabs",
-            &Tab::LABELS,
+            &Tab::ALL.map(Tab::segment),
             selected,
             px(TAB_PADDING),
             move |i, window, cx| {
                 let _ = this.update(cx, |this, cx| this.set_tab(Tab::ALL[i], window, cx));
             },
+            window,
             cx,
         )
     }
@@ -546,7 +701,7 @@ impl Render for MooliganApp {
             Content::NoCatalog(error) => return no_catalog(error, cx).into_any_element(),
         };
         let tab = ready.tab;
-        let switcher = self.render_tab_switcher(tab, cx);
+        let switcher = self.render_tab_switcher(tab, window, cx);
         let Content::Ready(ready) = &self.content else {
             unreachable!()
         };
@@ -560,11 +715,12 @@ impl Render for MooliganApp {
         };
         let grid_width = window.viewport_size().width - panel;
         ready.grid.update(cx, |grid, _| grid.set_width(grid_width));
+        ready.home.update(cx, |home, _| home.set_width(grid_width));
         if let Some(page) = &ready.set_page {
             page.update(cx, |page, cx| page.set_width(grid_width, cx));
         }
 
-        let (center, end, problem) = if tab == Tab::Search {
+        let (search, problem) = if tab == Tab::Search {
             let search = ready.search.read(cx);
             let input = search.render_input().into_any_element();
             let summary = search.render_summary(cx).into_any_element();
@@ -576,9 +732,9 @@ impl Render for MooliganApp {
                     .border_color(cx.theme().border)
                     .child(problem)
             });
-            (Some(input), Some(summary), problem)
+            (Some((summary, input)), problem)
         } else {
-            (None, None, None)
+            (None, None)
         };
 
         let account = ready
@@ -588,6 +744,7 @@ impl Render for MooliganApp {
             .and_then(|views| account_dialog::button(&views.account, cx));
 
         let body: AnyElement = match (tab, &ready.user) {
+            (Tab::Home, _) => ready.home.clone().into_any_element(),
             (Tab::Search, _) => v_flex()
                 .size_full()
                 .child(ready.filters.clone())
@@ -610,6 +767,12 @@ impl Render for MooliganApp {
         v_flex()
             .size_full()
             .bg(theme.background)
+            // On an element without a size, as clicking anywhere in one that
+            // tracks a focus takes the focus from the search box.
+            .child(div().absolute().size_0().track_focus(&self.focus))
+            .on_action(
+                cx.listener(|this, _: &ShowHome, window, cx| this.set_tab(Tab::Home, window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ShowSearch, window, cx| {
                     this.set_tab(Tab::Search, window, cx)
@@ -627,12 +790,7 @@ impl Render for MooliganApp {
             .on_action(
                 cx.listener(|this, _: &ShowSets, window, cx| this.set_tab(Tab::Sets, window, cx)),
             )
-            .child(title_bar(
-                Some(switcher),
-                center,
-                end.into_iter().chain(account),
-                cx,
-            ))
+            .child(title_bar(Some(switcher), search, account, cx))
             .children(problem)
             .child(
                 h_flex()
@@ -648,8 +806,27 @@ impl Render for MooliganApp {
 
 gpui_kit::actions!(
     mooligan,
-    [ShowSearch, ShowDecks, ShowCollection, ShowFriends, ShowSets]
+    [
+        ShowHome,
+        ShowSearch,
+        ShowDecks,
+        ShowCollection,
+        ShowFriends,
+        ShowSets
+    ]
 );
+
+/// The shortcuts for switching tabs.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-1", ShowHome, None),
+        KeyBinding::new("cmd-2", ShowSearch, None),
+        KeyBinding::new("cmd-3", ShowDecks, None),
+        KeyBinding::new("cmd-4", ShowCollection, None),
+        KeyBinding::new("cmd-5", ShowFriends, None),
+        KeyBinding::new("cmd-6", ShowSets, None),
+    ]);
+}
 
 fn no_user_data(error: &str, cx: &Context<MooliganApp>) -> impl IntoElement {
     let theme = cx.theme();

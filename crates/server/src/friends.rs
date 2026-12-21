@@ -1,5 +1,5 @@
 //! Usernames, friend requests, friends, blocks, and reading a friend's
-//! collection. The rules are in [`mooligan_protocol`].
+//! collection and groups. The rules are in [`mooligan_protocol`].
 //!
 //! # Locks
 //!
@@ -22,9 +22,9 @@
 //! `KEY SHARE`.
 
 use mooligan_protocol::{
-    BlockedPerson, CollectionRow, ErrorCode, Friend, FriendCollectionPage, FriendCollectionRequest,
-    FriendRequest, MAX_BLOCKS, MAX_FRIENDS, MAX_OUTGOING_REQUESTS, Profile, ProfileUpdate,
-    RequestOutcome, SharedCollection, Social, Visibility, validate::normalize_username,
+    BlockedPerson, ErrorCode, Friend, FriendCollectionPage, FriendCollectionRequest, FriendRequest,
+    MAX_BLOCKS, MAX_FRIENDS, MAX_OUTGOING_REQUESTS, Profile, ProfileUpdate, RequestOutcome,
+    SharedCollection, Social, Visibility, validate::normalize_username,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::App;
 use crate::error::{ApiError, ApiResult};
 use crate::limits::FRIEND_REQUESTS_PER_USER;
+use crate::sync::{Rows, page};
 
 /// First key of the advisory locks (the second is the account's). Two-key
 /// locks never collide with one-key ones, like the migrations'.
@@ -72,8 +73,10 @@ pub async fn read_social(
     let friends: Vec<FriendRow> = sqlx::query_as(
         "SELECT u.id, coalesce(u.username, ''), (extract(epoch FROM f.created_at) * 1000)::bigint,
                 CASE WHEN u.collection_visibility = 'friends' THEN
-                    coalesce((SELECT max(c.version) FROM collection_cards c
-                              WHERE c.user_id = u.id), 0)
+                    -- Not `users.version`, which decks raise too.
+                    greatest((SELECT max(version) FROM collection_cards WHERE user_id = u.id),
+                             (SELECT max(version) FROM card_groups WHERE user_id = u.id),
+                             (SELECT max(version) FROM group_cards WHERE user_id = u.id), 0)
                 END,
                 u.epoch
          FROM friendships f JOIN users u ON u.id = f.friend_id
@@ -382,7 +385,7 @@ pub async fn unblock(app: &App, user_id: Uuid, other: Uuid) -> ApiResult<()> {
 }
 
 /// `POST /v1/friends/{id}/collection`: like a sync with no batch, of the
-/// friend's collection only.
+/// friend's collection and groups only.
 pub async fn collection(
     app: &App,
     user_id: Uuid,
@@ -416,36 +419,23 @@ pub async fn collection(
             "the collection must be read from the start",
         ));
     }
-    // One more than fits, to see whether there's more.
-    type Row = (Uuid, String, String, String, Uuid, i64, i64, i64);
-    let mut rows: Vec<Row> = sqlx::query_as(
-        "SELECT card_id, finish, condition, lang, oracle_id, quantity, updated_at, version
-         FROM collection_cards WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3",
+    let page = page(
+        &mut tx,
+        friend,
+        request.cursor,
+        app.page_rows,
+        epoch,
+        Rows::Shared,
     )
-    .bind(friend)
-    .bind(request.cursor)
-    .bind(app.page_rows as i64 + 1)
-    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let more = rows.len() > app.page_rows;
-    rows.truncate(app.page_rows);
     Ok(FriendCollectionPage {
-        cursor: rows.last().map_or(request.cursor, |r| r.7),
-        more,
-        epoch,
-        collection: rows
-            .into_iter()
-            .map(|r| CollectionRow {
-                card_id: r.0.to_string(),
-                finish: r.1,
-                condition: r.2,
-                lang: r.3,
-                oracle_id: r.4.to_string(),
-                quantity: r.5,
-                updated_at: r.6,
-            })
-            .collect(),
+        cursor: page.cursor,
+        more: page.more,
+        epoch: page.epoch,
+        collection: page.collection,
+        groups: page.groups,
+        group_cards: page.group_cards,
     })
 }
 

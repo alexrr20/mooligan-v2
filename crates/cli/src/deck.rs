@@ -291,7 +291,7 @@ fn load(conn: &Connection, deck: &Deck) -> Result<DeckList> {
 }
 
 /// Shortest id prefix length (at least 8) that tells all `ids` apart.
-fn prefix_len(ids: &[&str]) -> usize {
+pub fn prefix_len(ids: &[&str]) -> usize {
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     let common = sorted

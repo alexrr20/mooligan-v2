@@ -9,7 +9,9 @@ use mooligan_core::decklist::Style;
 use mooligan_core::model::{Condition, Finish};
 use rusqlite::Connection;
 
-use crate::common::{parse_count, print_report, read_input, resolve_card, usd, write_output};
+use crate::common::{
+    CardRef, parse_count, print_report, read_input, resolve_card, usd, write_output,
+};
 
 #[derive(Subcommand)]
 pub enum CollectionCommand {
@@ -67,22 +69,22 @@ pub enum CollectionCommand {
     Stats,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct SlotArgs {
     #[arg(long, group = "finish")]
     foil: bool,
     #[arg(long, group = "finish")]
     etched: bool,
-    /// Only for `remove`: just nonfoil copies.
+    /// Just nonfoil copies, where any would do.
     #[arg(long, group = "finish")]
     nonfoil: bool,
-    /// Card condition (default for `add`: nm).
+    /// Card condition (default when adding a new card: nm).
     #[arg(long, value_enum)]
     condition: Option<ConditionArg>,
 }
 
 impl SlotArgs {
-    fn finish(&self) -> Option<Finish> {
+    pub fn finish(&self) -> Option<Finish> {
         if self.foil {
             Some(Finish::Foil)
         } else if self.etched {
@@ -94,7 +96,7 @@ impl SlotArgs {
         }
     }
 
-    fn condition(&self) -> Option<Condition> {
+    pub fn condition(&self) -> Option<Condition> {
         self.condition.map(|c| match c {
             ConditionArg::Nm => Condition::NearMint,
             ConditionArg::Lp => Condition::LightlyPlayed,
@@ -227,18 +229,29 @@ pub fn print_entry(e: &CollectionEntry) {
     );
 }
 
-/// Remove `count` copies (`None`: all) of a card from the entries matching
-/// the printing (if named), finish and condition.
-fn remove(conn: &Connection, input: &str, count: Option<u32>, slot: &SlotArgs) -> Result<()> {
-    let card = resolve_card(conn, input)?;
+/// Those of a card's `entries` that match the printing (if named), finish
+/// and condition.
+pub fn matching(
+    entries: Vec<CollectionEntry>,
+    card: &CardRef,
+    slot: &SlotArgs,
+) -> Vec<CollectionEntry> {
     let finish = slot.finish().or(card.finish);
     let condition = slot.condition();
-    let entries: Vec<CollectionEntry> = collection::entries_for_card(conn, &card.oracle_id)?
+    entries
         .into_iter()
         .filter(|e| !card.exact_printing || e.card_id == card.card_id)
         .filter(|e| finish.is_none_or(|f| e.finish == f))
         .filter(|e| condition.is_none_or(|c| e.condition == c))
-        .collect();
+        .collect()
+}
+
+/// Remove `count` copies (`None`: all) of a card from the entries matching
+/// the printing (if named), finish and condition.
+fn remove(conn: &Connection, input: &str, count: Option<u32>, slot: &SlotArgs) -> Result<()> {
+    let card = resolve_card(conn, input)?;
+    let entries = collection::entries_for_card(conn, &card.oracle_id)?;
+    let entries = matching(entries, &card, slot);
     let label = if card.exact_printing {
         card.label()
     } else {
