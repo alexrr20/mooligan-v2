@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use mooligan_core::friends;
 use mooligan_core::sync::account::{self, Conflict};
 use mooligan_core::sync::client::{SERVER_ENV, default_server, device_name};
 use mooligan_core::sync::protocol::{Device, ErrorCode, VerifyResponse};
@@ -156,11 +157,11 @@ pub fn sync(conn: &Connection, tokens: &TokenStore) -> Result<()> {
     Ok(())
 }
 
-fn connect(conn: &Connection, tokens: &TokenStore) -> Result<Client> {
+pub(crate) fn connect(conn: &Connection, tokens: &TokenStore) -> Result<Client> {
     sync::connect(conn, tokens).map_err(explain)
 }
 
-fn explain(e: Error) -> anyhow::Error {
+pub(crate) fn explain(e: Error) -> anyhow::Error {
     match e {
         Error::SignedOut => anyhow::anyhow!("not signed in; see `mooligan account login`"),
         e => e.into(),
@@ -306,6 +307,9 @@ fn status(conn: &Connection, tokens: &TokenStore) -> Result<()> {
         return Ok(());
     };
     println!("signed in as {} on {}", link.email, link.server_url);
+    if let Some(username) = friends::snapshot(conn)?.and_then(|s| s.profile.username) {
+        println!("username {username}");
+    }
     match link.last_synced_at {
         Some(at) => println!("last synced {}", time(at)),
         None => println!("never synced"),
@@ -358,7 +362,7 @@ fn remove_device(conn: &Connection, tokens: &TokenStore, id: &str) -> Result<()>
 }
 
 /// `YYYY-MM-DD HH:MM UTC`
-fn time(ms: i64) -> String {
+pub(crate) fn time(ms: i64) -> String {
     let minutes = ms.div_euclid(60_000).rem_euclid(24 * 60);
     format!("{} {:02}:{:02} UTC", date(ms), minutes / 60, minutes % 60)
 }

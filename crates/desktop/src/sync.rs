@@ -6,6 +6,9 @@
 //!
 //! While nobody is signed in this never touches the network, and it never
 //! interrupts: problems are a state to look at, not a dialog.
+//!
+//! Friends ([`crate::friends`]) go through the same session: the [`Server`]
+//! has their calls, and [`Backend`] refreshes them and runs their actions.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,9 +17,11 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{AppContext as _, BackgroundExecutor, Context, EventEmitter, SharedString, Task};
+use mooligan_core::friends::{self, Refreshed, SocialServer};
 use mooligan_core::sync::account::{self, Conflict, Identity, Link};
 use mooligan_core::sync::protocol::{
-    Device, ErrorCode, Export, SyncRequest, SyncResponse, VerifyResponse,
+    Device, ErrorCode, Export, FriendCollectionPage, FriendCollectionRequest, Profile,
+    ProfileUpdate, RequestOutcome, Social, SyncRequest, SyncResponse, VerifyResponse, Visibility,
 };
 use mooligan_core::sync::{
     self, ApiError, Client, CollectionChoice, Db as _, Outcome, SyncLock, TokenStore, Transport,
@@ -49,6 +54,22 @@ pub trait Server: Transport + Send + Sync {
     fn logout(&self) -> Result<(), ApiError>;
     fn delete_account(&self) -> Result<(), ApiError>;
     fn export(&self) -> Result<Export, ApiError>;
+
+    // Friends: see the protocol's docs. `id` is the other person's account.
+    fn social(&self) -> Result<Social, ApiError>;
+    fn update_profile(&self, update: &ProfileUpdate) -> Result<Profile, ApiError>;
+    fn send_friend_request(&self, username: &str) -> Result<RequestOutcome, ApiError>;
+    fn accept_friend_request(&self, id: &str) -> Result<(), ApiError>;
+    /// Decline theirs, or cancel yours.
+    fn delete_friend_request(&self, id: &str) -> Result<(), ApiError>;
+    fn remove_friend(&self, id: &str) -> Result<(), ApiError>;
+    fn block(&self, id: &str) -> Result<(), ApiError>;
+    fn unblock(&self, id: &str) -> Result<(), ApiError>;
+    fn friend_collection(
+        &self,
+        id: &str,
+        request: &FriendCollectionRequest,
+    ) -> Result<FriendCollectionPage, ApiError>;
 }
 
 impl Server for Client {
@@ -78,6 +99,61 @@ impl Server for Client {
 
     fn export(&self) -> Result<Export, ApiError> {
         Client::export(self)
+    }
+
+    fn social(&self) -> Result<Social, ApiError> {
+        Client::social(self)
+    }
+
+    fn update_profile(&self, update: &ProfileUpdate) -> Result<Profile, ApiError> {
+        Client::update_profile(self, update)
+    }
+
+    fn send_friend_request(&self, username: &str) -> Result<RequestOutcome, ApiError> {
+        Client::send_friend_request(self, username)
+    }
+
+    fn accept_friend_request(&self, id: &str) -> Result<(), ApiError> {
+        Client::accept_friend_request(self, id)
+    }
+
+    fn delete_friend_request(&self, id: &str) -> Result<(), ApiError> {
+        Client::delete_friend_request(self, id)
+    }
+
+    fn remove_friend(&self, id: &str) -> Result<(), ApiError> {
+        Client::remove_friend(self, id)
+    }
+
+    fn block(&self, id: &str) -> Result<(), ApiError> {
+        Client::block(self, id)
+    }
+
+    fn unblock(&self, id: &str) -> Result<(), ApiError> {
+        Client::unblock(self, id)
+    }
+
+    fn friend_collection(
+        &self,
+        id: &str,
+        request: &FriendCollectionRequest,
+    ) -> Result<FriendCollectionPage, ApiError> {
+        Client::friend_collection(self, id, request)
+    }
+}
+
+/// So [`friends::refresh`] can use any [`Server`].
+impl SocialServer for dyn Server {
+    fn social(&self) -> Result<Social, ApiError> {
+        Server::social(self)
+    }
+
+    fn friend_collection(
+        &self,
+        friend_id: &str,
+        request: &FriendCollectionRequest,
+    ) -> Result<FriendCollectionPage, ApiError> {
+        Server::friend_collection(self, friend_id, request)
     }
 }
 
@@ -119,6 +195,8 @@ impl Config {
 pub struct Failure {
     pub kind: FailureKind,
     pub message: SharedString,
+    /// What the server answered, if it did.
+    pub code: Option<ErrorCode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +217,7 @@ pub enum FailureKind {
 }
 
 impl Failure {
-    fn new(kind: FailureKind, message: &str) -> Self {
+    pub(crate) fn new(kind: FailureKind, message: &str) -> Self {
         // Errors are worded to follow "error: "; here they stand alone.
         let mut chars = message.chars();
         let message = chars
@@ -149,6 +227,7 @@ impl Failure {
         Failure {
             kind,
             message: message.into(),
+            code: None,
         }
     }
 
@@ -176,7 +255,14 @@ impl From<sync::Error> for Failure {
             // longer than a sync waits. Tried again later, like any failure.
             _ => FailureKind::Other,
         };
-        Failure::new(kind, &e.to_string())
+        let code = match &e {
+            sync::Error::Api(api) => api.code(),
+            _ => None,
+        };
+        Failure {
+            code,
+            ..Failure::new(kind, &e.to_string())
+        }
     }
 }
 
@@ -449,6 +535,120 @@ impl Backend {
         let session = self.session()?;
         attempt(|| Ok(session.server.remove_device(id)?))
     }
+
+    /// The session, if it's still the sign-in `identity`'s: what the user
+    /// saw when they asked for something.
+    fn session_of(&self, identity: &Identity) -> Result<Session, Failure> {
+        let session = self.session()?;
+        if session.identity != *identity {
+            return Err(sync::Error::AccountChanged.into());
+        }
+        Ok(session)
+    }
+
+    /// Sign out here if the server no longer takes this device's token. If
+    /// that fails (another program may have the lock), so does the result:
+    /// the sign-in isn't over until it's gone from the database, and the next
+    /// sync tries again.
+    fn check_expired<T>(
+        &self,
+        session: &Session,
+        result: Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if let Err(e) = &result
+            && e.kind == FailureKind::Expired
+        {
+            self.forget(&session.identity)?;
+            self.drop_session(&session.identity);
+        }
+        result
+    }
+
+    /// Fetch the friends of the sign-in `identity` and bring the local copies
+    /// of their collections up to date.
+    pub fn refresh_friends(&self, identity: &Identity) -> Result<Refreshed, Failure> {
+        let session = self.session_of(identity)?;
+        let result = attempt(|| friends::refresh(&self.user, &&*session.server, &session.identity));
+        self.check_expired(&session, result)
+    }
+
+    /// Do `action` for the sign-in `identity`. [`Self::refresh_friends`]
+    /// shows its effect.
+    pub fn friend_action(
+        &self,
+        identity: &Identity,
+        action: &FriendAction,
+    ) -> Result<Acted, Failure> {
+        let session = self.session_of(identity)?;
+        let server = &session.server;
+        let result = attempt(|| {
+            Ok(match action {
+                FriendAction::SetUsername(name) => {
+                    let update = ProfileUpdate {
+                        username: Some(name.clone()),
+                        ..ProfileUpdate::default()
+                    };
+                    Acted::Profile(server.update_profile(&update)?)
+                }
+                FriendAction::SetVisibility(visibility) => {
+                    let update = ProfileUpdate {
+                        collection_visibility: Some(*visibility),
+                        ..ProfileUpdate::default()
+                    };
+                    Acted::Profile(server.update_profile(&update)?)
+                }
+                FriendAction::SendRequest(name) => {
+                    Acted::Request(server.send_friend_request(name)?)
+                }
+                FriendAction::Accept(id) => {
+                    server.accept_friend_request(id)?;
+                    Acted::Done
+                }
+                FriendAction::DeleteRequest(id) => {
+                    server.delete_friend_request(id)?;
+                    Acted::Done
+                }
+                FriendAction::RemoveFriend(id) => {
+                    server.remove_friend(id)?;
+                    Acted::Done
+                }
+                FriendAction::Block(id) => {
+                    server.block(id)?;
+                    Acted::Done
+                }
+                FriendAction::Unblock(id) => {
+                    server.unblock(id)?;
+                    Acted::Done
+                }
+            })
+        });
+        self.check_expired(&session, result)
+    }
+}
+
+/// What the server answered to a [`FriendAction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acted {
+    Done,
+    /// The profile after the change.
+    Profile(Profile),
+    Request(RequestOutcome),
+}
+
+/// Something the user does about friends. Ids are the other person's
+/// account id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FriendAction {
+    /// Already normalized.
+    SetUsername(String),
+    SetVisibility(Visibility),
+    SendRequest(String),
+    Accept(String),
+    /// Decline theirs, or cancel yours.
+    DeleteRequest(String),
+    RemoveFriend(String),
+    Block(String),
+    Unblock(String),
 }
 
 /// A token the server gave out that this database doesn't use yet. Dropping
@@ -504,6 +704,8 @@ pub enum AccountEvent {
     SignInFailed(SharedString),
     /// [`AccountSync::delete_account`] didn't work; still signed in.
     DeleteFailed(SharedString),
+    /// A sync went through: a good time to look for news about friends.
+    Synced,
 }
 
 pub struct AccountSync {
@@ -750,6 +952,9 @@ impl AccountSync {
                 self.link = report.link;
                 self.health = Health::Fine;
                 self.failures = 0;
+                if self.link.is_some() {
+                    cx.emit(AccountEvent::Synced);
+                }
             }
             Err(failure) => {
                 self.failures += 1;
@@ -771,10 +976,7 @@ impl AccountSync {
             }
         }
         if self.link.is_none() {
-            self.epoch += 1;
-            self.edit_timer = None;
-            // Another program may have signed in again meanwhile.
-            self.look_up(cx);
+            self.lost(cx);
             return;
         }
         let again = std::mem::take(&mut self.again);
@@ -793,6 +995,34 @@ impl AccountSync {
             Trigger::Timer,
             cx,
         ));
+    }
+
+    /// No longer signed in, found out by a sync or another request.
+    fn lost(&mut self, cx: &mut Context<Self>) {
+        self.epoch += 1;
+        self.edit_timer = None;
+        // Another program may have signed in again meanwhile.
+        self.look_up(cx);
+    }
+
+    /// Something other than a sync (friends) found that the sign-in
+    /// `identity` is over: the server signed this device out (and
+    /// [`Backend`] signed out here), or another program signed out. As when
+    /// a sync finds it.
+    pub fn session_lost(&mut self, identity: &Identity, kind: FailureKind, cx: &mut Context<Self>) {
+        if self.link.as_ref().map(Link::identity).as_ref() != Some(identity) {
+            return;
+        }
+        match kind {
+            FailureKind::Expired => self.expired = self.link.take(),
+            FailureKind::SignedOut => self.link = None,
+            _ => return,
+        }
+        self.health = Health::Fine;
+        self.next_timer = None;
+        self.again = false;
+        self.lost(cx);
+        cx.notify();
     }
 
     /// Link the database to the account. Goes on if the dialog is closed.

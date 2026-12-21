@@ -236,6 +236,39 @@ pub struct CollectionPage {
 /// Entries whose printing has left the catalog only show with a blank
 /// query. Display keywords (`order:`, `unique:`, …) are ignored.
 pub fn list(conn: &Connection, opts: &ListOptions) -> Result<CollectionPage, Error> {
+    list_from(conn, &Source::own(), opts)
+}
+
+/// Where entries are read from: the user's collection, or another table
+/// laid out like it (a friend's, see [`crate::friends`]), listed and totalled
+/// the same way.
+pub(crate) struct Source {
+    /// A table or subquery aliased `cc`, with the columns [`ENTRY_COLUMNS`]
+    /// reads.
+    pub table: &'static str,
+    /// The condition picking `table`'s rows, given the number its first
+    /// parameter is to have.
+    pub scope: fn(usize) -> String,
+    /// The parameters `scope` uses.
+    pub params: Vec<Value>,
+}
+
+impl Source {
+    fn own() -> Source {
+        Source {
+            table: "collection_cards cc",
+            scope: |_| "cc.deleted_at IS NULL".to_string(),
+            params: Vec::new(),
+        }
+    }
+}
+
+/// [`list`], over `source`.
+pub(crate) fn list_from(
+    conn: &Connection,
+    source: &Source,
+    opts: &ListOptions,
+) -> Result<CollectionPage, Error> {
     let (filter, mut params) = if opts.query.trim().is_empty() {
         (String::new(), Vec::new())
     } else {
@@ -245,11 +278,15 @@ pub fn list(conn: &Connection, opts: &ListOptions) -> Result<CollectionPage, Err
             params,
         )
     };
-    let where_clause = format!("cc.deleted_at IS NULL AND {}{filter}", known_keys());
+    // The query's parameters are numbered from 1, so the source's go after.
+    let scope = (source.scope)(params.len() + 1);
+    params.extend(source.params.iter().cloned());
+    let where_clause = format!("{scope} AND {}{filter}", known_keys());
+    let table = source.table;
 
     let total: i64 = conn
         .prepare_cached(&format!(
-            "SELECT count(*) FROM collection_cards cc WHERE {where_clause}"
+            "SELECT count(*) FROM {table} WHERE {where_clause}"
         ))?
         .query_row(params_from_iter(&params), |r| r.get(0))?;
     let total = usize::try_from(total).unwrap_or(0);
@@ -268,7 +305,8 @@ pub fn list(conn: &Connection, opts: &ListOptions) -> Result<CollectionPage, Err
     ));
     let n = params.len();
     let sql = format!(
-        "SELECT {SUMMARY_COLUMNS}, {ENTRY_COLUMNS} {ENTRY_FROM} WHERE {where_clause}
+        "SELECT {SUMMARY_COLUMNS}, {ENTRY_COLUMNS} FROM {table} {ENTRY_JOINS}
+         WHERE {where_clause}
          ORDER BY {} LIMIT ?{} OFFSET ?{n}",
         order_by(opts.sort),
         n - 1
@@ -297,6 +335,11 @@ pub struct Stats {
 /// ([`CollectionEntry::unit_usd`]); the catalog only has a nonfoil EUR
 /// price, so `value_eur` counts nonfoil entries only.
 pub fn stats(conn: &Connection) -> Result<Stats, Error> {
+    stats_from(conn, &Source::own())
+}
+
+/// [`stats`], over `source`.
+pub(crate) fn stats_from(conn: &Connection, source: &Source) -> Result<Stats, Error> {
     let stats = conn
         .prepare_cached(&format!(
             "SELECT count(DISTINCT cc.oracle_id), count(DISTINCT cc.card_id),
@@ -304,10 +347,12 @@ pub fn stats(conn: &Connection) -> Result<Stats, Error> {
                     coalesce(sum(cc.quantity * {UNIT_USD}), 0.0),
                     coalesce(sum(CASE WHEN cc.finish = 'nonfoil'
                                       THEN cc.quantity * c.eur END), 0.0)
-             FROM collection_cards cc LEFT JOIN cards c ON c.id = cc.card_id
-             WHERE cc.deleted_at IS NULL"
+             FROM {} LEFT JOIN cards c ON c.id = cc.card_id
+             WHERE {}",
+            source.table,
+            (source.scope)(1)
         ))?
-        .query_row([], |r| {
+        .query_row(params_from_iter(&source.params), |r| {
             Ok(Stats {
                 cards: r.get(0)?,
                 printings: r.get(1)?,
@@ -342,7 +387,7 @@ pub fn owned_counts(conn: &Connection, oracle_ids: &[&str]) -> Result<HashMap<St
 /// first, then by finish, condition and language.
 pub fn entries_for_card(conn: &Connection, oracle_id: &str) -> Result<Vec<CollectionEntry>, Error> {
     let sql = format!(
-        "SELECT {SUMMARY_COLUMNS}, {ENTRY_COLUMNS} {ENTRY_FROM}
+        "SELECT {SUMMARY_COLUMNS}, {ENTRY_COLUMNS} FROM collection_cards cc {ENTRY_JOINS}
          WHERE cc.oracle_id = ?1 AND cc.deleted_at IS NULL AND {}
          ORDER BY {PRINTING_ORDER}, {}",
         known_keys(),
@@ -636,13 +681,13 @@ fn soft_delete(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<()> {
 // ---------------------------------------------------------------------------
 // Reading entries
 
-/// Columns read by [`entry_row`] after [`SUMMARY_COLUMNS`], over
-/// [`ENTRY_FROM`].
+/// Columns read by [`entry_row`] after [`SUMMARY_COLUMNS`], from `cc` with
+/// [`ENTRY_JOINS`].
 const ENTRY_COLUMNS: &str =
     "cc.id, cc.card_id, cc.oracle_id, cc.finish, cc.condition, cc.lang, cc.quantity, cc.updated_at";
 
-const ENTRY_FROM: &str = "FROM collection_cards cc
-LEFT JOIN cards c ON c.id = cc.card_id
+/// The catalog rows of an entry `cc`.
+const ENTRY_JOINS: &str = "LEFT JOIN cards c ON c.id = cc.card_id
 LEFT JOIN card_images i ON i.card_id = cc.card_id";
 
 /// Unit USD price of an entry's finish (NULL when unknown).

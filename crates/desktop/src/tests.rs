@@ -1,22 +1,29 @@
 //! The whole app in a headless window, against a server in memory: signing
-//! in, syncing in the background, and what remote changes do to the views.
+//! in, syncing in the background, what remote changes do to the views, and
+//! friends.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, SharedString, TestAppContext,
+    AnyWindowHandle, AppContext as _, Context, ElementId, Entity, SharedString, TestAppContext,
     VisualTestContext, Window, px, size,
 };
 use mooligan_core::collection::{self, Slot};
 use mooligan_core::decks::{self, DeckUpdate};
+use mooligan_core::friends;
 use mooligan_core::model::Board;
 use mooligan_core::sync::account::{self, CollectionChoice};
+use mooligan_core::sync::protocol::validate::normalize_username;
 use mooligan_core::sync::protocol::{
-    Account, Device, ErrorBody, ErrorCode, Export, SyncRequest, SyncResponse, VerifyResponse,
+    Account, BlockedPerson, CollectionRow, Device, ErrorBody, ErrorCode, Export, Friend,
+    FriendCollectionPage, FriendCollectionRequest, FriendRequest, Profile, ProfileUpdate,
+    RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse, VerifyResponse,
+    Visibility,
 };
 use mooligan_core::sync::testkit::{self, MemoryServer, card_id};
 use mooligan_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
@@ -25,6 +32,7 @@ use rusqlite::Connection;
 use crate::app::{self, MooliganApp, Startup, Tab};
 use crate::catalog::Catalog;
 use crate::deck_editor::DeckEditor;
+use crate::friends_view::FriendsView;
 use crate::image_cache;
 use crate::sync::{Config, Server};
 use crate::user_data::{self, UserData};
@@ -59,6 +67,106 @@ struct State {
     copies: u64,
     devices: Vec<Device>,
     tokens: u32,
+    world: World,
+}
+
+/// The friends endpoints' side of the server: everyone else, and how they
+/// stand with this account.
+#[derive(Default)]
+struct World {
+    /// Requests to the friends endpoints, in order: kept apart from `log`,
+    /// as every sync is followed by one.
+    log: Vec<String>,
+    /// Answer friends requests with this.
+    refuse: Option<ErrorCode>,
+    profile: Profile,
+    people: Vec<Person>,
+    /// Account ids, and since when.
+    friends: Vec<(String, i64)>,
+    incoming: Vec<String>,
+    outgoing: Vec<String>,
+    blocked: Vec<String>,
+}
+
+/// Someone else with an account.
+struct Person {
+    id: String,
+    username: String,
+    visibility: Visibility,
+    epoch: String,
+    /// Their collection: each entry with the version of its last change.
+    collection: Vec<(i64, CollectionRow)>,
+    version: i64,
+}
+
+/// Rows in a page of a friend's collection: small, to need several.
+const FRIEND_PAGE: usize = 2;
+
+impl World {
+    fn person(&self, id: &str) -> Option<&Person> {
+        self.people.iter().find(|p| p.id == id)
+    }
+
+    fn named(&mut self, username: &str) -> &mut Person {
+        (self.people.iter_mut())
+            .find(|p| p.username == username)
+            .unwrap_or_else(|| panic!("nobody is called {username}"))
+    }
+
+    fn is_friend(&self, id: &str) -> bool {
+        self.friends.iter().any(|(f, _)| f == id)
+    }
+
+    fn requests(&self, ids: &[String]) -> Vec<FriendRequest> {
+        let mut list: Vec<FriendRequest> = (ids.iter())
+            .filter_map(|id| self.person(id))
+            .map(|p| FriendRequest {
+                id: p.id.clone(),
+                username: p.username.clone(),
+                created_at: 0,
+            })
+            .collect();
+        list.sort_by(|a, b| a.username.cmp(&b.username));
+        list
+    }
+
+    fn social(&self) -> Social {
+        let mut friends: Vec<Friend> = (self.friends.iter())
+            .filter_map(|(id, since)| {
+                let p = self.person(id)?;
+                Some(Friend {
+                    id: p.id.clone(),
+                    username: p.username.clone(),
+                    since: *since,
+                    collection: (p.visibility == Visibility::Friends).then(|| SharedCollection {
+                        version: p.version,
+                        epoch: p.epoch.clone(),
+                    }),
+                })
+            })
+            .collect();
+        friends.sort_by(|a, b| a.username.cmp(&b.username));
+        let mut blocked: Vec<BlockedPerson> = (self.blocked.iter())
+            .filter_map(|id| self.person(id))
+            .map(|p| BlockedPerson {
+                id: p.id.clone(),
+                username: p.username.clone(),
+                created_at: 0,
+            })
+            .collect();
+        blocked.sort_by(|a, b| a.username.cmp(&b.username));
+        Social {
+            profile: self.profile.clone(),
+            friends,
+            incoming: self.requests(&self.incoming),
+            outgoing: self.requests(&self.outgoing),
+            blocked,
+        }
+    }
+}
+
+fn oracle_of(i: usize) -> String {
+    format!("00000000-0000-4000-9000-{:012}", i / 2)
 }
 
 impl Fake {
@@ -78,6 +186,80 @@ impl Fake {
 
     fn set(&self, change: impl FnOnce(&mut State)) {
         change(&mut self.state.lock().unwrap());
+    }
+
+    /// Log a friends request; the world, unless it fails.
+    fn social_request(
+        &self,
+        what: impl Into<String>,
+    ) -> Result<std::sync::MutexGuard<'_, State>, ApiError> {
+        let mut state = self.state.lock().unwrap();
+        state.world.log.push(what.into());
+        if state.offline {
+            return Err(ApiError::Offline("no network".into()));
+        }
+        if let Some(code) = state.world.refuse {
+            return Err(refused(code));
+        }
+        Ok(state)
+    }
+
+    /// The friends requests since the last call.
+    fn take_social(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().world.log)
+    }
+
+    fn world(&self, change: impl FnOnce(&mut World)) {
+        change(&mut self.state.lock().unwrap().world);
+    }
+
+    /// Someone else signs up; returns their account id.
+    fn person(&self, username: &str) -> String {
+        let mut state = self.state.lock().unwrap();
+        let people = &mut state.world.people;
+        let id = format!("33333333-3333-4333-8333-{:012}", people.len());
+        people.push(Person {
+            id: id.clone(),
+            username: username.into(),
+            visibility: Visibility::Private,
+            epoch: "e1".into(),
+            collection: Vec::new(),
+            version: 0,
+        });
+        id
+    }
+
+    /// They become my friend.
+    fn befriend(&self, username: &str) -> String {
+        let id = self.person(username);
+        self.world(|w| w.friends.push((id.clone(), 0)));
+        id
+    }
+
+    /// They let friends see their collection, which is `cards` (catalog
+    /// index, copies), nonfoil and near mint.
+    fn shares(&self, username: &str, cards: &[(usize, i64)]) {
+        self.world(|w| {
+            let person = w.named(username);
+            person.visibility = Visibility::Friends;
+            for &(i, quantity) in cards {
+                person.version += 1;
+                let version = person.version;
+                person.collection.retain(|(_, r)| r.card_id != card_id(i));
+                person.collection.push((
+                    version,
+                    CollectionRow {
+                        card_id: card_id(i),
+                        finish: "nonfoil".into(),
+                        condition: "nm".into(),
+                        lang: "en".into(),
+                        oracle_id: oracle_of(i),
+                        quantity,
+                        updated_at: 0,
+                    },
+                ));
+            }
+        });
     }
 }
 
@@ -175,6 +357,126 @@ impl Server for Connected {
             decks: Vec::new(),
             deck_cards: Vec::new(),
             collection: Vec::new(),
+            social: Default::default(),
+        })
+    }
+
+    fn social(&self) -> Result<Social, ApiError> {
+        Ok(self.fake.social_request("social")?.world.social())
+    }
+
+    fn update_profile(&self, update: &ProfileUpdate) -> Result<Profile, ApiError> {
+        let mut state = self.fake.social_request("profile")?;
+        let world = &mut state.world;
+        if let Some(name) = &update.username {
+            let name = normalize_username(name).ok_or(refused(ErrorCode::InvalidUsername))?;
+            if world.people.iter().any(|p| p.username == name) {
+                return Err(refused(ErrorCode::UsernameTaken));
+            }
+            world.profile.username = Some(name);
+        }
+        if let Some(visibility) = update.collection_visibility {
+            world.profile.collection_visibility = visibility;
+        }
+        Ok(world.profile.clone())
+    }
+
+    fn send_friend_request(&self, username: &str) -> Result<RequestOutcome, ApiError> {
+        let mut state = self.fake.social_request(format!("request {username}"))?;
+        let world = &mut state.world;
+        if world.profile.username.is_none() {
+            return Err(refused(ErrorCode::UsernameRequired));
+        }
+        let name = normalize_username(username).ok_or(refused(ErrorCode::InvalidUsername))?;
+        let id = (world.people.iter())
+            .find(|p| p.username == name)
+            .map(|p| p.id.clone())
+            .ok_or(refused(ErrorCode::NotFound))?;
+        if world.blocked.contains(&id) {
+            return Err(refused(ErrorCode::Blocked));
+        }
+        if world.is_friend(&id) {
+            return Ok(RequestOutcome::AlreadyFriends);
+        }
+        if world.incoming.contains(&id) {
+            world.incoming.retain(|i| *i != id);
+            world.friends.push((id, 0));
+            return Ok(RequestOutcome::Friends);
+        }
+        if !world.outgoing.contains(&id) {
+            world.outgoing.push(id);
+        }
+        Ok(RequestOutcome::Sent)
+    }
+
+    fn accept_friend_request(&self, id: &str) -> Result<(), ApiError> {
+        let mut state = self.fake.social_request(format!("accept {id}"))?;
+        let world = &mut state.world;
+        if !world.incoming.iter().any(|i| i == id) {
+            return Err(refused(ErrorCode::NotFound));
+        }
+        world.incoming.retain(|i| i != id);
+        world.friends.push((id.to_string(), 0));
+        Ok(())
+    }
+
+    fn delete_friend_request(&self, id: &str) -> Result<(), ApiError> {
+        let mut state = self.fake.social_request(format!("delete request {id}"))?;
+        state.world.incoming.retain(|i| i != id);
+        state.world.outgoing.retain(|i| i != id);
+        Ok(())
+    }
+
+    fn remove_friend(&self, id: &str) -> Result<(), ApiError> {
+        let mut state = self.fake.social_request(format!("unfriend {id}"))?;
+        state.world.friends.retain(|(f, _)| f != id);
+        Ok(())
+    }
+
+    fn block(&self, id: &str) -> Result<(), ApiError> {
+        let mut state = self.fake.social_request(format!("block {id}"))?;
+        let world = &mut state.world;
+        world.friends.retain(|(f, _)| f != id);
+        world.incoming.retain(|i| i != id);
+        world.outgoing.retain(|i| i != id);
+        if !world.blocked.iter().any(|b| b == id) {
+            world.blocked.push(id.to_string());
+        }
+        Ok(())
+    }
+
+    fn unblock(&self, id: &str) -> Result<(), ApiError> {
+        let mut state = self.fake.social_request(format!("unblock {id}"))?;
+        state.world.blocked.retain(|b| b != id);
+        Ok(())
+    }
+
+    fn friend_collection(
+        &self,
+        id: &str,
+        request: &FriendCollectionRequest,
+    ) -> Result<FriendCollectionPage, ApiError> {
+        let state = self.fake.social_request(format!("collection {id}"))?;
+        let world = &state.world;
+        let person = (world.person(id))
+            .filter(|p| world.is_friend(id) && p.visibility == Visibility::Friends)
+            .ok_or(refused(ErrorCode::NotFound))?;
+        if request.epoch.as_ref().is_some_and(|e| *e != person.epoch)
+            || request.cursor > person.version
+        {
+            return Err(refused(ErrorCode::Resync));
+        }
+        let mut rows: Vec<&(i64, CollectionRow)> = (person.collection.iter())
+            .filter(|(v, _)| *v > request.cursor)
+            .collect();
+        rows.sort_by_key(|(v, _)| *v);
+        let more = rows.len() > FRIEND_PAGE;
+        rows.truncate(FRIEND_PAGE);
+        Ok(FriendCollectionPage {
+            cursor: rows.last().map_or(request.cursor, |(v, _)| *v),
+            more,
+            epoch: person.epoch.clone(),
+            collection: rows.into_iter().map(|(_, r)| r.clone()).collect(),
         })
     }
 }
@@ -259,6 +561,13 @@ struct Setup {
     signed_in: bool,
     /// Runs on the database before the app opens it.
     data: Option<fn(&Connection)>,
+    /// Sets up the server's friends before the app opens.
+    world: Option<fn(&Fake)>,
+    /// Fetch friends into the database before the app opens: what an earlier
+    /// run left.
+    cached_friends: bool,
+    /// The server can't be reached from the start.
+    offline: bool,
 }
 
 fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
@@ -280,6 +589,19 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
     if let Some(data) = setup.data {
         data(&conn);
     }
+    if let Some(world) = setup.world {
+        world(&fake);
+    }
+    if setup.cached_friends {
+        let identity = account::current(&conn).unwrap().unwrap().identity();
+        let server: &dyn Server = &Connected {
+            fake: fake.clone(),
+            token: Some("token-0".into()),
+        };
+        friends::refresh(&conn, &server, &identity).unwrap();
+        fake.take_social();
+    }
+    fake.set(|s| s.offline = setup.offline);
     let user = UserData::from_connection(conn);
     let config = Config {
         server: (!setup.no_server).then(|| URL.to_string()),
@@ -477,6 +799,67 @@ impl Ui<'_> {
             })
             .unwrap();
         self.frame();
+    }
+
+    fn click_id(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
+        self.window
+            .update(self.cx, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        self.frame();
+    }
+
+    /// Open the Friends tab with the switcher.
+    fn friends_tab(&mut self) {
+        self.click_id(("tabs", 3usize));
+    }
+
+    fn friends_view(&mut self) -> Entity<FriendsView> {
+        let app = self.app.clone();
+        self.cx.update(|cx| app.read(cx).friends_view())
+    }
+
+    /// Type `text` into the box `which` of the Friends tab, and press enter.
+    fn type_into(&mut self, which: fn(&FriendsView) -> Entity<InputState>, text: &str) {
+        let view = self.friends_view();
+        self.window
+            .update(self.cx, |_, window, cx| {
+                let input = which(view.read(cx));
+                input.update(cx, |i, cx| {
+                    i.set_value("", window, cx);
+                    i.focus(window, cx);
+                });
+            })
+            .unwrap();
+        self.frame();
+        self.input(text);
+        self.press("enter");
+    }
+
+    /// The cards listed in the open friend's collection, if it's shown.
+    fn friend_cards(&mut self) -> Option<Vec<String>> {
+        self.frame();
+        let view = self.friends_view();
+        self.cx
+            .update(|cx| Some(view.read(cx).collection()?.read(cx).names()))
+    }
+
+    fn open_card(&mut self, id: &str) {
+        let (app, id) = (self.app.clone(), id.to_string());
+        self.window
+            .update(self.cx, |_, _, cx| {
+                app.update(cx, |app, cx| app.open_card(&id, None, cx))
+            })
+            .unwrap();
+        self.frame();
+    }
+
+    /// The friends the card detail panel says have the card.
+    fn owners(&mut self) -> Vec<(String, u32)> {
+        self.frame();
+        let app = self.app.clone();
+        self.cx
+            .update(|cx| app.read(cx).detail().unwrap().read(cx).owners())
     }
 
     /// From the button to the code having been accepted.
@@ -1117,16 +1500,27 @@ fn scrolling_survives_a_remote_change(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_button_fits_the_smallest_window(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
-    for tab in ["1", "2", "3", "4"] {
-        ui.press(&format!("cmd-{tab}"));
-        for width in [780., 1280.] {
+    for tab in 0..5usize {
+        ui.click_id(("tabs", tab));
+        for width in [880., 1280.] {
             ui.resize(width, 480.);
-            let bounds = ui
+            let (bounds, first, last) = ui
                 .window
-                .update(ui.cx, |_, window, _| window.find("account").bounds())
+                .update(ui.cx, |_, window, _| {
+                    (
+                        window.find("account").bounds(),
+                        window.find(("tabs", 0usize)).bounds(),
+                        window.find(("tabs", 4usize)).bounds(),
+                    )
+                })
                 .unwrap();
             assert!(bounds.right() <= px(width - 8.), "{bounds:?}");
             assert!(bounds.left() > px(width - 60.), "{bounds:?}");
+            // The switcher stays within its side of the bar.
+            assert!(
+                last.right() <= first.left() + px(app::TITLE_BAR_SIDE),
+                "{first:?} {last:?}"
+            );
         }
     }
 }
@@ -1243,4 +1637,445 @@ fn deleting_the_account_offline(cx: &mut TestAppContext) {
     ui.click("account-delete-confirm");
     assert_eq!(ui.fake.take(), ["delete token-0"]);
     assert!(!ui.signed_in());
+}
+
+// ---------------------------------------------------------------------------
+// Friends
+
+#[gpui_kit::test]
+fn friends_need_an_account(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.friends_tab();
+    ui.sees("Friends need an account");
+    ui.wait(100.);
+    ui.click("friends-sign-in");
+    ui.sees("works without an account");
+    ui.press("escape");
+    ui.wait(1000.);
+    assert_eq!(ui.fake.take(), [""; 0]);
+    assert_eq!(ui.fake.take_social(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn friends_without_a_server_say_so(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            no_server: true,
+            ..Setup::default()
+        },
+    );
+    ui.friends_tab();
+    ui.sees("started without an account server");
+    assert!(!ui.has("friends-sign-in"));
+}
+
+#[gpui_kit::test]
+fn friends_are_fetched_after_every_sync(cx: &mut TestAppContext) {
+    let mut ui = signed_in(cx);
+    assert_eq!(ui.fake.take_social(), ["social"], "after the first sync");
+    ui.wait(51.);
+    assert_eq!(ui.fake.take(), ["sync"]);
+    assert_eq!(ui.fake.take_social(), ["social"]);
+    ui.friends_tab();
+    assert_eq!(ui.fake.take_social(), ["social"], "opening the tab");
+    assert_eq!(ui.fake.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn choosing_a_username(cx: &mut TestAppContext) {
+    let mut ui = signed_in(cx);
+    ui.fake.person("taken");
+    ui.friends_tab();
+    ui.sees("Choose a username");
+    ui.fake.take_social();
+    ui.type_into(FriendsView::username_box, "no way!");
+    ui.sees("Usernames are 3 to 20 letters, digits or _, starting with a letter");
+    assert_eq!(ui.fake.take_social(), [""; 0], "checked here first");
+    ui.type_into(FriendsView::username_box, "Taken");
+    ui.sees("That username is taken");
+    assert_eq!(ui.fake.take_social(), ["profile"]);
+    ui.type_into(FriendsView::username_box, " Alex_1 ");
+    assert_eq!(ui.fake.take_social(), ["profile", "social"]);
+    ui.sees_no("Choose a username");
+    ui.sees("alex_1");
+    assert!(ui.has("friends-visibility"));
+    ui.sees("Your collection is private");
+
+    // And changed later.
+    ui.click("friends-change-username");
+    ui.type_into(FriendsView::username_box, "taken");
+    ui.sees("That username is taken");
+    ui.type_into(FriendsView::username_box, "alex_2");
+    ui.sees("alex_2");
+    ui.sees_no("alex_1");
+
+    // Sharing the collection.
+    ui.click("friends-visibility");
+    ui.sees("Every friend can see your cards");
+    let visibility = ui
+        .fake
+        .state
+        .lock()
+        .unwrap()
+        .world
+        .profile
+        .collection_visibility;
+    assert_eq!(visibility, Visibility::Friends);
+}
+
+/// Signed in with a username, on the Friends tab.
+fn with_username(cx: &mut TestAppContext, setup: impl FnOnce(&Fake)) -> Ui<'_> {
+    let mut ui = signed_in(cx);
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
+    setup(&ui.fake);
+    ui.friends_tab();
+    ui.fake.take_social();
+    ui
+}
+
+#[gpui_kit::test]
+fn requests_update_the_lists(cx: &mut TestAppContext) {
+    let mut bob = String::new();
+    let mut ui = with_username(cx, |fake| {
+        bob = fake.person("bob");
+        fake.world(|w| w.incoming.push(bob.clone()));
+        fake.person("carol");
+    });
+    ui.sees("Friend requests (1)");
+    ui.sees("Friends (0)");
+    ui.click(&format!("accept-{bob}"));
+    assert_eq!(
+        ui.fake.take_social(),
+        [format!("accept {bob}"), "social".into()]
+    );
+    ui.sees_no("Friend requests");
+    ui.sees("Friends (1)");
+    ui.sees("Collection is private");
+
+    ui.type_into(FriendsView::add_box, "Carol");
+    ui.sees("Request sent to carol.");
+    ui.sees("Sent requests");
+    ui.type_into(FriendsView::add_box, "bob");
+    ui.sees("You're already friends with bob.");
+    ui.type_into(FriendsView::add_box, "dave");
+    ui.sees("Nobody has the username dave.");
+    ui.type_into(FriendsView::add_box, "MyName");
+    ui.sees("That's your own username.");
+
+    // Carol says yes on her side; the next sync brings it.
+    ui.fake.world(|w| {
+        let carol = w.outgoing.pop().unwrap();
+        w.friends.push((carol, 0));
+    });
+    ui.wait(61.);
+    ui.sees("Friends (2)");
+    ui.sees_no("Sent requests");
+}
+
+#[gpui_kit::test]
+fn cancelling_blocking_and_unblocking(cx: &mut TestAppContext) {
+    let (mut bob, mut carol) = (String::new(), String::new());
+    let mut ui = with_username(cx, |fake| {
+        bob = fake.person("bob");
+        carol = fake.person("carol");
+        fake.world(|w| {
+            w.incoming.push(bob.clone());
+            w.outgoing.push(carol.clone());
+        });
+    });
+    ui.click(&format!("cancel-{carol}"));
+    ui.sees_no("carol");
+    // Blocking asks first.
+    ui.click(&format!("block-{bob}"));
+    assert!(ui.has("ok"), "it asks first");
+    assert_eq!(
+        ui.fake.take_social(),
+        [format!("delete request {carol}"), "social".into()]
+    );
+    ui.click("ok");
+    assert_eq!(
+        ui.fake.take_social(),
+        [format!("block {bob}"), "social".into()]
+    );
+    ui.sees("Blocked (1)");
+    ui.sees_no("bob");
+    ui.click("friends-blocked-toggle");
+    ui.sees("bob");
+    ui.click(&format!("unblock-{bob}"));
+    ui.sees_no("Blocked");
+    ui.sees_no("bob");
+}
+
+#[gpui_kit::test]
+fn a_failed_action_says_why_where_it_was_asked(cx: &mut TestAppContext) {
+    let mut bob = String::new();
+    let mut ui = with_username(cx, |fake| {
+        bob = fake.person("bob");
+        fake.world(|w| w.incoming.push(bob.clone()));
+    });
+    ui.fake.set(|s| s.offline = true);
+    ui.click(&format!("accept-{bob}"));
+    ui.sees("Can't reach the server");
+    ui.sees("Friend requests (1)");
+    assert!(!ui.has("ok"), "no dialog");
+    ui.fake.set(|s| s.offline = false);
+    ui.click(&format!("accept-{bob}"));
+    ui.sees_no("Can't reach the server");
+    ui.sees("Friends (1)");
+}
+
+/// Bob is a friend sharing 2 × Card A, 1 × Card B (another printing of it is
+/// 1 more) and 3 × Card C.
+fn with_bob(cx: &mut TestAppContext) -> (Ui<'_>, String) {
+    let mut bob = String::new();
+    let ui = with_username(cx, |fake| {
+        bob = fake.befriend("bob");
+        fake.shares("bob", &[(0, 2), (2, 1), (3, 1), (4, 3)]);
+    });
+    (ui, bob)
+}
+
+#[gpui_kit::test]
+fn a_shared_collection_is_read_only(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.sees("Shares their collection · 7 copies");
+    assert_eq!(ui.friend_cards(), None);
+    ui.click(&format!("friend-{bob}"));
+    ui.sees("bob's collection");
+    ui.sees("3 cards · 7 copies");
+    assert_eq!(
+        ui.friend_cards().unwrap(),
+        ["Card A", "Card B", "Card B", "Card C"]
+    );
+    assert!(!ui.has("collection-import"));
+    assert!(!ui.has("collection-export"));
+    assert!(
+        !ui.text().lines().any(|l| l == "+" || l == "−"),
+        "no editing"
+    );
+
+    // The same filtering as the Collection tab.
+    let view = ui.friends_view();
+    ui.window
+        .update(ui.cx, |_, window, cx| {
+            let filter = view.read(cx).collection().unwrap().read(cx).filter_box();
+            filter.update(cx, |i, cx| i.focus(window, cx));
+        })
+        .unwrap();
+    ui.input("cn:4");
+    ui.press("enter");
+    let filter = ui.cx.update(|cx| {
+        let c = view.read(cx).collection().unwrap();
+        c.read(cx).filter_box().read(cx).value().to_string()
+    });
+    assert_eq!(filter, "cn:4");
+    assert_eq!(ui.friend_cards().unwrap(), ["Card C"]);
+
+    // Cards open in the detail panel, which says who has them.
+    ui.click(&format!(
+        "friend-collection-entry-{}/nonfoil/nm/en",
+        card_id(4)
+    ));
+    assert_eq!(ui.owners(), [("bob".to_string(), 3)]);
+    // Nothing went into my own collection.
+    assert_eq!(ui.copies(), 0);
+}
+
+#[gpui_kit::test]
+fn unsharing_and_unfriending_take_it_away(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.click(&format!("friend-{bob}"));
+    assert_eq!(ui.friend_cards().unwrap().len(), 4);
+    ui.fake
+        .world(|w| w.named("bob").visibility = Visibility::Private);
+    ui.wait(61.);
+    ui.sees("bob keeps their collection private");
+    assert_eq!(ui.friend_cards(), None);
+    assert!(ui.db(|c| friends::owners(c, &oracle_of(0)).unwrap().is_empty()));
+
+    ui.fake.shares("bob", &[(0, 1)]);
+    ui.wait(61.);
+    assert_eq!(ui.friend_cards().unwrap().len(), 4);
+
+    // Removing him asks first.
+    let view = ui.friends_view();
+    let id = bob.clone();
+    ui.window
+        .update(ui.cx, |_, window, cx| {
+            view.update(cx, |v, cx| v.remove_friend(&id, "bob", window, cx))
+        })
+        .unwrap();
+    ui.frame();
+    assert!(ui.has("ok"), "it asks first");
+    ui.click("ok");
+    ui.sees("Friends (0)");
+    ui.sees("No friends yet");
+    assert_eq!(ui.friend_cards(), None);
+    assert!(ui.db(|c| friends::collection_stats(c, &bob).unwrap().copies == 0));
+}
+
+#[gpui_kit::test]
+fn card_detail_shows_friends_who_have_it(cx: &mut TestAppContext) {
+    let (mut ui, _) = with_bob(cx);
+    ui.fake.befriend("ann");
+    ui.fake.shares("ann", &[(3, 1)]);
+    ui.open_card(&card_id(2));
+    assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
+    ui.sees("Friends who have it");
+    // Ann's copy comes with the next sync.
+    ui.wait(61.);
+    assert_eq!(
+        ui.owners(),
+        [("bob".to_string(), 2), ("ann".to_string(), 1)]
+    );
+    ui.fake
+        .world(|w| w.named("bob").visibility = Visibility::Private);
+    ui.wait(61.);
+    assert_eq!(ui.owners(), [("ann".to_string(), 1)]);
+    // Nobody has Card C now.
+    ui.open_card(&card_id(4));
+    assert_eq!(ui.owners(), []);
+    ui.sees_no("Friends who have it");
+}
+
+#[gpui_kit::test]
+fn owners_are_never_those_of_another_card(cx: &mut TestAppContext) {
+    let (mut ui, _) = with_bob(cx);
+    ui.open_card(&card_id(0));
+    assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
+    let app = ui.app.clone();
+    let detail = ui.cx.update(|cx| {
+        app.update(cx, |app, cx| app.open_card(&card_id(4), None, cx));
+        app.read(cx).detail().unwrap()
+    });
+    // Look after every step until both are there.
+    let mut waited = false;
+    while ui.cx.executor().tick() {
+        let (new, owners) = ui.cx.update(|cx| {
+            let detail = detail.read(cx);
+            (detail.shown() == Some(&card_id(4)), detail.owners())
+        });
+        if new && owners != [("bob".to_string(), 3)] {
+            assert_eq!(owners, []);
+            waited = true;
+        }
+    }
+    assert!(waited, "the card is there before its owners");
+    assert_eq!(ui.owners(), [("bob".to_string(), 3)]);
+}
+
+#[gpui_kit::test]
+fn a_friends_new_username_shows_everywhere(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.click(&format!("friend-{bob}"));
+    ui.sees("bob's collection");
+    ui.fake.world(|w| w.named("bob").username = "robert".into());
+    ui.wait(61.);
+    ui.sees("robert's collection");
+    ui.sees_no("bob");
+}
+
+#[gpui_kit::test]
+fn a_sign_out_that_fails_is_tried_again(cx: &mut TestAppContext) {
+    let mut ui = with_username(cx, |_| {});
+    ui.fake.take();
+    ui.db(|c| c.pragma_update(None, "query_only", true).unwrap());
+    ui.fake
+        .set(|s| s.world.refuse = Some(ErrorCode::Unauthorized));
+    ui.click_id(("tabs", 1usize));
+    ui.friends_tab();
+    assert_eq!(ui.fake.take_social(), ["social"]);
+    // Still signed in here, and it says what went wrong.
+    assert!(ui.signed_in());
+    ui.sees("attempt to write a readonly database");
+    ui.db(|c| c.pragma_update(None, "query_only", false).unwrap());
+    ui.wait(61.);
+    assert_eq!(ui.fake.take(), ["sync"]);
+    assert!(!ui.signed_in());
+    ui.sees("This device was signed out of your account.");
+}
+
+#[gpui_kit::test]
+fn signing_out_clears_friends(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.click(&format!("friend-{bob}"));
+    ui.open_card(&card_id(0));
+    assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
+    ui.click("account");
+    ui.click("account-sign-out");
+    ui.press("escape");
+    ui.wait(1.);
+    assert!(!ui.signed_in());
+    ui.sees("Friends need an account");
+    ui.sees_no("bob");
+    assert_eq!(ui.owners(), []);
+    assert_eq!(ui.friend_cards(), None);
+    assert!(ui.db(|c| friends::snapshot(c).unwrap()).is_none());
+    ui.fake.take_social();
+    ui.wait(500.);
+    assert_eq!(ui.fake.take_social(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn a_failing_refresh_keeps_what_was_there(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.click(&format!("friend-{bob}"));
+    ui.fake.set(|s| s.offline = true);
+    ui.wait(61.);
+    ui.sees("Offline. Last updated just now.");
+    ui.sees("bob");
+    assert_eq!(ui.friend_cards().unwrap().len(), 4);
+    ui.fake.set(|s| {
+        s.offline = false;
+        s.world.refuse = Some(ErrorCode::Internal);
+    });
+    ui.wait(61.);
+    ui.sees("The server had a problem; try again later. Last updated");
+    assert!(!ui.has("ok"), "no dialog");
+    ui.fake.set(|s| s.world.refuse = None);
+    ui.wait(61.);
+    ui.sees_no("Last updated");
+    assert_eq!(ui.friend_cards().unwrap().len(), 4);
+}
+
+#[gpui_kit::test]
+fn friends_show_offline_from_the_last_time(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            signed_in: true,
+            world: Some(|fake| {
+                fake.world(|w| w.profile.username = Some("myname".into()));
+                fake.befriend("bob");
+                fake.shares("bob", &[(0, 2)]);
+            }),
+            cached_friends: true,
+            offline: true,
+            ..Setup::default()
+        },
+    );
+    assert_eq!(ui.fake.take(), ["sync"]);
+    ui.friends_tab();
+    ui.sees("Friends (1)");
+    ui.sees("Shares their collection · 2 copies");
+    ui.sees("Offline. Last updated just now.");
+    let bob = ui.fake.state.lock().unwrap().world.people[0].id.clone();
+    ui.click(&format!("friend-{bob}"));
+    assert_eq!(ui.friend_cards().unwrap(), ["Card A"]);
+}
+
+#[gpui_kit::test]
+fn a_signed_out_device_stops_asking(cx: &mut TestAppContext) {
+    let mut ui = with_username(cx, |_| {});
+    ui.fake
+        .set(|s| s.world.refuse = Some(ErrorCode::Unauthorized));
+    ui.friends_tab();
+    assert_eq!(ui.fake.take_social(), ["social"]);
+    assert!(!ui.signed_in());
+    ui.sees("This device was signed out of your account.");
+    ui.wait(1000.);
+    assert_eq!(ui.fake.take(), [""; 0]);
+    assert_eq!(ui.fake.take_social(), [""; 0]);
 }

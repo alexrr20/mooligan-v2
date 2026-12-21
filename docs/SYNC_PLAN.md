@@ -10,7 +10,7 @@ Sign in on two computers and have decks and collection match, including edits ma
 
 **In scope:** server, sign-in, sync of decks and collection, CLI and desktop support, data export, account deletion.
 
-**Not in scope:** friends, trades, public profiles and usernames (steps 5 and 6), iOS, syncing the catalog or prices.
+**Not in scope:** friends, trades, public profiles and usernames (steps 5 and 6; friends and usernames are now built, see the Social features section of [ARCHITECTURE.md](ARCHITECTURE.md)), iOS, syncing the catalog or prices.
 
 ## Why not a queue and Electric
 

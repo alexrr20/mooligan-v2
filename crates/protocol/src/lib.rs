@@ -12,6 +12,15 @@
 //! | `GET /v1/devices` | | [`Device`] list, most recently used first |
 //! | `DELETE /v1/devices/{id}` | | 204 |
 //! | `POST /v1/sync` | [`SyncRequest`] | [`SyncResponse`] |
+//! | `GET /v1/social` | | [`Social`]: profile, friends, requests, blocks |
+//! | `PUT /v1/profile` | [`ProfileUpdate`] | [`Profile`] |
+//! | `POST /v1/friends/requests` | [`NewFriendRequest`] | [`FriendRequestSent`] |
+//! | `POST /v1/friends/requests/{id}/accept` | | 204; now friends |
+//! | `DELETE /v1/friends/requests/{id}` | | 204; declines theirs or cancels yours |
+//! | `DELETE /v1/friends/{id}` | | 204 |
+//! | `POST /v1/friends/{id}/collection` | [`FriendCollectionRequest`] | [`FriendCollectionPage`] |
+//! | `PUT /v1/blocks/{id}` | | 204 |
+//! | `DELETE /v1/blocks/{id}` | | 204 |
 //!
 //! Every `/v1` request carries [`VERSION_HEADER`]. All but the two `auth`
 //! requests that sign in need `Authorization: Bearer <token>`. Failures are
@@ -40,6 +49,36 @@
 //!   another epoch, or a cursor past the account's last version, is refused
 //!   with [`ErrorCode::Resync`]; the latter also changes the epoch of the
 //!   account (and only its).
+//!
+//! # Friends
+//!
+//! `{id}` in the paths above is the other person's account id, as
+//! [`Social`] lists it. Nobody sees anyone's email address: people find each
+//! other by [`Profile::username`], and only someone with a username can send
+//! a friend request.
+//!
+//! - **Requests.** Sending one to someone who already asked you makes you
+//!   friends at once. Sending one twice, or to a friend, changes nothing.
+//!   Declining, cancelling, removing a friend and unblocking answer 204 even
+//!   when there was nothing to undo, so a retry is harmless.
+//! - **Blocking** someone ends the friendship and drops the requests between
+//!   you, both ways. They aren't told: their new requests look sent to
+//!   them, and you never see those. Unblocking drops any such request, so
+//!   none surface. You can't send a request to someone you block
+//!   ([`ErrorCode::Blocked`]).
+//! - **Collections** are private by default. With
+//!   [`Visibility::Friends`], every friend can read yours, never change it.
+//!   The server checks friendship and visibility on every read; a collection
+//!   you may not read is [`ErrorCode::NotFound`], whatever the reason, and a
+//!   client then deletes its copy.
+//! - A friend's collection is read like a sync with no batch: rows with a
+//!   version above the cursor, in version order and pages, removed entries
+//!   as quantity 0. [`SharedCollection`] in [`Social`] tells whether there's
+//!   anything new. The epoch is the friend's; a stale one, or a cursor past
+//!   the friend's last version, is refused with [`ErrorCode::Resync`] (the
+//!   friend's epoch isn't changed). Reading from cursor 0 returns the whole
+//!   collection: a client replaces its copy with it.
+//! - Deleting an account removes its friendships, requests and blocks.
 
 pub mod validate;
 
@@ -86,6 +125,19 @@ pub const MAX_COLLECTION_ENTRIES: i64 = 200_000;
 pub const MAX_COLLECTION_RECORDS: i64 = 400_000;
 /// Digits in a sign-in code.
 pub const CODE_LENGTH: usize = 6;
+/// Usernames are 3 to 20 of `a-z`, `0-9` and `_`, starting with a letter,
+/// compared and stored lowercase: see [`validate::normalize_username`].
+pub const MIN_USERNAME: usize = 3;
+/// See [`MIN_USERNAME`].
+pub const MAX_USERNAME: usize = 20;
+/// Friends per account. Accepting a request, or sending one to someone who
+/// already asked, past this on either side is refused with
+/// [`ErrorCode::FriendLimit`].
+pub const MAX_FRIENDS: i64 = 1_000;
+/// Requests an account has sent that are still unanswered.
+pub const MAX_OUTGOING_REQUESTS: i64 = 200;
+/// People one account blocks.
+pub const MAX_BLOCKS: i64 = 10_000;
 
 /// `deck_cards.board` keys.
 pub const BOARDS: &[&str] = &["commander", "companion", "main", "side", "maybe"];
@@ -171,6 +223,17 @@ pub enum ErrorCode {
     /// The batch would go past a storage limit, such as [`MAX_DECKS`]. Nothing
     /// in it was applied; send a smaller one.
     AccountFull,
+    /// Someone else has that username.
+    UsernameTaken,
+    /// Not a username: see [`validate::normalize_username`].
+    InvalidUsername,
+    /// Pick a username before sending friend requests.
+    UsernameRequired,
+    /// You block the person you sent a request to; unblock them first.
+    Blocked,
+    /// Too many friends, unanswered requests or blocks: [`MAX_FRIENDS`],
+    /// [`MAX_OUTGOING_REQUESTS`], [`MAX_BLOCKS`]. The message says which.
+    FriendLimit,
     Internal,
     /// A code this version doesn't know.
     #[serde(other)]
@@ -181,10 +244,16 @@ impl ErrorCode {
     /// The HTTP status it's sent with.
     pub fn status(self) -> u16 {
         match self {
-            ErrorCode::Invalid | ErrorCode::InvalidEmail | ErrorCode::InvalidCode => 400,
+            ErrorCode::Invalid
+            | ErrorCode::InvalidEmail
+            | ErrorCode::InvalidCode
+            | ErrorCode::InvalidUsername => 400,
             ErrorCode::Unauthorized => 401,
-            ErrorCode::AccountFull => 403,
-            ErrorCode::Resync => 409,
+            ErrorCode::AccountFull
+            | ErrorCode::UsernameRequired
+            | ErrorCode::Blocked
+            | ErrorCode::FriendLimit => 403,
+            ErrorCode::Resync | ErrorCode::UsernameTaken => 409,
             ErrorCode::NotFound => 404,
             ErrorCode::UpdateRequired => 426,
             ErrorCode::RateLimited => 429,
@@ -335,6 +404,141 @@ pub struct CollectionRow {
 }
 
 // ---------------------------------------------------------------------------
+// Friends
+
+/// Who may read a collection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// Nobody else. The default.
+    #[default]
+    Private,
+    /// Every friend.
+    Friends,
+    /// A value this version doesn't know. Never sent by a client.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What others see of an account, and its settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    /// `None` until chosen. Once chosen it can be changed, not removed.
+    pub username: Option<String>,
+    pub collection_visibility: Visibility,
+}
+
+/// Absent fields are unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileUpdate {
+    /// Normalized by the server ([`validate::normalize_username`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_visibility: Option<Visibility>,
+}
+
+/// Everything about the account's friends, as of now. Lists are sorted by
+/// username.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Social {
+    pub profile: Profile,
+    pub friends: Vec<Friend>,
+    /// Requests sent to this account, waiting for its answer.
+    pub incoming: Vec<FriendRequest>,
+    /// Requests this account sent, waiting for theirs.
+    pub outgoing: Vec<FriendRequest>,
+    pub blocked: Vec<BlockedPerson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friend {
+    /// Their account id.
+    pub id: String,
+    pub username: String,
+    /// Unix ms: when they became friends.
+    pub since: i64,
+    /// `None` unless they let friends read their collection.
+    pub collection: Option<SharedCollection>,
+}
+
+/// Where a friend's collection stands, to tell whether a copy of it is up to
+/// date without reading it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedCollection {
+    /// The version of its last change; 0 if it never had one. A copy read up
+    /// to this cursor, in this epoch, is current.
+    pub version: i64,
+    /// The friend's epoch, as [`FriendCollectionPage::epoch`].
+    pub epoch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendRequest {
+    /// The other person's account id.
+    pub id: String,
+    pub username: String,
+    /// Unix ms.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedPerson {
+    pub id: String,
+    pub username: String,
+    /// Unix ms: when they were blocked.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewFriendRequest {
+    /// Normalized by the server ([`validate::normalize_username`]).
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendRequestSent {
+    pub outcome: RequestOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestOutcome {
+    /// Waiting for their answer.
+    Sent,
+    /// They had asked you already: you're friends now.
+    Friends,
+    /// You were friends already.
+    AlreadyFriends,
+    /// A value this version doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendCollectionRequest {
+    /// The last version this client has of the friend's collection; 0 for
+    /// none, which returns all of it.
+    pub cursor: i64,
+    /// The [`FriendCollectionPage::epoch`] the cursor is from; none with
+    /// cursor 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendCollectionPage {
+    /// Version of the last row returned, or the request's if there's none.
+    pub cursor: i64,
+    /// There are rows after `cursor`.
+    pub more: bool,
+    /// The friend's epoch.
+    pub epoch: String,
+    /// Entries that changed, in version order; quantity 0 for removed ones.
+    pub collection: Vec<CollectionRow>,
+}
+
+// ---------------------------------------------------------------------------
 // Export
 
 /// What `GET /v1/export` returns: the account, its devices, and its decks and
@@ -348,6 +552,10 @@ pub struct Export {
     pub decks: Vec<DeckRow>,
     pub deck_cards: Vec<DeckCardRow>,
     pub collection: Vec<CollectionRow>,
+    /// Profile, friends, requests and blocks. Friends' `collection` is
+    /// always `None` here.
+    #[serde(default)]
+    pub social: Social,
 }
 
 #[cfg(test)]

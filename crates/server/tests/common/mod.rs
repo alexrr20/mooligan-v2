@@ -12,7 +12,7 @@ use axum::{Json, Router, routing::post};
 use mooligan_core::sync::Client;
 use mooligan_core::sync::protocol::{
     Account, Batch, Changes, CollectionChange, DeckChange, ErrorBody, ErrorCode, MAX_PAGE_ROWS,
-    PROTOCOL_VERSION, VERSION_HEADER, VerifyResponse,
+    PROTOCOL_VERSION, ProfileUpdate, VERSION_HEADER, VerifyResponse,
 };
 use mooligan_server::{App, Config, mail::Mailer};
 use serde_json::{Value, json};
@@ -172,6 +172,17 @@ impl Server {
     pub fn sign_in(&self, email: &str) -> (Client, Account) {
         let (token, account) = self.sign_in_for_token(email);
         let client = Client::new(&self.url).unwrap().with_token(token);
+        (client, account)
+    }
+
+    /// [`Server::sign_in`] as `name@x.test`, with the username `name`.
+    pub fn person(&self, name: &str) -> (Client, Account) {
+        let (client, account) = self.sign_in(&format!("{name}@x.test"));
+        let update = ProfileUpdate {
+            username: Some(name.into()),
+            collection_visibility: None,
+        };
+        client.update_profile(&update).unwrap();
         (client, account)
     }
 

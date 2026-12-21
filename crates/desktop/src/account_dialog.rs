@@ -200,6 +200,7 @@ impl AccountDialog {
                         cx.notify();
                     }
                 }
+                AccountEvent::Synced => {}
             }),
         ];
         let clock = cx.spawn(async move |this, cx| {
@@ -1021,7 +1022,7 @@ fn synced(link: &Link) -> String {
 }
 
 /// How long before `now` something was, both in Unix ms.
-fn ago(then: i64, now: i64) -> String {
+pub(crate) fn ago(then: i64, now: i64) -> String {
     let minutes = (now - then).max(0) / 60_000;
     let of = |n: i64, unit: &str| {
         let s = if n == 1 { "" } else { "s" };

@@ -18,6 +18,7 @@ use mooligan_core::collection::{
 use mooligan_core::db;
 use mooligan_core::decklist::{Exported, ImportReport, Style};
 use mooligan_core::decks::{self, Deck, DeckList, DeckSummary, DeckUpdate};
+use mooligan_core::friends::{self, Owner, Snapshot};
 use mooligan_core::legality::Issue;
 use mooligan_core::model::Board;
 use mooligan_core::sync::Db;
@@ -233,6 +234,27 @@ impl UserData {
 
     pub fn export_collection(&self, style: Style) -> Result<Exported> {
         call!(self, |c| collection::export_text(c, style))
+    }
+
+    // Friends (local copies of what the server last said).
+
+    pub fn friends_snapshot(&self) -> Result<Option<Snapshot>> {
+        call!(self, |c| friends::snapshot(c))
+    }
+
+    /// A page of a friend's collection plus its totals, like
+    /// [`Self::collection`].
+    pub fn friend_collection(&self, friend_id: &str, opts: &ListOptions) -> Result<CollectionView> {
+        call!(self, |c| {
+            let page = friends::collection(c, friend_id, opts)?;
+            let stats = friends::collection_stats(c, friend_id)?;
+            Ok::<_, collection::Error>(CollectionView { page, stats })
+        })
+    }
+
+    /// Friends whose collection has the Oracle card `oracle_id`.
+    pub fn friend_owners(&self, oracle_id: &str) -> Result<Vec<Owner>> {
+        call!(self, |c| friends::owners(c, oracle_id))
     }
 }
 

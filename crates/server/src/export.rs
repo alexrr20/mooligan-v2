@@ -3,9 +3,9 @@
 use mooligan_protocol::{CollectionRow, DeckCardRow, DeckRow, Export};
 use uuid::Uuid;
 
-use crate::App;
 use crate::auth::{self, Session};
 use crate::error::ApiResult;
+use crate::{App, friends};
 
 pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
     // Reads that must agree with each other.
@@ -47,6 +47,9 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
     .bind(user_id)
     .fetch_all(&mut *tx)
     .await?;
+    let social = friends::read_social(&mut tx, user_id, false)
+        .await?
+        .unwrap_or_default();
     tx.commit().await?;
 
     Ok(Export {
@@ -88,5 +91,6 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
                 updated_at: r.6,
             })
             .collect(),
+        social,
     })
 }

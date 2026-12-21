@@ -4,12 +4,16 @@
 use std::time::Duration;
 
 use mooligan_protocol::{
-    Account, CodeRequest, Device, ErrorBody, ErrorCode, Export, MAX_DEVICE_NAME, PROTOCOL_VERSION,
-    SyncRequest, SyncResponse, VERSION_HEADER, VerifyRequest, VerifyResponse,
+    Account, CodeRequest, Device, ErrorBody, ErrorCode, Export, FriendCollectionPage,
+    FriendCollectionRequest, FriendRequestSent, MAX_DEVICE_NAME, NewFriendRequest,
+    PROTOCOL_VERSION, Profile, ProfileUpdate, RequestOutcome, Social, SyncRequest, SyncResponse,
+    VERSION_HEADER, VerifyRequest, VerifyResponse,
     validate::{clip, is_uuid},
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use mooligan_protocol::{MAX_USERNAME, MIN_USERNAME};
 
 use super::Transport;
 
@@ -60,8 +64,18 @@ fn describe(body: &ErrorBody) -> String {
             // decks". What makes room depends on it, so no advice here.
             format!("{}; these changes weren't synced", body.message)
         }
+        ErrorCode::UsernameTaken => "that username is taken".into(),
+        ErrorCode::InvalidUsername => format!(
+            "usernames are {MIN_USERNAME} to {MAX_USERNAME} letters, digits or _, starting \
+             with a letter"
+        ),
+        ErrorCode::UsernameRequired => "pick a username before adding friends".into(),
+        ErrorCode::Blocked => "you have blocked them; unblock them first".into(),
+        // The server says which limit.
+        ErrorCode::FriendLimit => body.message.clone(),
         ErrorCode::Internal => "the server had a problem; try again later".into(),
-        ErrorCode::Invalid | ErrorCode::NotFound | ErrorCode::Unknown => {
+        ErrorCode::NotFound => format!("not found: {}", body.message),
+        ErrorCode::Invalid | ErrorCode::Unknown => {
             format!("the server refused: {}", body.message)
         }
     }
@@ -185,6 +199,66 @@ impl Client {
         check(self.headers(request).send_empty().map_err(offline)?).map(drop)
     }
 
+    // -- Friends (see the protocol's docs) --------------------------------
+
+    /// Profile, friends, requests and blocks, as of now.
+    pub fn social(&self) -> Result<Social, ApiError> {
+        json(self.get("/v1/social")?)
+    }
+
+    pub fn update_profile(&self, update: &ProfileUpdate) -> Result<Profile, ApiError> {
+        let request = self.agent.put(format!("{}/v1/profile", self.url));
+        json(self.headers(request).send_json(update).map_err(offline)?)
+    }
+
+    pub fn send_friend_request(&self, username: &str) -> Result<RequestOutcome, ApiError> {
+        let request = NewFriendRequest {
+            username: username.trim().to_string(),
+        };
+        let sent: FriendRequestSent = json(self.post("/v1/friends/requests", &request)?)?;
+        Ok(sent.outcome)
+    }
+
+    /// Accept the request from the account `id`.
+    pub fn accept_friend_request(&self, id: &str) -> Result<(), ApiError> {
+        let path = format!("/v1/friends/requests/{}/accept", person(id)?);
+        let request = self.agent.post(format!("{}{path}", self.url));
+        check(self.headers(request).send_empty().map_err(offline)?).map(drop)
+    }
+
+    /// Decline the request from the account `id`, or cancel the one sent to
+    /// it.
+    pub fn delete_friend_request(&self, id: &str) -> Result<(), ApiError> {
+        self.delete(&format!("/v1/friends/requests/{}", person(id)?))
+    }
+
+    pub fn remove_friend(&self, id: &str) -> Result<(), ApiError> {
+        self.delete(&format!("/v1/friends/{}", person(id)?))
+    }
+
+    pub fn block(&self, id: &str) -> Result<(), ApiError> {
+        let request = (self.agent).put(format!("{}/v1/blocks/{}", self.url, person(id)?));
+        check(self.headers(request).send_empty().map_err(offline)?).map(drop)
+    }
+
+    pub fn unblock(&self, id: &str) -> Result<(), ApiError> {
+        self.delete(&format!("/v1/blocks/{}", person(id)?))
+    }
+
+    /// One page of the friend `id`'s collection.
+    pub fn friend_collection(
+        &self,
+        id: &str,
+        request: &FriendCollectionRequest,
+    ) -> Result<FriendCollectionPage, ApiError> {
+        json(self.post(&format!("/v1/friends/{}/collection", person(id)?), request)?)
+    }
+
+    fn delete(&self, path: &str) -> Result<(), ApiError> {
+        let request = self.agent.delete(format!("{}{path}", self.url));
+        check(self.headers(request).call().map_err(offline)?).map(drop)
+    }
+
     fn get(&self, path: &str) -> Result<Response, ApiError> {
         let request = self.agent.get(format!("{}{path}", self.url));
         self.headers(request).call().map_err(offline)
@@ -216,6 +290,15 @@ impl Transport for Client {
 }
 
 type Response = ureq::http::Response<ureq::Body>;
+
+/// An account id, safe in a path.
+fn person(id: &str) -> Result<&str, ApiError> {
+    if is_uuid(id) {
+        Ok(id)
+    } else {
+        Err(ApiError::BadResponse(format!("bad account id {id}")))
+    }
+}
 
 fn offline(e: ureq::Error) -> ApiError {
     ApiError::Offline(e.to_string())

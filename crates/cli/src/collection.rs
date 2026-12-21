@@ -125,18 +125,7 @@ pub enum SortArg {
 pub fn run(conn: &Connection, cmd: &CollectionCommand) -> Result<()> {
     match cmd {
         CollectionCommand::List { query, sort, limit } => {
-            let opts = ListOptions {
-                query: query.clone().unwrap_or_default(),
-                sort: match sort {
-                    SortArg::Name => Sort::Name,
-                    SortArg::Updated => Sort::Updated,
-                    SortArg::Value => Sort::Value,
-                    SortArg::Set => Sort::Set,
-                },
-                limit: *limit,
-                offset: 0,
-            };
-            let page = collection::list(conn, &opts)?;
+            let page = collection::list(conn, &list_options(query.as_deref(), *sort, *limit))?;
             for e in &page.entries {
                 print_entry(e);
             }
@@ -201,7 +190,22 @@ pub fn run(conn: &Connection, cmd: &CollectionCommand) -> Result<()> {
     Ok(())
 }
 
-fn print_entry(e: &CollectionEntry) {
+/// What `list` asks for.
+pub fn list_options(query: Option<&str>, sort: SortArg, limit: usize) -> ListOptions {
+    ListOptions {
+        query: query.unwrap_or_default().to_string(),
+        sort: match sort {
+            SortArg::Name => Sort::Name,
+            SortArg::Updated => Sort::Updated,
+            SortArg::Value => Sort::Value,
+            SortArg::Set => Sort::Set,
+        },
+        limit,
+        offset: 0,
+    }
+}
+
+pub fn print_entry(e: &CollectionEntry) {
     let (name, set, number) = match &e.card {
         Some(c) => (
             c.name.as_str(),
