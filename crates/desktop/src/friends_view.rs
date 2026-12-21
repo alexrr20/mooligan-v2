@@ -248,7 +248,10 @@ impl FriendsView {
                 open.collection = Some(collection);
             }
             (Some(_), false) => open.collection = None,
-            _ => {}
+            (Some(collection), true) => {
+                collection.update(cx, |view, cx| view.set_username(&friend.username, cx));
+            }
+            (None, false) => {}
         }
     }
 

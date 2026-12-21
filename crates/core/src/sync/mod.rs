@@ -110,7 +110,7 @@ pub struct Outcome {
 }
 
 /// Times a round may find that another process got there first.
-const MAX_CONFLICTS: usize = 5;
+pub(crate) const MAX_CONFLICTS: usize = 5;
 
 /// Send every local change and merge everything new, for whoever is signed
 /// in now; `server` must have their token. See [`sync_as`].

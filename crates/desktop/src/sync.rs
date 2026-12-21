@@ -546,14 +546,22 @@ impl Backend {
         Ok(session)
     }
 
-    /// Sign out here if the server no longer takes this device's token.
-    fn check_expired<T>(&self, session: &Session, result: &Result<T, Failure>) {
-        if let Err(e) = result
+    /// Sign out here if the server no longer takes this device's token. If
+    /// that fails (another program may have the lock), so does the result:
+    /// the sign-in isn't over until it's gone from the database, and the next
+    /// sync tries again.
+    fn check_expired<T>(
+        &self,
+        session: &Session,
+        result: Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if let Err(e) = &result
             && e.kind == FailureKind::Expired
         {
-            let _ = self.forget(&session.identity);
+            self.forget(&session.identity)?;
             self.drop_session(&session.identity);
         }
+        result
     }
 
     /// Fetch the friends of the sign-in `identity` and bring the local copies
@@ -561,8 +569,7 @@ impl Backend {
     pub fn refresh_friends(&self, identity: &Identity) -> Result<Refreshed, Failure> {
         let session = self.session_of(identity)?;
         let result = attempt(|| friends::refresh(&self.user, &&*session.server, &session.identity));
-        self.check_expired(&session, &result);
-        result
+        self.check_expired(&session, result)
     }
 
     /// Do `action` for the sign-in `identity`. [`Self::refresh_friends`]
@@ -615,8 +622,7 @@ impl Backend {
                 }
             })
         });
-        self.check_expired(&session, &result);
-        result
+        self.check_expired(&session, result)
     }
 }
 

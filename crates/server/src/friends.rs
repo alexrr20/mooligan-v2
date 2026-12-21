@@ -360,11 +360,16 @@ pub async fn block(app: &App, user_id: Uuid, other: Uuid) -> ApiResult<()> {
 pub async fn unblock(app: &App, user_id: Uuid, other: Uuid) -> ApiResult<()> {
     let mut tx = app.db.begin().await?;
     lock(&mut tx, user_id, other).await?;
-    sqlx::query("DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2")
+    let unblocked = sqlx::query("DELETE FROM blocks WHERE blocker_id = $1 AND blocked_id = $2")
         .bind(user_id)
         .bind(other)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    if unblocked == 0 {
+        // E.g. a retry: a request from them since is an ordinary one.
+        return Ok(());
+    }
     // Requests they sent while blocked were never shown; they mustn't
     // surface now.
     sqlx::query("DELETE FROM friend_requests WHERE sender_id = $2 AND recipient_id = $1")

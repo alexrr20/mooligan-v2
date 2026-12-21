@@ -376,6 +376,12 @@ fn blocked_people_are_not_told() {
     assert!(social.blocked.is_empty() && social.incoming.is_empty());
     assert!(bob.social().unwrap().outgoing.is_empty());
 
+    // A late retry leaves a request sent since alone.
+    bob.send_friend_request("ann").unwrap();
+    ann.unblock(&bob_account.id).unwrap();
+    assert_eq!(incoming_of(&ann.social().unwrap()), me(&bob_account, "bob"));
+    ann.delete_friend_request(&bob_account.id).unwrap();
+
     // Blocking ends a friendship, and blocking again changes nothing.
     ann.send_friend_request("bob").unwrap();
     bob.accept_friend_request(&ann_account.id).unwrap();

@@ -695,6 +695,39 @@ fn an_older_refresh_does_not_undo_a_newer_one() {
 }
 
 #[test]
+fn an_older_answer_does_not_replace_a_newer_one() {
+    let conn = signed_in();
+    let server = FakeServer::new();
+    server.befriend("ann", false);
+    refresh_now(&conn, &server);
+
+    // While this one's answer is on its way, ann leaves, bob comes, and
+    // another refresh gets there first.
+    let racing = Meanwhile::new(&server, true, || {
+        server.with(|s| s.friends.remove("ann"));
+        server.befriend("bob", false);
+        refresh_now(&conn, &server);
+    });
+    refresh(&conn, &racing, &me(&conn)).unwrap();
+    let friends = snapshot(&conn).unwrap().unwrap().friends;
+    let ids: Vec<_> = friends.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["bob"]);
+}
+
+#[test]
+fn every_refresh_can_be_told_apart() {
+    let conn = signed_in();
+    let server = FakeServer::new();
+    let mut last = None;
+    for _ in 0..50 {
+        refresh_now(&conn, &server);
+        let refresh = last_refresh(&conn).unwrap();
+        assert_ne!(refresh, last);
+        last = refresh;
+    }
+}
+
+#[test]
 fn an_unauthorized_refresh_signs_out() {
     let dir = std::env::temp_dir().join(format!("mooligan-friends-{}", ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();

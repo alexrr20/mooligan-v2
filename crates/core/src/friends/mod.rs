@@ -136,9 +136,20 @@ pub fn refresh(
     server: &impl SocialServer,
     identity: &Identity,
 ) -> Result<Refreshed, sync::Error> {
-    let social = server.social()?;
-    let (social_changed, collections_changed, behind) =
-        db.with(|conn| store_social(conn, identity, &social))?;
+    let mut conflicts = 0;
+    let (social_changed, collections_changed, behind) = loop {
+        let before = db.with(last_refresh)?;
+        let social = server.social()?;
+        if let Some(stored) = db.with(|conn| store_social(conn, identity, before, &social))? {
+            break stored;
+        }
+        // Another refresh stored its answer meanwhile, and this one may be
+        // older: ask again.
+        conflicts += 1;
+        if conflicts > sync::MAX_CONFLICTS {
+            return Err(sync::Error::Busy);
+        }
+    };
     let mut refreshed = Refreshed {
         social_changed,
         collections_changed,
@@ -303,17 +314,35 @@ fn signed_in_as(conn: &Connection, identity: &Identity) -> Result<(), sync::Erro
     Ok(())
 }
 
+/// When [`store_social`] last stored something: different after each time.
+fn last_refresh(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT refreshed_at FROM social_profile")?
+        .query_row([], |r| r.get(0))
+        .optional()
+}
+
+/// Whether anything but collection versions changed, the friends whose copy
+/// was deleted, and the copies that are behind.
+type Stored = (bool, Vec<String>, Vec<Behind>);
+
 /// Keep `social` in place of the cached one, deleting the copies of
-/// collections no longer shared. Returns whether anything but collection
-/// versions changed, the friends whose copy was deleted, and the copies that
-/// are behind.
+/// collections no longer shared. `before` is the [`last_refresh`] from before
+/// `social` was asked for; `None`, with nothing written, if there was another
+/// since.
 fn store_social(
     conn: &Connection,
     identity: &Identity,
+    before: Option<i64>,
     social: &Social,
-) -> Result<(bool, Vec<String>, Vec<Behind>), sync::Error> {
+) -> Result<Option<Stored>, sync::Error> {
     let tx = write_tx(conn)?;
     signed_in_as(&tx, identity)?;
+    if last_refresh(&tx)? != before {
+        return Ok(None);
+    }
+    let now = ids::now_ms();
+    // Never the same twice, for `last_refresh`.
+    let refreshed_at = if before == Some(now) { now + 1 } else { now };
     let changed = cached_social(&tx)?.map(|s| shape(&s)) != Some(shape(social));
 
     tx.prepare_cached(
@@ -323,7 +352,7 @@ fn store_social(
     .execute(params![
         social.profile.username,
         visibility_key(social.profile.collection_visibility),
-        ids::now_ms()
+        refreshed_at
     ])?;
     tx.execute_batch("DELETE FROM friend_requests; DELETE FROM friend_blocks;")?;
     for (direction, list) in [(INCOMING, &social.incoming), (OUTGOING, &social.outgoing)] {
@@ -419,7 +448,7 @@ fn store_social(
         })?
         .collect::<Result<_, _>>()?;
     tx.commit()?;
-    Ok((changed, deleted, behind))
+    Ok(Some((changed, deleted, behind)))
 }
 
 /// Bring one friend's copy up to date. Returns whether it changed.

@@ -151,6 +151,16 @@ impl CollectionView {
         this
     }
 
+    /// The friend shown is called `name` now.
+    pub fn set_username(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Source::Friend { username, .. } = &mut self.source
+            && username != name
+        {
+            *username = name.to_string();
+            cx.notify();
+        }
+    }
+
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected = id;
         cx.notify();

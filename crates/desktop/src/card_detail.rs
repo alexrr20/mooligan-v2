@@ -212,6 +212,8 @@ impl CardDetailView {
                     Ok(None) => State::NotFound,
                     Err(e) => State::Failed(e.into()),
                 };
+                // Those of the previous card.
+                this.owners.clear();
                 // Back to the top, and remeasure: the new card's rows differ.
                 match &this.state {
                     State::Loaded(page) => this.list.reset_with_uniform_height(
@@ -234,6 +236,15 @@ impl CardDetailView {
         (self.owners.iter())
             .map(|o| (o.username.clone(), o.copies))
             .collect()
+    }
+
+    /// The card shown, which may still be the one before.
+    #[cfg(test)]
+    pub fn shown(&self) -> Option<&str> {
+        match &self.state {
+            State::Loaded(page) => Some(&page.card.id),
+            _ => None,
+        }
     }
 
     /// Load which friends have the shown card. None while signed out.

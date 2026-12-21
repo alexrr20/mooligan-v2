@@ -1941,6 +1941,63 @@ fn card_detail_shows_friends_who_have_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn owners_are_never_those_of_another_card(cx: &mut TestAppContext) {
+    let (mut ui, _) = with_bob(cx);
+    ui.open_card(&card_id(0));
+    assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
+    let app = ui.app.clone();
+    let detail = ui.cx.update(|cx| {
+        app.update(cx, |app, cx| app.open_card(&card_id(4), None, cx));
+        app.read(cx).detail().unwrap()
+    });
+    // Look after every step until both are there.
+    let mut waited = false;
+    while ui.cx.executor().tick() {
+        let (new, owners) = ui.cx.update(|cx| {
+            let detail = detail.read(cx);
+            (detail.shown() == Some(&card_id(4)), detail.owners())
+        });
+        if new && owners != [("bob".to_string(), 3)] {
+            assert_eq!(owners, []);
+            waited = true;
+        }
+    }
+    assert!(waited, "the card is there before its owners");
+    assert_eq!(ui.owners(), [("bob".to_string(), 3)]);
+}
+
+#[gpui_kit::test]
+fn a_friends_new_username_shows_everywhere(cx: &mut TestAppContext) {
+    let (mut ui, bob) = with_bob(cx);
+    ui.click(&format!("friend-{bob}"));
+    ui.sees("bob's collection");
+    ui.fake.world(|w| w.named("bob").username = "robert".into());
+    ui.wait(61.);
+    ui.sees("robert's collection");
+    ui.sees_no("bob");
+}
+
+#[gpui_kit::test]
+fn a_sign_out_that_fails_is_tried_again(cx: &mut TestAppContext) {
+    let mut ui = with_username(cx, |_| {});
+    ui.fake.take();
+    ui.db(|c| c.pragma_update(None, "query_only", true).unwrap());
+    ui.fake
+        .set(|s| s.world.refuse = Some(ErrorCode::Unauthorized));
+    ui.click_id(("tabs", 1usize));
+    ui.friends_tab();
+    assert_eq!(ui.fake.take_social(), ["social"]);
+    // Still signed in here, and it says what went wrong.
+    assert!(ui.signed_in());
+    ui.sees("attempt to write a readonly database");
+    ui.db(|c| c.pragma_update(None, "query_only", false).unwrap());
+    ui.wait(61.);
+    assert_eq!(ui.fake.take(), ["sync"]);
+    assert!(!ui.signed_in());
+    ui.sees("This device was signed out of your account.");
+}
+
+#[gpui_kit::test]
 fn signing_out_clears_friends(cx: &mut TestAppContext) {
     let (mut ui, bob) = with_bob(cx);
     ui.click(&format!("friend-{bob}"));
