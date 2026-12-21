@@ -82,6 +82,8 @@ pub struct DeckSlot {
 /// The user's data about the shown card.
 #[derive(Default)]
 struct Owned {
+    /// The printing it was loaded for, which may be the one shown before.
+    card_id: String,
     /// Every collection entry of the card (any printing).
     entries: Vec<CollectionEntry>,
     decks: Vec<DeckSummary>,
@@ -349,6 +351,7 @@ impl CardDetailView {
                     None => None,
                 };
                 Ok(Owned {
+                    card_id,
                     entries,
                     decks,
                     groups: groups.all,
@@ -451,10 +454,13 @@ impl CardDetailView {
     /// The pile of the shown printing, in the finish picked, that groups of
     /// owned cards take from: the near-mint one if there are several.
     fn owned_pile(&self) -> Option<Slot> {
+        let State::Loaded(page) = &self.state else {
+            return None;
+        };
         let finish = self.finish();
         let entries = &self.owned.as_ref()?.entries;
         (entries.iter())
-            .filter(|e| e.card_id == self.card_id && e.finish == finish)
+            .filter(|e| e.card_id == page.card.id && e.finish == finish)
             .min_by_key(|e| e.condition != Condition::NearMint)
             .map(CollectionEntry::slot)
     }
@@ -467,12 +473,12 @@ impl CardDetailView {
         }
     }
 
-    /// Add a copy of the shown printing to a group of this kind: the one
-    /// `group` gives.
+    /// Add a copy of the shown printing to a group of this kind. `add` does it
+    /// and gives the group's name; it gets no pile if the card isn't owned.
     fn add_to_group(
         &mut self,
         kind: Kind,
-        group: impl FnOnce(&UserData) -> Result<(String, String), String> + Send + 'static,
+        add: impl FnOnce(&UserData, Option<&Slot>) -> Result<String, String> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -489,15 +495,12 @@ impl CardDetailView {
             Kind::Wanted => Some(any),
         };
         self.write(window, cx, Revision::collection_changed, move |user| {
-            let (id, name) = group(user)?;
-            // Only a new group can be picked then.
-            let Some(pile) = pile else {
-                return Ok(format!(
-                    "Created {name}, without {card_name}: it isn't in your collection"
-                ));
-            };
-            user.group_add(&id, &pile, 1)?;
-            Ok(format!("Added {card_name} to {name}"))
+            let name = add(user, pile.as_ref())?;
+            Ok(match pile {
+                Some(_) => format!("Added {card_name} to {name}"),
+                // Only a new group can be picked then.
+                None => format!("Created {name}, without {card_name}: it isn't in your collection"),
+            })
         });
     }
 
@@ -505,9 +508,12 @@ impl CardDetailView {
         let this = cx.entity().downgrade();
         dialogs::open_new_group(window, cx, move |name, kind, window, cx| {
             let _ = this.update(cx, |this, cx| {
-                let create = move |user: &UserData| {
-                    let group = user.create_group(&name, kind)?;
-                    Ok((group.id, group.name))
+                let create = move |user: &UserData, pile: Option<&Slot>| {
+                    let group = match pile {
+                        Some(pile) => user.create_group_with(&name, kind, pile, 1)?,
+                        None => user.create_group(&name, kind)?,
+                    };
+                    Ok(group.name)
                 };
                 this.add_to_group(kind, create, window, cx)
             });
@@ -829,9 +835,13 @@ impl CardDetailView {
     /// "Add to group", and the groups the shown printing is in.
     fn render_groups(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (groups, in_groups) = match &self.owned {
-            Some(owned) => (owned.groups.clone(), owned.in_groups.as_slice()),
-            None => Default::default(),
+        let groups = (self.owned.as_ref()).map_or_else(Vec::new, |o| o.groups.clone());
+        // The buttons change the printing they're for, so not the previous one's.
+        let in_groups = match (&self.owned, &self.state) {
+            (Some(owned), State::Loaded(page)) if owned.card_id == page.card.id => {
+                owned.in_groups.as_slice()
+            }
+            _ => &[],
         };
         let owns_it = self.owned_pile().is_some();
         let this = cx.entity().downgrade();
@@ -860,7 +870,12 @@ impl CardDetailView {
                                 let _ = this.update(cx, |this, cx| {
                                     this.add_to_group(
                                         group.kind,
-                                        move |_| Ok((id, name)),
+                                        move |user, pile| {
+                                            if let Some(pile) = pile {
+                                                user.group_add(&id, pile, 1)?;
+                                            }
+                                            Ok(name)
+                                        },
                                         window,
                                         cx,
                                     )
@@ -895,7 +910,11 @@ impl CardDetailView {
                 Finish::Foil => "Foil · ",
                 Finish::Etched => "Etched · ",
             };
-            let what = format!("{finish}{}", pile.condition.label());
+            let lang = match pile.lang.as_deref() {
+                None | Some("en") => String::new(),
+                Some(lang) => format!(" · {}", lang.to_uppercase()),
+            };
+            let what = format!("{finish}{}{lang}", pile.condition.label());
             h_flex()
                 .gap_1()
                 .items_center()

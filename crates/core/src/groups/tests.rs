@@ -123,6 +123,24 @@ fn owned_groups_hold_what_there_is() {
 }
 
 #[test]
+fn a_group_is_made_with_its_cards_or_not_at_all() {
+    let conn = catalog();
+    let bolt = Slot::new("bolt-m10");
+    assert!(matches!(
+        create_with(&conn, "Binder", Kind::Owned, &bolt, 1),
+        Err(Error::NotOwned { owned: 0 })
+    ));
+    assert!(create_with_matching(&conn, "Binder", Kind::Owned, None, "nope:").is_err());
+    assert_eq!(names(&conn), []);
+
+    collection::add(&conn, &bolt, 3).unwrap();
+    create_with(&conn, "Binder", Kind::Owned, &bolt, 2).unwrap();
+    let (_, added) = create_with_matching(&conn, "All", Kind::Owned, None, "").unwrap();
+    assert_eq!(added.copies, 3);
+    assert_eq!(names(&conn), [("All".into(), 3), ("Binder".into(), 2)]);
+}
+
+#[test]
 fn wishlists_ignore_the_collection() {
     let conn = catalog();
     let wish = create(&conn, "Wishlist", Kind::Wanted).unwrap();

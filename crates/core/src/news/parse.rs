@@ -70,17 +70,25 @@ fn text(node: Node) -> String {
 }
 
 /// HTML as plain text on one line: tags dropped, entities decoded.
-fn plain(html: &str) -> String {
+pub(super) fn plain(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
+    // Whether a `>` may still follow: looking for one from every `<` would
+    // take quadratic time.
+    let mut closes = true;
     while let Some(i) = rest.find(['<', '&']) {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let tag = rest.starts_with('<')
+        let tag = closes
+            && rest.starts_with('<')
             && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
-        if tag && let Some(end) = rest.find('>') {
+        let end = if tag { rest.find('>') } else { None };
+        closes &= !tag || end.is_some();
+        if let Some(end) = end {
             rest = &rest[end + 1..];
-        } else if let Some((c, len)) = entity(rest) {
+        } else if rest.starts_with('&')
+            && let Some((c, len)) = entity(rest)
+        {
             out.push(c);
             rest = &rest[len..];
         } else {
@@ -151,13 +159,16 @@ pub(super) fn timestamp(s: &str) -> Option<i64> {
         (i64::from(ymd), parts.next()?, parts.next()?)
     };
     let mut clock = time.split(':');
-    let mut number = |max: f64| -> Option<f64> {
-        let n: f64 = clock.next()?.parse().ok()?;
+    let number = |s: &str, max: f64| -> Option<f64> {
+        let n: f64 = s.parse().ok()?;
         (0. ..=max).contains(&n).then_some(n)
     };
-    let (hours, minutes) = (number(23.)?, number(59.)?);
+    let (hours, minutes) = (number(clock.next()?, 23.)?, number(clock.next()?, 59.)?);
     // Seconds are optional, and can have a fraction or be a leap second.
-    let seconds = number(60.99).unwrap_or(0.);
+    let seconds = clock.next().map_or(Some(0.), |s| number(s, 60.99))?;
+    if clock.next().is_some() {
+        return None;
+    }
     let millis = ((hours * 60. + minutes) * 60. + seconds) * 1000.;
     Some(day * 86_400_000 + millis as i64 - offset(zone)? * 60_000)
 }
@@ -180,10 +191,11 @@ fn offset(zone: &str) -> Option<i64> {
             });
         }
     };
-    let digits: String = zone.chars().filter(char::is_ascii_digit).collect();
-    if digits.len() != 4 {
+    let digits = zone[1..].replacen(':', "", 1);
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let (hours, minutes) = digits.split_at(2);
-    Some(sign * (hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?))
+    let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }

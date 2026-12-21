@@ -69,7 +69,7 @@ pub enum CollectionCommand {
     Stats,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct SlotArgs {
     #[arg(long, group = "finish")]
     foil: bool,

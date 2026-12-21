@@ -301,6 +301,31 @@ impl UserData {
         call!(self, |c| groups::create(c, name, kind))
     }
 
+    /// Create a group with `copies` of a pile in it, or not at all.
+    pub fn create_group_with(
+        &self,
+        name: &str,
+        kind: Kind,
+        slot: &Slot,
+        copies: i32,
+    ) -> Result<Group> {
+        call!(self, |c| groups::create_with(c, name, kind, slot, copies))
+    }
+
+    /// Create a group with what [`Self::group_add_matching`] adds, or not at
+    /// all.
+    pub fn create_group_with_matching(
+        &self,
+        name: &str,
+        kind: Kind,
+        from: Option<&str>,
+        query: &str,
+    ) -> Result<(Group, Added)> {
+        call!(self, |c| groups::create_with_matching(
+            c, name, kind, from, query
+        ))
+    }
+
     pub fn rename_group(&self, id: &str, name: &str) -> Result<()> {
         call!(self, |c| groups::rename(c, id, name))
     }

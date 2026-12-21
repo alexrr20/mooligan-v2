@@ -125,6 +125,37 @@ pub fn create(conn: &Connection, name: &str, kind: Kind) -> Result<Group, Error>
     Ok(group)
 }
 
+/// [`create`] a group with `copies` of a pile in it, as [`add`] adds them. All
+/// or nothing.
+pub fn create_with(
+    conn: &Connection,
+    name: &str,
+    kind: Kind,
+    slot: &Slot,
+    copies: i32,
+) -> Result<Group, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let group = create(&tx, name, kind)?;
+    add_in(&tx, &group.id, slot, copies)?;
+    tx.commit()?;
+    Ok(group)
+}
+
+/// [`create`] a group with what [`add_matching`] adds. All or nothing.
+pub fn create_with_matching(
+    conn: &Connection,
+    name: &str,
+    kind: Kind,
+    from: Option<&str>,
+    query: &str,
+) -> Result<(Group, Added), Error> {
+    let tx = conn.unchecked_transaction()?;
+    let group = create(&tx, name, kind)?;
+    let added = add_matching_in(&tx, &group.id, from, query)?;
+    tx.commit()?;
+    Ok((group, added))
+}
+
 pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<(), Error> {
     let changed = conn.execute(
         "UPDATE card_groups SET name = ?2, updated_at = max(?3, updated_at + 1)
@@ -202,27 +233,33 @@ pub fn group(conn: &Connection, id: &str) -> Result<Option<Group>, Error> {
 /// error if it has them all already.
 pub fn add(conn: &Connection, group_id: &str, slot: &Slot, delta: i32) -> Result<u32, Error> {
     let tx = conn.unchecked_transaction()?;
-    let group = live_group(&tx, group_id)?;
-    let key = resolve(&tx, group_id, slot)?;
-    let current = quantity(&tx, group_id, &key)?;
+    let copies = add_in(&tx, group_id, slot, delta)?;
+    tx.commit()?;
+    Ok(copies)
+}
+
+/// [`add`], in the caller's transaction.
+fn add_in(conn: &Connection, group_id: &str, slot: &Slot, delta: i32) -> Result<u32, Error> {
+    let group = live_group(conn, group_id)?;
+    let key = resolve(conn, group_id, slot)?;
+    let current = quantity(conn, group_id, &key)?;
     let mut wanted =
         u32::try_from((i64::from(current) + i64::from(delta)).max(0)).unwrap_or(u32::MAX);
     if wanted > current {
         match group.kind {
             Kind::Owned => {
-                let owned = live_quantity(&tx, &key)?;
+                let owned = live_quantity(conn, &key)?;
                 wanted = wanted.min(owned);
                 if wanted <= current {
                     return Err(Error::NotOwned { owned });
                 }
             }
-            Kind::Wanted => check_finish(&tx, &key)?,
+            Kind::Wanted => check_finish(conn, &key)?,
         }
     }
     if wanted != current {
-        set(&tx, group_id, &key, wanted)?;
+        set(conn, group_id, &key, wanted)?;
     }
-    tx.commit()?;
     Ok(wanted)
 }
 
@@ -414,9 +451,21 @@ pub fn add_matching(
     query: &str,
 ) -> Result<Added, Error> {
     let tx = conn.unchecked_transaction()?;
-    let group = live_group(&tx, group_id)?;
+    let added = add_matching_in(&tx, group_id, from, query)?;
+    tx.commit()?;
+    Ok(added)
+}
+
+/// [`add_matching`], in the caller's transaction.
+fn add_matching_in(
+    conn: &Connection,
+    group_id: &str,
+    from: Option<&str>,
+    query: &str,
+) -> Result<Added, Error> {
+    let group = live_group(conn, group_id)?;
     let (cards, wanted) = match from {
-        Some(id) => (source(id), live_group(&tx, id)?.kind == Kind::Wanted),
+        Some(id) => (source(id), live_group(conn, id)?.kind == Kind::Wanted),
         None => (Source::own(), false),
     };
     let all = ListOptions {
@@ -425,12 +474,12 @@ pub fn add_matching(
         ..ListOptions::default()
     };
     let mut added = Added::default();
-    for e in collection::list_from(&tx, &cards, &all)?.entries {
+    for e in collection::list_from(conn, &cards, &all)?.entries {
         let key = key_of(&e);
         added.matching += 1;
         let copies = match group.kind {
             Kind::Owned => {
-                let owned = live_quantity(&tx, &key)?;
+                let owned = live_quantity(conn, &key)?;
                 if owned == 0 {
                     added.not_owned += 1;
                 }
@@ -439,13 +488,12 @@ pub fn add_matching(
             Kind::Wanted if wanted => e.quantity,
             Kind::Wanted => 1,
         };
-        let there = quantity(&tx, group_id, &key)?;
+        let there = quantity(conn, group_id, &key)?;
         if copies > there {
-            set(&tx, group_id, &key, copies)?;
+            set(conn, group_id, &key, copies)?;
             added.copies = added.copies.saturating_add(copies - there);
         }
     }
-    tx.commit()?;
     Ok(added)
 }
 

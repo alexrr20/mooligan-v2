@@ -2471,6 +2471,13 @@ fn groups_hold_cards_of_the_collection(cx: &mut TestAppContext) {
     ui.name_group("Selling", Kind::Owned);
     assert_eq!(ui.groups(), named(&[("Selling", 2), ("Trade binder", 0)]));
     assert_eq!(ui.shown().0, None);
+    // One for wanted cards gets a copy, as it would from the menu.
+    ui.pick(&menu, 3);
+    ui.name_group("Wishlist", Kind::Wanted);
+    assert_eq!(
+        ui.groups(),
+        named(&[("Selling", 2), ("Trade binder", 0), ("Wishlist", 1)])
+    );
 }
 
 #[gpui_kit::test]

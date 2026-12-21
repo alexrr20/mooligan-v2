@@ -3,6 +3,7 @@
 //! its own (background) work and emits [`FormEvent`] when it's done.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -391,8 +392,13 @@ impl Render for ImportForm {
 /// make it (or made it with another printing).
 pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let problems =
-        report.unresolved.len() + report.errors.len() + report.short.len() + report.inexact.len();
+    // A line can have more than one.
+    let problems = (report.unresolved.iter().map(|e| e.line))
+        .chain(report.errors.iter().map(|e| e.line))
+        .chain(report.short.iter().map(|s| s.line.entry.line))
+        .chain(report.inexact.iter().map(|e| e.entry.line))
+        .collect::<HashSet<_>>()
+        .len();
     let headline = format!(
         "Imported {} into {into}.",
         ui::plural(report.cards_added, "card", "cards")

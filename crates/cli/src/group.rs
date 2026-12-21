@@ -10,7 +10,9 @@ use mooligan_core::groups::{self, Group, GroupSummary, ImportFrom, Kind};
 use rusqlite::Connection;
 
 use crate::collection::{SlotArgs, SortArg, list_options, matching, print_entry};
-use crate::common::{CardRef, parse_count, print_report, read_input, resolve_card, write_output};
+use crate::common::{
+    CardRef, is_scryfall_id, parse_count, print_report, read_input, resolve_card, write_output,
+};
 use crate::deck::{StyleArg, prefix_len};
 
 #[derive(Subcommand)]
@@ -326,7 +328,10 @@ fn remove(
     count: Option<u32>,
     args: &SlotArgs,
 ) -> Result<()> {
-    let card = resolve_card(conn, input)?;
+    let card = match left_catalog(conn, group, input)? {
+        Some(card) => card,
+        None => resolve_card(conn, input)?,
+    };
     let there = in_group(conn, group, &card, args)?;
     if there.is_empty() {
         bail!("no matching {} in {}", label(&card), group.name);
@@ -350,6 +355,35 @@ fn remove(
     Ok(())
 }
 
+/// The printing in a group with the Scryfall id `input`, if it's no longer in
+/// the catalog.
+fn left_catalog(conn: &Connection, group: &Group, input: &str) -> Result<Option<CardRef>> {
+    if !is_scryfall_id(input) {
+        return Ok(None);
+    }
+    let id = input.trim().to_ascii_lowercase();
+    let entry = all_in_group(conn, group)?
+        .into_iter()
+        .find(|e| e.card.is_none() && e.card_id == id);
+    Ok(entry.map(|e| CardRef {
+        card_id: e.card_id,
+        oracle_id: e.oracle_id,
+        name: id,
+        set_code: String::new(),
+        collector_number: String::new(),
+        exact_printing: true,
+        finish: None,
+    }))
+}
+
+fn all_in_group(conn: &Connection, group: &Group) -> Result<Vec<CollectionEntry>> {
+    let all = ListOptions {
+        limit: usize::MAX,
+        ..ListOptions::default()
+    };
+    Ok(groups::cards(conn, &group.id, &all)?.entries)
+}
+
 /// What a group has of a card.
 fn in_group(
     conn: &Connection,
@@ -357,21 +391,43 @@ fn in_group(
     card: &CardRef,
     args: &SlotArgs,
 ) -> Result<Vec<CollectionEntry>> {
-    let all = ListOptions {
-        limit: usize::MAX,
-        ..ListOptions::default()
-    };
-    let entries = groups::cards(conn, &group.id, &all)?.entries;
-    let entries = entries
+    let entries = all_in_group(conn, group)?
         .into_iter()
         .filter(|e| e.oracle_id == card.oracle_id);
     Ok(matching(entries.collect(), card, args))
 }
 
 fn label(card: &CardRef) -> String {
-    if card.exact_printing {
+    // One that has left the catalog has no set.
+    if card.exact_printing && !card.set_code.is_empty() {
         card.label()
     } else {
         card.name.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_a_printing_that_left_the_catalog() {
+        let conn = mooligan_core::db::open_user_in_memory().unwrap();
+        let wish = groups::create(&conn, "Wishlist", Kind::Wanted).unwrap();
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        conn.execute(
+            "INSERT INTO group_cards (id, group_id, card_id, oracle_id, finish, condition, lang,
+                                      quantity, created_at, updated_at)
+             VALUES ('1', ?1, ?2, 'o', 'nonfoil', 'nm', 'en', 3, 1, 1)",
+            [wish.id.as_str(), id],
+        )
+        .unwrap();
+        let args = SlotArgs::default();
+        let left = || groups::stats(&conn, &wish.id).unwrap().copies;
+        remove(&conn, &wish, &id.to_uppercase(), Some(1), &args).unwrap();
+        assert_eq!(left(), 2);
+        remove(&conn, &wish, id, None, &args).unwrap();
+        assert_eq!(left(), 0);
+        assert!(remove(&conn, &wish, id, None, &args).is_err());
     }
 }

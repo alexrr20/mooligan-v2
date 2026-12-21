@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::parse::{feed, timestamp};
+use super::parse::{feed, plain, timestamp};
 use super::*;
 
 const PLAIN: Source = Source {
@@ -99,6 +99,21 @@ fn refuses_what_is_not_a_feed() {
 }
 
 #[test]
+fn plain_text() {
+    for (html, text) in [
+        ("<b>Bold</b> &amp;  more", "Bold & more"),
+        ("1 < 2 > 0", "1 < 2 > 0"),
+        ("<amp;", "<amp;"),
+        ("<b>a</b> <c &amp; d", "a <c & d"),
+    ] {
+        assert_eq!(plain(html), text);
+    }
+    // Takes minutes if each `<` looks through the rest.
+    let open = "<a".repeat(2_000_000);
+    assert_eq!(plain(&open), open);
+}
+
+#[test]
 fn timestamps() {
     let noon = 1_797_854_400_000;
     for s in [
@@ -122,6 +137,12 @@ fn timestamps() {
         "2026-12-21T12:00:00",
         "Mon, 31 Feb 2026 12:00:00 +0000",
         "Mon, 21 Dec 2026 12:00:00 XYZ",
+        "2026-12-21T12:00:xxZ",
+        "2026-12-21T12:00:61Z",
+        "2026-12-21T12:00:00:00Z",
+        "2026-12-21T12:00:00+00:99",
+        "2026-12-21T12:00:00+24:00",
+        "2026-12-21T12:00:00+0a0:00",
     ] {
         assert_eq!(timestamp(s), None, "{s}");
     }

@@ -88,8 +88,12 @@ struct Page {
 #[derive(Clone)]
 enum Cards {
     None,
-    /// Copies of a pile.
-    Pile(Slot, i32),
+    /// Copies of a pile: as many as go in a group of the kind picked.
+    Pile {
+        slot: Slot,
+        owned: i32,
+        wanted: i32,
+    },
     /// All that match a filter, in the collection or a group.
     Matching {
         from: Option<String>,
@@ -414,20 +418,23 @@ impl CollectionView {
                     window,
                     cx,
                     Revision::collection_changed,
-                    move || {
-                        let group = user.create_group(&name, kind)?;
-                        let mut added = None;
-                        match cards {
-                            Cards::None => {}
-                            Cards::Pile(slot, copies) => {
-                                user.group_add(&group.id, &slot, copies)?;
-                            }
-                            Cards::Matching { from, query } => {
-                                let from = from.as_deref();
-                                added = Some(user.group_add_matching(&group.id, from, &query)?);
-                            }
+                    move || match cards {
+                        Cards::None => user.create_group(&name, kind).map(|g| (g, None)),
+                        Cards::Pile {
+                            slot,
+                            owned,
+                            wanted,
+                        } => {
+                            let copies = match kind {
+                                Kind::Owned => owned,
+                                Kind::Wanted => wanted,
+                            };
+                            user.create_group_with(&name, kind, &slot, copies)
+                                .map(|g| (g, None))
                         }
-                        Ok::<_, String>((group, added))
+                        Cards::Matching { from, query } => user
+                            .create_group_with_matching(&name, kind, from.as_deref(), &query)
+                            .map(|(g, added)| (g, Some(added))),
                     },
                     move |this, result, window, cx| match result {
                         Ok((group, _)) if show => this.show_group(Some(group.id), window, cx),
@@ -778,9 +785,12 @@ impl CollectionView {
                 let new_group = {
                     let (this, pile) = (this.clone(), pile.clone());
                     move |window: &mut Window, cx: &mut App| {
-                        let _ = this.update(cx, |this, cx| {
-                            this.new_group(Cards::Pile(pile.clone(), copies), window, cx)
-                        });
+                        let cards = Cards::Pile {
+                            slot: pile.clone(),
+                            owned: copies,
+                            wanted,
+                        };
+                        let _ = this.update(cx, |this, cx| this.new_group(cards, window, cx));
                     }
                 };
                 ui::group_menu(

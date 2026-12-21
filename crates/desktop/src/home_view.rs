@@ -127,8 +127,9 @@ impl HomeView {
                 let revision = *revision.read(cx);
                 if revision != this.revision {
                     this.revision = revision;
-                    // Unless it hasn't been shown yet.
-                    if this.mine.is_some() {
+                    // Unless it hasn't been shown yet. A load that's running
+                    // may have read what was there before.
+                    if this.load_mine.is_some() {
                         this.reload_mine(cx);
                     }
                 }
