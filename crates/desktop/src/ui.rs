@@ -6,8 +6,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div, px,
 };
 use mooligan_core::date::civil_from_days;
 use mooligan_core::model::format;
@@ -198,6 +198,19 @@ pub fn segmented(
     on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> AnyElement {
+    segmented_padded(id, labels, selected, px(12.), on_select, cx)
+}
+
+/// [`segmented`] with `padding` on either side of each label, for where
+/// room is tight.
+pub fn segmented_padded(
+    id: &'static str,
+    labels: &[&'static str],
+    selected: usize,
+    padding: gpui_kit::Pixels,
+    on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     h_flex()
         .p(px(2.))
@@ -209,7 +222,7 @@ pub fn segmented(
             let active = i == selected;
             div()
                 .id((id, i))
-                .px_3()
+                .px(padding)
                 .py(px(3.))
                 .rounded(theme.radius)
                 .text_xs()
@@ -227,6 +240,7 @@ pub fn segmented(
                 .when_active(active, theme.background)
                 .on_click(move |_, window, cx| on_select(i, window, cx))
                 .child(*label)
+                .test_support()
         }))
         .into_any_element()
 }

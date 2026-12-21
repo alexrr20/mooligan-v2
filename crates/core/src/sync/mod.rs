@@ -242,7 +242,7 @@ pub fn connect(db: &impl Db, tokens: &TokenStore) -> Result<Client, Error> {
 }
 
 /// The sign-in, and its server with its token.
-fn session(db: &impl Db, tokens: &TokenStore) -> Result<(Link, Client), Error> {
+pub(crate) fn session(db: &impl Db, tokens: &TokenStore) -> Result<(Link, Client), Error> {
     let link = db.with(account::current)?.ok_or(Error::SignedOut)?;
     let client = client_for(&link, tokens)?;
     Ok((link, client))
@@ -335,7 +335,7 @@ pub fn sign_out(db: &impl Db, tokens: &TokenStore) -> Result<(), Error> {
 /// Sign out of `identity` here, unless another sign-in has taken its place
 /// meanwhile, and drop its token: it's of no use any more either way. With
 /// the [`lock`] held.
-fn forget(db: &impl Db, tokens: &TokenStore, identity: &Identity) -> Result<(), Error> {
+pub(crate) fn forget(db: &impl Db, tokens: &TokenStore, identity: &Identity) -> Result<(), Error> {
     db.with(|conn| account::unlink_if(conn, identity))?;
     tokens.delete(&identity.token_key)?;
     Ok(())

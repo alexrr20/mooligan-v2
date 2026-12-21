@@ -1,5 +1,5 @@
 //! The main window's root view and router: a custom title bar with the
-//! Search / Decks / Collection / Sets switcher (and the search box on the Search
+//! Search / Decks / Collection / Friends / Sets switcher (and the search box on the Search
 //! tab), the current tab's view below, and the card detail panel on the
 //! right when a card is open (on any tab).
 
@@ -15,10 +15,12 @@ use crate::account_dialog;
 use crate::card_detail::{CardDetailView, DeckSlot, DetailEvent, PANEL_WIDTH};
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
-use crate::collection_view::{CollectionEvent, CollectionView};
+use crate::collection_view::{CollectionEvent, CollectionView, Source};
 use crate::deck_editor::{DeckEditor, EditorEvent};
 use crate::decks_view::{DecksEvent, DecksView};
 use crate::filter_bar::FilterBar;
+use crate::friends::Friends;
+use crate::friends_view::{FriendsEvent, FriendsView};
 use crate::image_cache::LruImageCache;
 use crate::search_view::{SearchEvent, SearchView};
 use crate::set_page::{SetPage, SetPageEvent};
@@ -35,7 +37,10 @@ const DECODED_IMAGES: usize = 160;
 const TITLE_BAR_HEIGHT: f32 = 44.;
 /// Width of the title bar's side slots (the tab switcher, and the search
 /// summary and account button). Equal widths keep the search box centered in the window.
-const TITLE_BAR_SIDE: f32 = 280.;
+/// The switcher's five tabs must fit (checked by a test).
+pub(crate) const TITLE_BAR_SIDE: f32 = 330.;
+/// Padding on either side of each tab's label in the switcher.
+const TAB_PADDING: f32 = 8.;
 /// macOS traffic light buttons are this tall; they're centered in the bar.
 const TRAFFIC_LIGHT_SIZE: f32 = 14.;
 
@@ -116,12 +121,19 @@ pub enum Tab {
     Search,
     Decks,
     Collection,
+    Friends,
     Sets,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Search, Tab::Decks, Tab::Collection, Tab::Sets];
-    const LABELS: [&'static str; 4] = ["Search", "Decks", "Collection", "Sets"];
+    const ALL: [Tab; 5] = [
+        Tab::Search,
+        Tab::Decks,
+        Tab::Collection,
+        Tab::Friends,
+        Tab::Sets,
+    ];
+    const LABELS: [&'static str; 5] = ["Search", "Decks", "Collection", "Friends", "Sets"];
 }
 
 pub struct MooliganApp {
@@ -141,6 +153,8 @@ struct UserViews {
     collection: Entity<CollectionView>,
     editor: Option<Entity<DeckEditor>>,
     account: Entity<AccountSync>,
+    friends: Entity<Friends>,
+    friends_view: Entity<FriendsView>,
 }
 
 struct Ready {
@@ -274,8 +288,8 @@ impl MooliganApp {
         cx: &mut Context<Self>,
     ) -> UserViews {
         let decks = cx.new(|cx| DecksView::new(user.clone(), decoded.clone(), cx));
-        let collection =
-            cx.new(|cx| CollectionView::new(user.clone(), decoded.clone(), window, cx));
+        let collection = cx
+            .new(|cx| CollectionView::new(user.clone(), Source::Own, decoded.clone(), window, cx));
         subscriptions.push(cx.subscribe_in(
             &decks,
             window,
@@ -296,12 +310,22 @@ impl MooliganApp {
                 }
             }
         }));
+        let friends = cx.new(|cx| Friends::new(account.clone(), user.clone(), cx));
+        let friends_view = cx
+            .new(|cx| FriendsView::new(friends.clone(), user.clone(), decoded.clone(), window, cx));
+        subscriptions.push(
+            cx.subscribe(&friends_view, |this, _, event, cx| match event {
+                FriendsEvent::OpenCard(id) => this.open_card(id, None, cx),
+            }),
+        );
         UserViews {
             user,
             decks,
             collection,
             editor: None,
             account,
+            friends,
+            friends_view,
         }
     }
 
@@ -320,6 +344,11 @@ impl MooliganApp {
     #[cfg(test)]
     pub fn decks(&self) -> Entity<DecksView> {
         self.user_views_for_test().decks.clone()
+    }
+
+    #[cfg(test)]
+    pub fn friends_view(&self) -> Entity<FriendsView> {
+        self.user_views_for_test().friends_view.clone()
     }
 
     #[cfg(test)]
@@ -361,6 +390,12 @@ impl MooliganApp {
         if tab == Tab::Search {
             let search = ready.search.clone();
             search.update(cx, |search, cx| search.focus(window, cx));
+        }
+        if tab == Tab::Friends
+            && let Ok(views) = &ready.user
+        {
+            let view = views.friends_view.clone();
+            view.update(cx, |view, cx| view.show(window, cx));
         }
         if tab == Tab::Sets {
             let sets = ready.sets.clone();
@@ -441,8 +476,9 @@ impl MooliganApp {
             None => {
                 let catalog = ready.catalog.clone();
                 let user = ready.user.as_ref().ok().map(|v| v.user.clone());
+                let friends = ready.user.as_ref().ok().map(|v| v.friends.clone());
                 let decoded = ready.decoded.clone();
-                let detail = cx.new(|cx| CardDetailView::new(catalog, user, decoded, cx));
+                let detail = cx.new(|cx| CardDetailView::new(catalog, user, friends, decoded, cx));
                 cx.subscribe(&detail, |this, _, event, cx| match event {
                     DetailEvent::Close => this.close_card(cx),
                     DetailEvent::Opened(id) => this.select(Some(id.clone()), cx),
@@ -478,6 +514,9 @@ impl MooliganApp {
             views
                 .collection
                 .update(cx, |c, cx| c.set_selected(id.clone(), cx));
+            views
+                .friends_view
+                .update(cx, |f, cx| f.set_selected(id.clone(), cx));
             if let Some(editor) = &views.editor {
                 editor.update(cx, |e, cx| e.set_selected(id.clone(), cx));
             }
@@ -487,10 +526,11 @@ impl MooliganApp {
     fn render_tab_switcher(&self, tab: Tab, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
         let selected = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
-        ui::segmented(
+        ui::segmented_padded(
             "tabs",
             &Tab::LABELS,
             selected,
+            px(TAB_PADDING),
             move |i, window, cx| {
                 let _ = this.update(cx, |this, cx| this.set_tab(Tab::ALL[i], window, cx));
             },
@@ -562,6 +602,7 @@ impl Render for MooliganApp {
                 None => views.decks.clone().into_any_element(),
             },
             (Tab::Collection, Ok(views)) => views.collection.clone().into_any_element(),
+            (Tab::Friends, Ok(views)) => views.friends_view.clone().into_any_element(),
             (_, Err(e)) => no_user_data(e, cx).into_any_element(),
         };
 
@@ -579,6 +620,9 @@ impl Render for MooliganApp {
             )
             .on_action(cx.listener(|this, _: &ShowCollection, window, cx| {
                 this.set_tab(Tab::Collection, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowFriends, window, cx| {
+                this.set_tab(Tab::Friends, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ShowSets, window, cx| this.set_tab(Tab::Sets, window, cx)),
@@ -602,7 +646,10 @@ impl Render for MooliganApp {
     }
 }
 
-gpui_kit::actions!(mooligan, [ShowSearch, ShowDecks, ShowCollection, ShowSets]);
+gpui_kit::actions!(
+    mooligan,
+    [ShowSearch, ShowDecks, ShowCollection, ShowFriends, ShowSets]
+);
 
 fn no_user_data(error: &str, cx: &Context<MooliganApp>) -> impl IntoElement {
     let theme = cx.theme();

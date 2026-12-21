@@ -253,7 +253,7 @@ ALTER TABLE sets ADD COLUMN icon_svg_uri TEXT;
 /// (see [`open_user`]), separate from the catalog, so rebuilding or deleting
 /// the catalog never touches it. Applied in order; the user database's own
 /// `PRAGMA user_version` counts them. Append only.
-const USER_MIGRATIONS: &[&str] = &[USER_SCHEMA_V1, USER_SCHEMA_V2];
+const USER_MIGRATIONS: &[&str] = &[USER_SCHEMA_V1, USER_SCHEMA_V2, USER_SCHEMA_V3];
 
 /// Schema version of a fully migrated user database.
 pub const USER_SCHEMA_VERSION: usize = USER_MIGRATIONS.len();
@@ -385,6 +385,75 @@ CREATE TABLE sync_collection (
     quantity  INTEGER NOT NULL CHECK (quantity > 0),
     PRIMARY KEY (card_id, finish, condition, lang)
 ) WITHOUT ROWID;
+"#;
+
+/// Friends ([`crate::friends`]): the signed-in account's last
+/// [`mooligan_protocol::Social`], and local, read-only copies of the
+/// collections friends share. Empty while signed out: signing out, or into
+/// another account, deletes every row.
+///
+/// These are caches of the server's state, replaced or deleted as it says,
+/// so the conventions of user data don't apply: no row ids, no soft deletes,
+/// nothing here is ever synced back. Friends' cards never go into
+/// `collection_cards`.
+///
+/// - `social_profile` has at most one row, there once a refresh finished;
+///   `visibility` is a [`mooligan_protocol::Visibility`] key.
+/// - `friends.shared_version` / `shared_epoch` are the friend's
+///   [`mooligan_protocol::SharedCollection`], both NULL when they don't
+///   share. `collection_cursor` / `collection_epoch` say how far the local
+///   copy is read (0 and NULL for none), `collection_synced_at` when it was
+///   last brought up to date (NULL: no copy).
+/// - `friend_collection` is that copy, keyed like `sync_collection`, with
+///   the server's `updated_at`; quantities are > 0, an emptied slot has no
+///   row. Rows go with their friend.
+/// - `friend_requests.direction` is `incoming` or `outgoing`.
+const USER_SCHEMA_V3: &str = r#"
+CREATE TABLE social_profile (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    username     TEXT,
+    visibility   TEXT NOT NULL,
+    refreshed_at INTEGER NOT NULL
+);
+
+CREATE TABLE friends (
+    id                   TEXT PRIMARY KEY,
+    username             TEXT NOT NULL,
+    since                INTEGER NOT NULL,
+    shared_version       INTEGER,
+    shared_epoch         TEXT,
+    collection_cursor    INTEGER NOT NULL DEFAULT 0,
+    collection_epoch     TEXT,
+    collection_synced_at INTEGER
+) WITHOUT ROWID;
+
+CREATE TABLE friend_requests (
+    direction  TEXT NOT NULL CHECK (direction IN ('incoming', 'outgoing')),
+    id         TEXT NOT NULL,
+    username   TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (direction, id)
+) WITHOUT ROWID;
+
+CREATE TABLE friend_blocks (
+    id         TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE friend_collection (
+    friend_id  TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
+    card_id    TEXT NOT NULL,
+    finish     TEXT NOT NULL,
+    condition  TEXT NOT NULL,
+    lang       TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    quantity   INTEGER NOT NULL CHECK (quantity > 0),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (friend_id, card_id, finish, condition, lang)
+) WITHOUT ROWID;
+
+CREATE INDEX friend_collection_oracle ON friend_collection (oracle_id);
 "#;
 
 /// Why [`open_user`] failed.

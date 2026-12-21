@@ -50,6 +50,14 @@ pub const FAILURES_PER_IP: Limit = Limit {
     seconds: HOUR,
 };
 
+/// Friend requests one account sends. Every attempt counts, those for names
+/// nobody has included, so that usernames can't be tried out fast.
+pub const FRIEND_REQUESTS_PER_USER: Limit = Limit {
+    name: "friend-requests/user",
+    max: 100,
+    seconds: DAY,
+};
+
 /// Emails to anyone, per day.
 pub fn emails_per_day(max: i32) -> Limit {
     Limit {

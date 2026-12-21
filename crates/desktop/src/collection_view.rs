@@ -1,5 +1,8 @@
 //! The Collection tab: totals, a filter box (search syntax), sort and paging
 //! over the owned cards, with +/− per entry, import and export.
+//!
+//! The same view shows a friend's shared collection in the Friends tab
+//! ([`Source::Friend`]): read-only, without the editing controls.
 
 use std::time::Duration;
 
@@ -8,13 +11,15 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, h_flex, label::Label, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, div, img, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
 use mooligan_core::collection::{CollectionEntry, ListOptions, Slot, Sort};
 use mooligan_core::decklist::Style;
@@ -22,6 +27,7 @@ use mooligan_core::model::Finish;
 
 use crate::card_grid::CARD_ASPECT;
 use crate::dialogs::{self, ImportTarget};
+use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
 use crate::ui;
@@ -43,6 +49,18 @@ pub enum CollectionEvent {
     OpenCard(String),
 }
 
+/// Whose collection is shown.
+pub enum Source {
+    /// The user's own, which they can change.
+    Own,
+    /// A friend's local copy, read-only.
+    Friend {
+        friends: Entity<Friends>,
+        id: String,
+        username: String,
+    },
+}
+
 enum State {
     Loading,
     Loaded(Box<Data>),
@@ -51,6 +69,7 @@ enum State {
 
 pub struct CollectionView {
     user: UserData,
+    source: Source,
     filter: Entity<InputState>,
     sort: Sort,
     offset: usize,
@@ -72,6 +91,7 @@ impl EventEmitter<CollectionEvent> for CollectionView {}
 impl CollectionView {
     pub fn new(
         user: UserData,
+        source: Source,
         decoded: Entity<LruImageCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -81,25 +101,44 @@ impl CollectionView {
                 .placeholder("Filter with search syntax, e.g. t:creature c:g r:mythic")
         });
         let images = ImageStore::global(cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&filter, window, Self::on_filter_event),
             cx.observe(&images, |_, _, cx| cx.notify()),
-            cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
-                let collection = revision.read(cx).collection;
-                if collection != this.revision {
-                    this.revision = collection;
-                    this.reload(cx);
-                }
-            }),
         ];
+        let revision = match &source {
+            Source::Own => {
+                subscriptions.push(cx.observe(
+                    &Revision::global(cx),
+                    |this: &mut Self, revision, cx| {
+                        let collection = revision.read(cx).collection;
+                        if collection != this.revision {
+                            this.revision = collection;
+                            this.reload(cx);
+                        }
+                    },
+                ));
+                Revision::current(cx).collection
+            }
+            Source::Friend { friends, .. } => {
+                subscriptions.push(cx.observe(friends, |this: &mut Self, friends, cx| {
+                    let revision = friends.read(cx).revision();
+                    if revision != this.revision {
+                        this.revision = revision;
+                        this.reload(cx);
+                    }
+                }));
+                friends.read(cx).revision()
+            }
+        };
         let mut this = Self {
             user,
+            source,
             filter,
             sort: Sort::Name,
             offset: 0,
             state: State::Loading,
             filter_error: None,
-            revision: Revision::current(cx).collection,
+            revision,
             load: None,
             debounce: None,
             selected: None,
@@ -115,6 +154,34 @@ impl CollectionView {
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected = id;
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn filter_box(&self) -> Entity<InputState> {
+        self.filter.clone()
+    }
+
+    /// The names of the cards listed, in order.
+    #[cfg(test)]
+    pub fn names(&self) -> Vec<String> {
+        match &self.state {
+            State::Loaded(data) => (data.page.entries.iter())
+                .map(|e| e.card.as_ref().map_or(String::new(), |c| c.name.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn editable(&self) -> bool {
+        matches!(self.source, Source::Own)
+    }
+
+    /// Ids of elements in this view, apart from the user's own collection's.
+    fn element_id(&self, name: &str) -> ElementId {
+        match self.source {
+            Source::Own => ElementId::Name(format!("collection-{name}").into()),
+            Source::Friend { .. } => ElementId::Name(format!("friend-collection-{name}").into()),
+        }
     }
 
     fn on_filter_event(
@@ -151,9 +218,16 @@ impl CollectionView {
             offset: self.offset,
         };
         let user = self.user.clone();
+        let friend = match &self.source {
+            Source::Own => None,
+            Source::Friend { id, .. } => Some(id.clone()),
+        };
         self.load = Some(run(
             cx,
-            move || user.collection(&opts),
+            move || match friend {
+                None => user.collection(&opts),
+                Some(id) => user.friend_collection(&id, &opts),
+            },
             |this, result, cx| {
                 match result {
                     Ok(data) => {
@@ -263,6 +337,11 @@ impl CollectionView {
             }
             _ => String::new(),
         };
+        let title: SharedString = match &self.source {
+            Source::Own => "Collection".into(),
+            Source::Friend { username, .. } => format!("{username}'s collection").into(),
+        };
+        let editable = self.editable();
         let this = cx.entity().downgrade();
         let export = Button::new("collection-export")
             .outline()
@@ -287,26 +366,29 @@ impl CollectionView {
             .gap_3()
             .items_center()
             .child(
-                div()
+                Label::new(title)
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Collection"),
+                    .truncate(),
             )
             .child(
-                div()
+                Label::new(stats)
+                    .flex_none()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(stats),
+                    .text_color(theme.muted_foreground),
             )
             .child(div().flex_1())
-            .child(
-                Button::new("collection-import")
-                    .outline()
-                    .small()
-                    .label("Import…")
-                    .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
-            )
-            .child(export)
+            .when(editable, |header| {
+                header
+                    .child(
+                        Button::new("collection-import")
+                            .outline()
+                            .small()
+                            .label("Import…")
+                            .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
+                    )
+                    .child(export)
+            })
             .into_any_element()
     }
 
@@ -318,7 +400,7 @@ impl CollectionView {
             .find(|(s, _)| *s == sort)
             .map_or("Name", |(_, l)| l);
         let this = cx.entity().downgrade();
-        let sort_button = Button::new("collection-sort")
+        let sort_button = Button::new(self.element_id("sort"))
             .outline()
             .small()
             .label(format!("Sort: {sort_label}"))
@@ -374,12 +456,12 @@ impl CollectionView {
                     .child(range),
             )
             .child(
-                ui::icon_button("collection-prev", IconName::ChevronLeft)
+                ui::icon_button(self.element_id("prev"), IconName::ChevronLeft)
                     .disabled(self.offset == 0)
                     .on_click(cx.listener(|this, _, _, cx| this.page(false, cx))),
             )
             .child(
-                ui::icon_button("collection-next", IconName::ChevronRight)
+                ui::icon_button(self.element_id("next"), IconName::ChevronRight)
                     .disabled(self.offset + shown >= total)
                     .on_click(cx.listener(|this, _, _, cx| this.page(true, cx))),
             )
@@ -437,6 +519,7 @@ impl CollectionView {
         let open_id = entry.card_id.clone();
         let (dec, inc) = (entry.clone(), entry.clone());
         let row_id = entry.id.clone();
+        let editable = self.editable();
         let tag = |text: String, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla| {
             div()
                 .px(px(6.))
@@ -452,7 +535,7 @@ impl CollectionView {
             Finish::Etched => Some(tag("Etched".into(), theme.info, theme.info.opacity(0.14))),
         };
         h_flex()
-            .id(ElementId::Name(format!("entry-{row_id}").into()))
+            .id(self.element_id(&format!("entry-{row_id}")))
             .w_full()
             .h(px(ROW_HEIGHT))
             .px_5()
@@ -526,38 +609,46 @@ impl CollectionView {
                     .flex_none()
                     .gap_1()
                     .items_center()
-                    .child(
-                        ui::icon_button(
-                            ElementId::Name(format!("entry-dec-{row_id}").into()),
-                            IconName::Minus,
+                    .when(editable, |s| {
+                        s.child(
+                            ui::icon_button(
+                                ElementId::Name(format!("entry-dec-{row_id}").into()),
+                                IconName::Minus,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.change(&dec, -1, window, cx)
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.change(&dec, -1, window, cx)
-                            },
-                        )),
-                    )
+                    })
                     .child(
                         div()
                             .w(px(28.))
                             .text_center()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(entry.quantity.to_string()),
+                            .child(if editable {
+                                entry.quantity.to_string()
+                            } else {
+                                format!("×{}", entry.quantity)
+                            }),
                     )
-                    .child(
-                        ui::icon_button(
-                            ElementId::Name(format!("entry-inc-{row_id}").into()),
-                            IconName::Plus,
+                    .when(editable, |s| {
+                        s.child(
+                            ui::icon_button(
+                                ElementId::Name(format!("entry-inc-{row_id}").into()),
+                                IconName::Plus,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.change(&inc, 1, window, cx)
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.change(&inc, 1, window, cx)
-                            },
-                        )),
-                    ),
+                    }),
             )
             .child(
                 v_flex()
@@ -575,6 +666,7 @@ impl CollectionView {
                         )
                     }),
             )
+            .test_support()
             .into_any_element()
     }
 }
@@ -592,8 +684,20 @@ impl Render for CollectionView {
                 .border_color(theme.border)
                 .child(e)
         });
+        let own = self.editable();
+        let (empty_title, empty_text): (SharedString, &str) = match &self.source {
+            Source::Own => (
+                "Your collection is empty".into(),
+                "Import a card list, or add cards from any card's detail panel.",
+            ),
+            Source::Friend { username, .. } => (
+                format!("{username}'s collection is empty").into(),
+                "Cards they add show up here.",
+            ),
+        };
         let body: AnyElement = match &self.state {
-            State::Loading => message("Loading your collection…", cx),
+            State::Loading if own => message("Loading your collection…", cx),
+            State::Loading => message("Loading…", cx),
             State::Failed(e) => message(format!("Couldn't load the collection: {e}"), cx),
             State::Loaded(data) if data.page.total == 0 && data.stats.copies == 0 => v_flex()
                 .flex_1()
@@ -604,17 +708,20 @@ impl Render for CollectionView {
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Your collection is empty"),
+                        .child(empty_title),
                 )
                 .child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("Import a card list, or add cards from any card's detail panel."),
+                        .child(empty_text),
                 )
                 .into_any_element(),
-            State::Loaded(data) if data.page.entries.is_empty() => {
+            State::Loaded(data) if data.page.entries.is_empty() && own => {
                 message("No cards in your collection match this filter.", cx)
+            }
+            State::Loaded(data) if data.page.entries.is_empty() => {
+                message("No cards in this collection match this filter.", cx)
             }
             State::Loaded(data) => {
                 let count = data.page.entries.len();
@@ -624,7 +731,7 @@ impl Render for CollectionView {
                     .relative()
                     .child(
                         uniform_list(
-                            "collection-rows",
+                            self.element_id("rows"),
                             count,
                             cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
                         )

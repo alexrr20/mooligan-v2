@@ -4,7 +4,8 @@
 
 use crate::{
     BOARDS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES,
-    MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_QUANTITY,
+    MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_QUANTITY, MAX_USERNAME,
+    MIN_USERNAME,
 };
 use std::collections::HashSet;
 
@@ -99,6 +100,19 @@ fn is_key(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// The one spelling a username is stored and compared with, or `None` if
+/// `s` can't be one: trimmed and lowercased, then [`MIN_USERNAME`] to
+/// [`MAX_USERNAME`] of `a-z`, `0-9` and `_`, starting with a letter.
+pub fn normalize_username(s: &str) -> Option<String> {
+    let name = s.trim().to_ascii_lowercase();
+    let ok = (MIN_USERNAME..=MAX_USERNAME).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    ok.then_some(name)
+}
+
 /// At most `max` characters, and none that Postgres can't store.
 fn is_text(s: &str, max: usize) -> bool {
     !s.contains('\0') && s.chars().count() <= max
@@ -171,6 +185,27 @@ mod tests {
         };
         assert!(batch(vec![entry()]).check().is_ok());
         assert!(batch(vec![entry(), entry()]).check().is_err());
+    }
+
+    #[test]
+    fn usernames_have_one_spelling() {
+        assert_eq!(normalize_username(" Ann_99 ").as_deref(), Some("ann_99"));
+        assert_eq!(normalize_username("abc").as_deref(), Some("abc"));
+        assert!(normalize_username(&"a".repeat(MAX_USERNAME)).is_some());
+        for bad in [
+            "",
+            "ab",
+            "9lives",
+            "_ann",
+            "ann-o",
+            "ann o",
+            "ann.o",
+            "anné",
+            "ann\0",
+            &"a".repeat(MAX_USERNAME + 1),
+        ] {
+            assert_eq!(normalize_username(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

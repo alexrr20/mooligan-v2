@@ -2,6 +2,7 @@ mod account;
 mod collection;
 mod common;
 mod deck;
+mod friends;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -88,6 +89,9 @@ enum Command {
     },
     /// Send changes to your account and get those from other devices.
     Sync,
+    /// Friends: requests, blocking, and the collections they share. Needs
+    /// an account.
+    Friends(friends::FriendsArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -192,6 +196,10 @@ fn run() -> Result<ExitCode> {
         Command::Sync => {
             let conn = open_user(&cli)?;
             account::sync(&conn, &TokenStore::for_database(&user_path(&cli)))?;
+        }
+        Command::Friends(ref args) => {
+            let conn = open_user(&cli)?;
+            friends::run(&conn, &TokenStore::for_database(&user_path(&cli)), args)?;
         }
     }
     Ok(ExitCode::SUCCESS)

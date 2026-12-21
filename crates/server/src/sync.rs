@@ -77,10 +77,13 @@ struct Account {
 impl Account {
     /// `None` if the account was deleted just now. With `lock`, holds the
     /// user's row (only theirs: other accounts don't wait for this one).
+    /// `NO KEY UPDATE` keeps out other syncs and the account's deletion, but
+    /// not `KEY SHARE`: adding a device or a friend, which reference the row,
+    /// needn't wait for a long sync.
     async fn read(db: &mut PgConnection, user_id: Uuid, lock: bool) -> sqlx::Result<Option<Self>> {
         let sql = if lock {
             "SELECT u.version, u.epoch, s.epoch FROM users u, server_epoch s
-             WHERE u.id = $1 FOR UPDATE OF u"
+             WHERE u.id = $1 FOR NO KEY UPDATE OF u"
         } else {
             "SELECT u.version, u.epoch, s.epoch FROM users u, server_epoch s WHERE u.id = $1"
         };

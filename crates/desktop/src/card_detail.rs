@@ -1,7 +1,8 @@
 //! The card detail side panel: one printing's image, rules text, set info,
 //! prices and legality, plus the list of other printings. With user data, it
 //! also shows (and changes) how many copies are owned, adds the card to a
-//! deck, and, when opened from a deck, edits that deck slot. Below the
+//! deck, and, when opened from a deck, edits that deck slot. Signed in, it
+//! lists the friends who have the card. Below the
 //! printing info, an animated chart shows the printing's price history.
 //!
 //! The panel scrolls as a virtualized `list`: item 0 is everything above the
@@ -17,7 +18,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, h_flex, label::Label, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, ElementId, Entity,
@@ -28,12 +31,14 @@ use gpui_kit::{
 use mooligan_core::cards::{CardDetail, CardFace};
 use mooligan_core::collection::{CollectionEntry, Slot};
 use mooligan_core::decks::DeckSummary;
+use mooligan_core::friends::Owner;
 use mooligan_core::model::format::{self, Status};
 use mooligan_core::model::{Board, CardSummary, Condition, Currency, Finish};
 use mooligan_core::prices::{PricePoint, PriceSeries};
 
 use crate::card_grid::CARD_ASPECT;
 use crate::catalog::{CardPage, Catalog};
+use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
 use crate::price_chart::{self, ChartBounds, PriceChart};
@@ -89,6 +94,11 @@ pub struct CardDetailView {
     owned: Option<Owned>,
     owned_load: Option<Task<()>>,
     revision: Revision,
+    friends: Option<Entity<Friends>>,
+    /// Friends who have the shown card, most copies first.
+    owners: Vec<Owner>,
+    owners_load: Option<Task<()>>,
+    friends_revision: u64,
     foil: bool,
     add_board: Board,
     card_id: String,
@@ -116,10 +126,22 @@ impl CardDetailView {
     pub fn new(
         catalog: Catalog,
         user: Option<UserData>,
+        friends: Option<Entity<Friends>>,
         decoded: Entity<LruImageCache>,
         cx: &mut Context<Self>,
     ) -> Self {
         let images = ImageStore::global(cx);
+        if let Some(friends) = &friends {
+            cx.observe(friends, |this: &mut Self, friends, cx| {
+                let revision = friends.read(cx).revision();
+                if revision != this.friends_revision {
+                    this.friends_revision = revision;
+                    this.load_owners(cx);
+                }
+            })
+            .detach();
+        }
+        let friends_revision = friends.as_ref().map_or(0, |f| f.read(cx).revision());
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         if user.is_some() {
             cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
@@ -138,6 +160,10 @@ impl CardDetailView {
             owned: None,
             owned_load: None,
             revision: Revision::current(cx),
+            friends,
+            owners: Vec::new(),
+            owners_load: None,
+            friends_revision,
             foil: false,
             add_board: Board::Main,
             card_id: String::new(),
@@ -195,10 +221,52 @@ impl CardDetailView {
                     _ => this.list.reset(0),
                 }
                 this.load_owned(cx);
+                this.load_owners(cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    /// Friends' usernames and copies of the shown card, as listed.
+    #[cfg(test)]
+    pub fn owners(&self) -> Vec<(String, u32)> {
+        (self.owners.iter())
+            .map(|o| (o.username.clone(), o.copies))
+            .collect()
+    }
+
+    /// Load which friends have the shown card. None while signed out.
+    fn load_owners(&mut self, cx: &mut Context<Self>) {
+        let signed_in = (self.friends.as_ref()).is_some_and(|f| f.read(cx).signed_in());
+        let (Some(user), State::Loaded(page), true) = (self.user.clone(), &self.state, signed_in)
+        else {
+            self.owners_load = None;
+            if !self.owners.is_empty() {
+                self.owners.clear();
+                self.list.remeasure_items(0..1);
+                cx.notify();
+            }
+            return;
+        };
+        let oracle_id = page
+            .card
+            .oracle_id
+            .clone()
+            .unwrap_or_else(|| page.card.id.clone());
+        self.owners_load = Some(run(
+            cx,
+            move || user.friend_owners(&oracle_id),
+            |this, result, cx| {
+                this.owners = result.unwrap_or_else(|e| {
+                    eprintln!("card detail: can't load friends' copies: {e}");
+                    Vec::new()
+                });
+                // As for the user's own copies: no scrolling.
+                this.list.remeasure_items(0..1);
+                cx.notify();
+            },
+        ));
     }
 
     /// Copies owned, as shown.
@@ -582,6 +650,38 @@ impl CardDetailView {
                         })
                 });
 
+        let owners = (!self.owners.is_empty()).then(|| {
+            v_flex()
+                .gap_1()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    Label::new("Friends who have it")
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .children(self.owners.iter().map(|owner| {
+                    let id = &owner.friend_id;
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Label::new(owner.username.clone())
+                                .id(ElementId::Name(format!("owner-{id}").into()))
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .truncate(),
+                        )
+                        .child(
+                            Label::new(ui::plural(owner.copies, "copy", "copies"))
+                                .id(ElementId::Name(format!("owner-copies-{id}").into()))
+                                .text_sm()
+                                .text_color(theme.muted_foreground),
+                        )
+                }))
+        });
+
         Some(
             v_flex()
                 .gap_3()
@@ -593,6 +693,7 @@ impl CardDetailView {
                 .child(collection)
                 .child(add)
                 .children(slot)
+                .children(owners)
                 .into_any_element(),
         )
     }

@@ -74,7 +74,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 
 ### User data (synced)
 
-Collections, decks, deck lists, game history, settings.
+Collections, decks, deck lists, game history, settings. (Friends' collections are cached in the same file but kept apart; see [Social features](#social-features).)
 
 User data lives in its own SQLite file (`user.sqlite`, next to the catalog by default), not in the catalog. Rebuilding or deleting the catalog never touches it, and sync only has to deal with this file. `db::open_user` opens it and attaches the catalog read-only as schema `catalog`. SQL names every table unqualified, so search and card lookups work on that connection too. The schema and its conventions are documented on `USER_SCHEMA_V1` in `crates/core/src/db.rs`.
 
@@ -106,14 +106,20 @@ Works in the core, CLI and desktop app; ready to deploy on Render ([DEPLOYING.md
 
 ## Social features
 
-Planned (steps 5 and 6). Both need an account and build on sync.
+Both need an account and build on sync. Friends (step 5) works in the core, CLI and desktop app; trades (step 6) are planned. Code: `crates/server/src/friends.rs`, `crates/core/src/friends` (client), `crates/cli/src/friends.rs`, `crates/desktop/src/friends*.rs`; the endpoints and rules are documented in `crates/protocol`.
 
 **Friends:**
 
-- Friend requests, removing friends and blocking.
-- A friend's collection is read-only, and visible only if its owner allows it. Collections are private by default.
-- The server enforces who can see what; clients are never trusted to filter.
-- Friends' data is stored locally apart from the user's own, so it never mixes into their collection, and it is removed when access ends.
+- People find each other by a **username** (3 to 20 of `a-z`, `0-9`, `_`, starting with a letter, case-insensitive), never by email. Only someone with a username can send requests. It can be changed, not removed.
+- Friend requests are accepted, declined or cancelled. Asking someone who already asked you makes you friends at once. Removing and declining are idempotent, so retries are harmless.
+- **Blocking** ends the friendship and drops requests both ways. The blocked person isn't told: their new requests look sent to them and never reach you, and unblocking drops them rather than surfacing them.
+- A friend's collection is read-only, and visible only if its owner allows it (*Friends can see my collection*: off by default, one setting for all friends).
+- The server enforces who can see what; clients are never trusted to filter. Every read of a friend's collection checks friendship and visibility, and any refusal is the same "not found".
+- A friend's collection is read like a sync without a batch: rows above a cursor, paged, removals as quantity 0. `GET /v1/social` says each shared collection's latest version, so a refresh only downloads collections that changed.
+- Friends' data is stored locally apart from the user's own (`friend_*` tables in `user.sqlite`), so it never mixes into their collection, works offline, and can be searched with the full syntax. It is deleted when access ends: unfriended, blocked, made private, account deleted, or this device signed out or into another account.
+- The desktop app refreshes friends after every sync, when the Friends tab opens and after each action. The card panel shows which friends have the card.
+- **Locks on the server:** changes between two people take a transaction-level advisory lock per account, in key order, so mutual requests, limits and block-versus-accept can't race; they leave the users' rows alone, so they don't wait for syncs (which now lock the user's row `FOR NO KEY UPDATE`). Account deletion removes friend rows itself, in one fixed order, before the cascade, so two friends deleting at once can't deadlock.
+- Limits: 1,000 friends, 200 unanswered requests sent, 10,000 blocks, and 100 request attempts a day (counted whether or not the name exists, so usernames can't be probed fast).
 
 **Trades:**
 
@@ -145,7 +151,7 @@ docs/
 2. **GPUI shell.** Search box, results grid, card detail view, image cache. *Done.*
 3. **Decks and collection.** Data model, format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
 4. **Accounts and sync.** Optional sign-in, sync server, CLI and desktop support, account deletion and export, recovery from backups: *done*. Deploying on Render: to do (see [DEPLOYING.md](DEPLOYING.md)).
-5. **Friends.** Friend requests, blocking, visibility settings, read-only view of a friend's collection.
+5. **Friends.** Usernames, friend requests, blocking, collection visibility, read-only copies of friends' collections (core, CLI, desktop): *done*.
 6. **Trades.** Have and want lists, matching with friends, trade proposals.
 7. **iOS.** UniFFI bindings; SwiftUI app with search, decks, collection, friends, trades and a life counter.
 8. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, card scanning (Vision on iOS), Android.

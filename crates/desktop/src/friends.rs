@@ -1,0 +1,252 @@
+//! Friends as the app keeps track of them: the last snapshot of the signed-in
+//! account's friends, requests and blocks (from the user database, so it
+//! shows offline), when to refresh it from the server, and the actions.
+//!
+//! Like syncing, this asks the server nothing while signed out, and failures
+//! are a quiet state: the views show what was last fetched and when.
+//! Refreshing happens after every sync that went through, when the Friends
+//! tab is opened, and after each action. The blocking work is
+//! [`Backend`](crate::sync::Backend)'s.
+
+use gpui_kit::{App, AppContext as _, Context, Entity, Subscription, Task};
+use mooligan_core::friends::Snapshot;
+use mooligan_core::sync::account::{Identity, Link};
+use mooligan_core::sync::protocol::ErrorCode;
+
+use crate::sync::{AccountEvent, AccountSync, Acted, Failure, FailureKind, FriendAction};
+use crate::user_data::{UserData, run};
+
+pub struct Friends {
+    account: Entity<AccountSync>,
+    user: UserData,
+    /// The sign-in shown; `None` while signed out.
+    identity: Option<Identity>,
+    snapshot: Option<Snapshot>,
+    /// Goes up whenever friends' data here may have changed, so the views
+    /// showing it reload.
+    revision: u64,
+    refreshing: bool,
+    /// Refresh once more when the running one is done.
+    again: bool,
+    /// Why the last refresh failed; cleared by one that works.
+    failure: Option<Failure>,
+    /// Goes up on every sign-in and sign-out, to recognise results from
+    /// before.
+    epoch: u64,
+    load: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Friends {
+    pub fn new(account: Entity<AccountSync>, user: UserData, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&account, |this, account, cx| {
+                this.account_changed(&account, cx)
+            }),
+            cx.subscribe(&account, |this, _, event, cx| {
+                if let AccountEvent::Synced = event {
+                    this.refresh(cx);
+                }
+            }),
+        ];
+        let mut this = Friends {
+            account: account.clone(),
+            user,
+            identity: None,
+            snapshot: None,
+            revision: 0,
+            refreshing: false,
+            again: false,
+            failure: None,
+            epoch: 0,
+            load: None,
+            _subscriptions: subscriptions,
+        };
+        this.account_changed(&account, cx);
+        this
+    }
+
+    pub fn account(&self) -> &Entity<AccountSync> {
+        &self.account
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    /// What was last fetched; `None` while signed out or before the first
+    /// refresh.
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref().filter(|_| self.identity.is_some())
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn refreshing(&self) -> bool {
+        self.refreshing
+    }
+
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    /// Follow sign-ins and sign-outs (here or by another program).
+    fn account_changed(&mut self, account: &Entity<AccountSync>, cx: &mut Context<Self>) {
+        let identity = account.read(cx).link().map(Link::identity);
+        if identity == self.identity {
+            return;
+        }
+        self.identity = identity;
+        self.epoch += 1;
+        self.snapshot = None;
+        self.failure = None;
+        self.refreshing = false;
+        self.again = false;
+        self.load = None;
+        // Signing out deleted what was here; signing in shows what's kept.
+        self.changed(cx);
+    }
+
+    /// The data here changed: reload the snapshot, and tell the views.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        self.reload(cx);
+        cx.notify();
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.identity.is_none() {
+            return;
+        }
+        let user = self.user.clone();
+        let epoch = self.epoch;
+        self.load = Some(run(
+            cx,
+            move || user.friends_snapshot(),
+            move |this, result, cx| {
+                if epoch != this.epoch {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => this.snapshot = snapshot,
+                    Err(e) => eprintln!("friends: can't read them: {e}"),
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    /// Ask the server what's new. Nothing while signed out.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
+        if self.refreshing {
+            self.again = true;
+            return;
+        }
+        self.refreshing = true;
+        let backend = self.account.read(cx).backend();
+        let epoch = self.epoch;
+        let work = cx.background_spawn({
+            let identity = identity.clone();
+            async move { backend.refresh_friends(&identity) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch != this.epoch {
+                    return;
+                }
+                this.refreshing = false;
+                match result {
+                    Ok(refreshed) => {
+                        this.failure = None;
+                        if refreshed.social_changed || !refreshed.collections_changed.is_empty() {
+                            this.changed(cx);
+                        } else {
+                            // For the time it was refreshed.
+                            this.reload(cx);
+                        }
+                    }
+                    Err(failure) => {
+                        // Some of it may have come in before it failed.
+                        this.changed(cx);
+                        if !this.lost(&identity, &failure, cx) {
+                            this.failure = Some(failure);
+                        }
+                    }
+                }
+                if std::mem::take(&mut this.again) {
+                    this.refresh(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Do `action` on the server, then refresh to show its effect. The task
+    /// says how it went, for the view to show where it was asked.
+    pub fn act(
+        &mut self,
+        action: FriendAction,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Acted, Failure>> {
+        let Some(identity) = self.identity.clone() else {
+            return Task::ready(Err(Failure::new(
+                FailureKind::SignedOut,
+                "sign in to add friends",
+            )));
+        };
+        let backend = self.account.read(cx).backend();
+        let epoch = self.epoch;
+        let work = cx.background_spawn({
+            let identity = identity.clone();
+            async move { backend.friend_action(&identity, &action) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch != this.epoch {
+                    return;
+                }
+                match &result {
+                    Ok(Acted::Profile(profile)) => {
+                        // Shown at once; the refresh confirms it.
+                        if let Some(snapshot) = &mut this.snapshot {
+                            snapshot.profile = profile.clone();
+                            cx.notify();
+                        }
+                    }
+                    Ok(_) => {}
+                    // The lists here are out of date: e.g. the request was
+                    // withdrawn meanwhile.
+                    Err(failure) if failure.code == Some(ErrorCode::NotFound) => {}
+                    Err(failure) => {
+                        this.lost(&identity, failure, cx);
+                        return;
+                    }
+                }
+                this.refresh(cx);
+            });
+            result
+        })
+    }
+
+    /// Whether `failure` means the sign-in `identity` is over; then the
+    /// account finds out.
+    fn lost(&self, identity: &Identity, failure: &Failure, cx: &mut App) -> bool {
+        let kind = failure.kind;
+        if !matches!(kind, FailureKind::Expired | FailureKind::SignedOut) {
+            return false;
+        }
+        let identity = identity.clone();
+        self.account
+            .update(cx, |account, cx| account.session_lost(&identity, kind, cx));
+        true
+    }
+}

@@ -3,7 +3,7 @@
 //! Signing in is: [`super::client::Client::verify_code`] for a token and the
 //! account, [`needs_choice`] to see whether the user must decide what happens
 //! to two collections, then [`link`]. Signing out is [`unlink`], which keeps
-//! all data.
+//! the user's data but not friends' (see [`crate::friends`]).
 
 use std::path::PathBuf;
 
@@ -11,7 +11,7 @@ use mooligan_protocol::Account;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::Error;
-use crate::ids;
+use crate::{friends, ids};
 
 /// The link between this database and an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +152,8 @@ pub fn link(
     }
 }
 
-/// Forget the account before, and link `account` from scratch.
+/// Forget the account before, friends included, and link `account` from
+/// scratch.
 fn replace_link(
     tx: &Transaction,
     account: &Account,
@@ -167,6 +168,7 @@ fn replace_link(
          DELETE FROM sync_collection;
          DELETE FROM sync_state;",
     )?;
+    friends::delete_all(tx)?;
     if choice == CollectionChoice::UseAccount {
         tx.execute(
             "UPDATE collection_cards SET deleted_at = ?1, updated_at = max(?1, updated_at + 1)
@@ -183,22 +185,35 @@ fn replace_link(
 }
 
 /// Sign out. Decks and collection stay, and so does what was synced, so
-/// signing back into the same account carries on. The caller drops the token.
+/// signing back into the same account carries on. Friends' data goes: it may
+/// only be read while signed in. The caller drops the token.
+///
+/// Must not be called inside a transaction.
 pub fn unlink(conn: &Connection) -> Result<(), Error> {
-    conn.execute("UPDATE sync_state SET signed_in = 0", [])?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE sync_state SET signed_in = 0", [])?;
+    friends::delete_all(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
 /// [`unlink`], but only if `identity` is still the one signed in: in one
-/// statement, so another process can't sign in between the check and the
+/// transaction, so another process can't sign in between the check and the
 /// change. Returns whether it signed out.
+///
+/// Must not be called inside a transaction.
 pub fn unlink_if(conn: &Connection, identity: &Identity) -> Result<bool, Error> {
-    let changed = conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
         "UPDATE sync_state SET signed_in = 0
          WHERE signed_in AND account_id = ?1 AND token_key = ?2",
         params![identity.account_id, identity.token_key],
-    )?;
-    Ok(changed > 0)
+    )? > 0;
+    if changed {
+        friends::delete_all(&tx)?;
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Copy the user database next to itself, if it's a file with anything in it.

@@ -223,8 +223,8 @@ pub async fn devices(app: &App, session: &Session) -> sqlx::Result<Vec<Device>> 
         .collect())
 }
 
-/// Delete the account and everything in it: devices, decks, collection.
-/// Waits for a sync under way to finish.
+/// Delete the account and everything in it: devices, decks, collection,
+/// friends, requests and blocks. Waits for a sync under way to finish.
 pub async fn delete_account(app: &App, session: &Session) -> sqlx::Result<()> {
     let mut tx = app.db.begin().await?;
     // The code first, then the user, as `verify` takes them: the other way
@@ -237,6 +237,7 @@ pub async fn delete_account(app: &App, session: &Session) -> sqlx::Result<()> {
         .bind(session.user_id)
         .execute(&mut *tx)
         .await?;
+    crate::friends::forget(&mut tx, session.user_id).await?;
     // The rest goes with it (`ON DELETE CASCADE`).
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(session.user_id)

@@ -13,12 +13,13 @@ use axum::http::request::Parts;
 use axum::http::{HeaderName, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Limited};
 use mooligan_protocol::{
-    Account, CodeRequest, Device, ErrorCode, Export, MAX_BODY_BYTES, PROTOCOL_VERSION, SyncRequest,
-    SyncResponse, VERSION_HEADER, VerifyRequest, VerifyResponse,
+    Account, CodeRequest, Device, ErrorCode, Export, FriendCollectionPage, FriendCollectionRequest,
+    FriendRequestSent, MAX_BODY_BYTES, NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate,
+    Social, SyncRequest, SyncResponse, VERSION_HEADER, VerifyRequest, VerifyResponse,
 };
 use serde::de::DeserializeOwned;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -27,7 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::{self, Session};
 use crate::error::{ApiError, ApiResult};
-use crate::{App, export, sync};
+use crate::{App, export, friends, sync};
 
 /// Plenty for an email address, a code and a device name. These requests come
 /// from anyone.
@@ -46,6 +47,17 @@ pub fn router(app: App) -> Router {
         .route("/v1/devices", get(devices))
         .route("/v1/devices/{id}", delete(remove_device))
         .route("/v1/sync", post(sync_rows))
+        .route("/v1/social", get(social))
+        .route("/v1/profile", put(update_profile))
+        .route("/v1/friends/requests", post(send_friend_request))
+        .route("/v1/friends/requests/{id}", delete(delete_friend_request))
+        .route(
+            "/v1/friends/requests/{id}/accept",
+            post(accept_friend_request),
+        )
+        .route("/v1/friends/{id}", delete(remove_friend))
+        .route("/v1/friends/{id}/collection", post(friend_collection))
+        .route("/v1/blocks/{id}", put(block).delete(unblock))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_session))
         .layer(middleware::from_fn(refuse_large::<MAX_BODY_BYTES>))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
@@ -153,6 +165,93 @@ async fn sync_rows(
 ) -> ApiResult<Json<SyncResponse>> {
     let page = sync::sync(&app.db, session.user_id, &request, app.page_rows).await?;
     Ok(Json(page))
+}
+
+async fn social(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+) -> ApiResult<Json<Social>> {
+    Ok(Json(friends::social(&app, session.user_id).await?))
+}
+
+async fn update_profile(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Body(update): Body<ProfileUpdate>,
+) -> ApiResult<Json<Profile>> {
+    let profile = friends::update_profile(&app, session.user_id, &update).await?;
+    Ok(Json(profile))
+}
+
+async fn send_friend_request(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Body(request): Body<NewFriendRequest>,
+) -> ApiResult<Json<FriendRequestSent>> {
+    let outcome = friends::send_request(&app, session.user_id, &request.username).await?;
+    Ok(Json(FriendRequestSent { outcome }))
+}
+
+async fn accept_friend_request(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    friends::accept_request(&app, session.user_id, person(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_friend_request(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    friends::delete_requests(&app, session.user_id, person(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_friend(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    friends::remove_friend(&app, session.user_id, person(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn friend_collection(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<String>,
+    Body(request): Body<FriendCollectionRequest>,
+) -> ApiResult<Json<FriendCollectionPage>> {
+    // Like any collection that can't be read.
+    let friend = Uuid::try_parse(&id).map_err(|_| friends::not_shared())?;
+    let page = friends::collection(&app, session.user_id, friend, &request).await?;
+    Ok(Json(page))
+}
+
+async fn block(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    friends::block(&app, session.user_id, person(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn unblock(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    friends::unblock(&app, session.user_id, person(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The account id in a path. One that can't be any is like one nobody has.
+fn person(id: &str) -> ApiResult<Uuid> {
+    Uuid::try_parse(id).map_err(|_| friends::no_such_account())
 }
 
 /// Lets only signed-in devices through, as a [`Session`] for the handler.
