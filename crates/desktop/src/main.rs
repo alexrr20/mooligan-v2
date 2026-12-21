@@ -84,6 +84,7 @@ enum TabArg {
 actions!(mooligan, [Quit]);
 
 fn main() {
+    mooligan_core::env::load_dotenv();
     let args = Args::parse();
     let catalog = Catalog::open(&args.db);
     let server = args

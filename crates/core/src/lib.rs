@@ -13,6 +13,7 @@ pub mod date;
 pub mod db;
 pub mod decklist;
 pub mod decks;
+pub mod env;
 pub mod friends;
 pub mod ids;
 pub mod legality;

@@ -11,6 +11,7 @@ publish.workspace = true
 sync-testkit = []
 
 [dependencies]
+dotenvy.workspace = true
 mooligan-protocol.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

@@ -1,7 +1,8 @@
 # The account server for local development.
 #
+#   cp .env.example .env
 #   docker compose up --build
-#   MOOLIGAN_SERVER=http://localhost:8787 mooligan account login
+#   cargo run -p mooligan-cli -- account login
 #
 # Sign-in codes are written to the server's log instead of emailed:
 #

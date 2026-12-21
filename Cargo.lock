@@ -4896,6 +4896,7 @@ dependencies = [
 name = "mooligan-core"
 version = "0.1.0"
 dependencies = [
+ "dotenvy",
  "fancy-regex",
  "flate2",
  "gethostname",

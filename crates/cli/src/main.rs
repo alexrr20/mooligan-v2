@@ -103,6 +103,7 @@ enum Kind {
 }
 
 fn main() -> ExitCode {
+    mooligan_core::env::load_dotenv();
     match run() {
         Ok(code) => code,
         Err(e) => {

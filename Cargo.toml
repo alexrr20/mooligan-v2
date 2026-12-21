@@ -37,6 +37,8 @@ futures = "0.3"
 keyring = "4.2"
 # Default name of this device in the account's device list.
 gethostname = "1"
+# Settings from a `.env` file in debug builds.
+dotenvy = "0.15"
 # The account server.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 http-body-util = "0.1"
