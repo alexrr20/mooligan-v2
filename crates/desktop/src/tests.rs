@@ -2139,6 +2139,63 @@ fn a_banner_that_cant_be_saved_stays(cx: &mut TestAppContext) {
     assert!(saved.banner_position.is_some());
 }
 
+#[gpui_kit::test(iterations = 20)]
+fn an_earlier_save_doesnt_end_moving_the_banner_again(cx: &mut TestAppContext) {
+    let (mut ui, _, _) = with_deck(cx);
+    ui.edit(with_art);
+    ui.frame();
+    // One step down can be saved, two can't.
+    ui.db(|c| {
+        c.execute_batch(
+            "CREATE TEMP TRIGGER broken BEFORE UPDATE ON main.decks
+             WHEN new.banner_position > 120 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap()
+    });
+    let editor = {
+        let app = ui.app.clone();
+        ui.cx.update(|cx| app.read(cx).editor().unwrap())
+    };
+    // All before the first is written.
+    for keys in [&["down", "enter", "escape"][..], &["down", "down", "enter"]] {
+        ui.window
+            .update(ui.cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.move_banner(window, cx));
+                window.render_frame(cx);
+                for key in keys {
+                    window.press(key, cx);
+                }
+            })
+            .unwrap();
+    }
+    ui.frame();
+    assert_eq!(ui.notifications(), 1);
+    assert!(ui.has("banner-handle"));
+}
+
+#[test]
+fn settings_that_cant_be_saved_stay_queued() {
+    let user = UserData::from_connection(testkit::device());
+    let saved = || user.with(|c| ["a", "b"].map(|name| settings::get(c, name).unwrap()));
+    let some = |a: &str, b: &str| [Some(a.to_string()), Some(b.to_string())];
+    user.with(|c| {
+        c.execute_batch(
+            "CREATE TEMP TRIGGER broken BEFORE INSERT ON main.user_meta
+             WHEN new.key = 'setting.b' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap()
+    });
+    user.queue_settings([("a", "1".into()), ("b", "1".into())]);
+    assert!(user.save_settings().is_err());
+    assert_eq!(saved(), [None, None]);
+    assert_eq!(user.settings(["a", "b"]).unwrap(), some("1", "1"));
+
+    user.queue_settings([("a", "2".into())]);
+    user.with(|c| c.execute_batch("DROP TRIGGER broken").unwrap());
+    user.save_settings().unwrap();
+    assert_eq!(saved(), some("2", "1"));
+}
+
 #[gpui_kit::test]
 fn a_primer_thats_too_long_is_kept_as_a_draft(cx: &mut TestAppContext) {
     let (mut ui, _, deck) = with_deck(cx);
@@ -2184,6 +2241,16 @@ fn a_primer_thats_too_long_is_kept_as_a_draft(cx: &mut TestAppContext) {
     ui.frame();
     ui.click("primer-edit");
     ui.click("primer-save");
+    assert_eq!((saved(&ui).as_str(), draft(&ui)), ("Short", None));
+
+    // So does going back to what's saved.
+    ui.user.set_primer_draft(&deck, Some("Shorter")).unwrap();
+    ui.edit(|_| ());
+    ui.frame();
+    ui.click("primer-edit");
+    ui.press("cmd-a");
+    ui.input("Short");
+    ui.click("deck-back");
     assert_eq!((saved(&ui).as_str(), draft(&ui)), ("Short", None));
 }
 

@@ -175,16 +175,28 @@ impl UserData {
         self.queued_settings().extend(values);
     }
 
-    /// Write the settings that were queued by now.
+    /// Write the settings that were queued by now. They stay queued if that
+    /// fails.
     pub fn save_settings(&self) -> Result<()> {
         call!(self, |c| {
             // Under the database's lock, so that no older ones come after.
             let queued = std::mem::take(&mut *self.queued_settings());
-            let tx = c.unchecked_transaction()?;
-            for (name, value) in &queued {
-                settings::set(&tx, name, value)?;
+            let write = || {
+                let tx = c.unchecked_transaction()?;
+                for (name, value) in &queued {
+                    settings::set(&tx, name, value)?;
+                }
+                tx.commit()
+            };
+            let written: rusqlite::Result<()> = write();
+            if written.is_err() {
+                let mut pending = self.queued_settings();
+                for (name, value) in queued {
+                    // Unless it was changed again meanwhile.
+                    pending.entry(name).or_insert(value);
+                }
             }
-            tx.commit()
+            written
         })
     }
 

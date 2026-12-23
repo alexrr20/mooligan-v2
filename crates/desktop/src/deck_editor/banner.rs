@@ -40,7 +40,7 @@ pub(super) struct Reposition {
     grab: Option<(Pixels, f32)>,
     /// How far it can go, as last painted.
     travel: Rc<Cell<Pixels>>,
-    /// Takes the keys.
+    /// Takes the keys. Each time the banner is moved it's another one.
     keys: FocusHandle,
     /// Being written to the database.
     saving: bool,
@@ -119,7 +119,7 @@ impl DeckEditor {
     }
 
     /// Let the art be dragged to the part that should show.
-    pub(super) fn move_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn move_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let State::Loaded(page) = &self.state else {
             return;
         };
@@ -145,21 +145,25 @@ impl DeckEditor {
         let Some(moving) = &mut self.moving_banner else {
             return;
         };
+        if moving.saving {
+            return;
+        }
         let to = moving.focus.map(position);
         if to == moving.before.map(position) {
             return self.leave_banner(cx);
         }
         moving.grab = None;
         moving.saving = true;
+        let keys = moving.keys.clone();
         let (user, deck) = (self.user.clone(), self.deck_id.clone());
         write_in(
             window,
             cx,
             Revision::decks_changed,
             move || user.set_banner_position(&deck, to),
-            |this, result, window, cx| {
+            move |this, result, window, cx| {
                 // Unless it was cancelled and begun again.
-                if let Some(moving) = this.moving_banner.as_mut().filter(|m| m.saving) {
+                if let Some(moving) = this.moving_banner.as_mut().filter(|m| m.keys == keys) {
                     moving.saved = result.is_ok();
                     moving.saving = moving.saved;
                 }

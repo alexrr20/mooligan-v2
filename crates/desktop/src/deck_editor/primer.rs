@@ -134,13 +134,18 @@ impl DeckEditor {
     /// be no later, if the app is quitting. One that's too long would reach other
     /// devices cut short, so it's only kept to go on with.
     pub(super) fn keep_draft(&mut self, cx: &mut App) {
-        let Some(text) = self.draft.take().and_then(|draft| draft.change(cx)) else {
+        let Some(draft) = self.draft.take().filter(|draft| !draft.saving) else {
             return;
         };
-        let saved = if text.chars().count() > MAX_DECK_DESCRIPTION {
-            self.user.set_primer_draft(&self.deck_id, Some(&text))
-        } else {
-            self.user.set_primer(&self.deck_id, &text)
+        let kept = matches!(&self.state, State::Loaded(page) if page.primer_draft.is_some());
+        let saved = match draft.change(cx) {
+            Some(text) if text.chars().count() > MAX_DECK_DESCRIPTION => {
+                self.user.set_primer_draft(&self.deck_id, Some(&text))
+            }
+            Some(text) => self.user.set_primer(&self.deck_id, &text),
+            // Back to what it was: nothing to go on with.
+            None if kept => self.user.set_primer_draft(&self.deck_id, None),
+            None => return,
         };
         match saved {
             Ok(()) => Revision::decks_changed(cx),
