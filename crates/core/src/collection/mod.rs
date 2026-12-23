@@ -96,11 +96,7 @@ impl CollectionEntry {
     /// Price of one copy in USD for its finish (foil/etched use
     /// `usd_foil`), if known.
     pub fn unit_usd(&self) -> Option<f64> {
-        let p = &self.card.as_ref()?.prices;
-        match self.finish {
-            Finish::Nonfoil => p.usd,
-            Finish::Foil | Finish::Etched => p.usd_foil,
-        }
+        self.card.as_ref()?.prices.usd_in(self.finish)
     }
 }
 

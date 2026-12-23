@@ -1045,6 +1045,52 @@ fn meld_roles() {
     assert_eq!(role("null"), None);
 }
 
+#[test]
+fn tokens_and_markers_are_kept() {
+    let part = |id: &str, component: &str, name: &str, line: &str| {
+        serde_json::json!({"object": "related_card", "id": id, "component": component,
+                           "name": name, "type_line": line})
+    };
+    let parts = serde_json::json!([
+        part("maker", "combo_piece", "Maker", "Creature — Elf"),
+        part("tok", "token", "Goblin", "Token Creature — Goblin"),
+        part("monarch", "combo_piece", "The Monarch", "Card"),
+        part(
+            "emblem",
+            "combo_piece",
+            "Chandra Emblem",
+            "Emblem — Chandra"
+        ),
+        part("list", "combo_piece", "Innistrad Checklist", "Card"),
+    ]);
+    let mut conn = import_json(&[
+        mk(
+            "maker",
+            serde_json::json!({ "all_parts": parts, "type_line": "Creature — Elf" }),
+        ),
+        mk(
+            "tok",
+            serde_json::json!({ "all_parts": parts, "type_line": "Token Creature — Goblin" }),
+        ),
+        mk("other", serde_json::json!({})),
+    ]);
+    let tokens = |conn: &Connection| -> Vec<(String, String)> {
+        conn.prepare("SELECT card_id, token_id FROM card_tokens ORDER BY card_id, token_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let of_maker = |id: &str| ("maker".to_string(), id.to_string());
+    assert_eq!(
+        tokens(&conn),
+        [of_maker("emblem"), of_maker("monarch"), of_maker("tok")]
+    );
+    reimport_json(&mut conn, &[mk("other", serde_json::json!({}))]);
+    assert!(tokens(&conn).is_empty(), "replaced with the cards");
+}
+
 /// A printing of Oracle card `oracle` for the derived-data tests.
 #[allow(clippy::too_many_arguments)]
 fn print(

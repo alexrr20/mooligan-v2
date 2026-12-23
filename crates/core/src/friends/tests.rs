@@ -388,6 +388,8 @@ fn the_first_refresh_keeps_everything() {
         s.profile = Profile {
             username: Some("me".into()),
             collection_visibility: Visibility::Friends,
+            avatar_card_id: Some("bolt".into()),
+            banner_card_id: None,
         };
         s.incoming = vec![FriendRequest {
             id: "cat".into(),
@@ -417,6 +419,8 @@ fn the_first_refresh_keeps_everything() {
     let snap = snapshot(&conn).unwrap().unwrap();
     assert_eq!(snap.profile.username.as_deref(), Some("me"));
     assert_eq!(snap.profile.collection_visibility, Visibility::Friends);
+    assert_eq!(snap.profile.avatar_card_id.as_deref(), Some("bolt"));
+    assert_eq!(snap.profile.banner_card_id, None);
     let friends: Vec<_> = (snap.friends.iter())
         .map(|f| (f.id.as_str(), f.shares_collection, f.copies))
         .collect();

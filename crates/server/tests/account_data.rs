@@ -25,6 +25,7 @@ fn slot(deck_id: &str, card_id: &str, quantity: i64) -> DeckCardChange {
     DeckCardChange {
         deck_id: deck_id.into(),
         board: "main".into(),
+        finish: "nonfoil".into(),
         card_id: card_id.into(),
         oracle_id: card_id.into(),
         quantity,
@@ -516,9 +517,9 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
     server.block_on(async {
         let mut conn = server.connect().await;
         sqlx::query(
-            "INSERT INTO deck_cards (user_id, deck_id, board, card_id, oracle_id, quantity,
+            "INSERT INTO deck_cards (user_id, deck_id, board, card_id, finish, oracle_id, quantity,
                                      updated_at, version)
-             SELECT $1, $2, 'main', g, g, 0, 0, 0
+             SELECT $1, $2, 'main', g, 'nonfoil', g, 0, 0, 0
              FROM (SELECT gen_random_uuid() AS g FROM generate_series(2, $3)) s",
         )
         .bind(user)

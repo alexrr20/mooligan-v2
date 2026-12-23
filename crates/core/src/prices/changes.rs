@@ -29,8 +29,8 @@ pub struct Changes {
 }
 
 /// The `limit` biggest price changes over the last `days` days of the price
-/// history, among the cards in the collection and in decks (which count as
-/// nonfoil; maybeboards don't count). `None` without any history of them.
+/// history, among the cards in the collection and in decks (maybeboards don't
+/// count). `None` without any history of them.
 ///
 /// Needs a connection from [`crate::db::open_user`].
 pub fn changes(conn: &Connection, days: i32, limit: usize) -> rusqlite::Result<Option<Changes>> {
@@ -39,7 +39,7 @@ pub fn changes(conn: &Connection, days: i32, limit: usize) -> rusqlite::Result<O
             "WITH mine (card_id, finish) AS (
                  SELECT card_id, finish FROM collection_cards WHERE deleted_at IS NULL
                  UNION
-                 SELECT dc.card_id, 'nonfoil'
+                 SELECT dc.card_id, dc.finish
                  FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
                  WHERE dc.deleted_at IS NULL AND d.deleted_at IS NULL AND dc.board != 'maybe'
              )
@@ -182,16 +182,16 @@ mod tests {
         // Down, in a deck, and with gaps on both days.
         history(&conn, 1, "nonfoil", TODAY - 1, &[900, 0, 0, 500]);
         let deck = decks::create_deck(&conn, "d", None).unwrap().id;
-        decks::add_card(&conn, &deck, Board::Main, &card_id(1), 4).unwrap();
+        decks::add_card(&conn, &deck, &decks::Slot::new(Board::Main, card_id(1)), 4).unwrap();
         // Foil.
         history(&conn, 2, "foil", TODAY, &[300, 300, 300, 330]);
         own(&conn, 2, Finish::Foil);
         // Not mine, only considered, or in a deleted deck.
         history(&conn, 3, "nonfoil", TODAY + 9, &[100, 100, 100, 9000]);
         history(&conn, 4, "nonfoil", TODAY, &[100, 100, 100, 9000]);
-        decks::add_card(&conn, &deck, Board::Maybe, &card_id(4), 1).unwrap();
+        decks::add_card(&conn, &deck, &decks::Slot::new(Board::Maybe, card_id(4)), 1).unwrap();
         let gone = decks::create_deck(&conn, "gone", None).unwrap().id;
-        decks::add_card(&conn, &gone, Board::Main, &card_id(4), 1).unwrap();
+        decks::add_card(&conn, &gone, &decks::Slot::new(Board::Main, card_id(4)), 1).unwrap();
         decks::delete_deck(&conn, &gone).unwrap();
         // A few cents, a few percent, and no price back then.
         history(&conn, 5, "nonfoil", TODAY, &[10, 10, 10, 30]);

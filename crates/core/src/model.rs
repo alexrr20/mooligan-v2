@@ -56,6 +56,16 @@ pub struct Prices {
     pub tix: Option<f64>,
 }
 
+impl Prices {
+    /// In USD, for a finish (foil and etched use `usd_foil`).
+    pub fn usd_in(&self, finish: Finish) -> Option<f64> {
+        match finish {
+            Finish::Nonfoil => self.usd,
+            Finish::Foil | Finish::Etched => self.usd_foil,
+        }
+    }
+}
+
 /// A price currency, as Scryfall reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Currency {
@@ -241,6 +251,14 @@ pub mod text {
         out
     }
 
+    /// `"common"` → `"Common"`.
+    pub fn capitalized(word: &str) -> String {
+        let mut letters = word.chars();
+        (letters.next()).map_or_else(String::new, |first| {
+            first.to_uppercase().chain(letters).collect()
+        })
+    }
+
     #[cfg(test)]
     mod tests {
         use super::fold;
@@ -337,6 +355,33 @@ impl Finish {
     pub fn from_key(key: &str) -> Option<Finish> {
         Finish::ALL.into_iter().find(|f| f.as_str() == key)
     }
+
+    /// The finishes in a `cards.finishes` column, a JSON array of keys. Empty
+    /// if it isn't known which there are.
+    pub fn list(json: &str) -> Vec<Finish> {
+        (Finish::ALL.into_iter())
+            .filter(|f| json.contains(&format!("\"{}\"", f.as_str())))
+            .collect()
+    }
+
+    /// What a card is unless someone says so: nonfoil, or the first finish of
+    /// a printing (see [`Finish::list`]) that isn't made in it.
+    pub fn usual(finishes: &[Finish]) -> Finish {
+        if finishes.contains(&Finish::Nonfoil) {
+            Finish::Nonfoil
+        } else {
+            finishes.first().copied().unwrap_or_default()
+        }
+    }
+
+    /// Human-readable name ("Foil").
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Finish::Nonfoil => "Nonfoil",
+            Finish::Foil => "Foil",
+            Finish::Etched => "Etched foil",
+        }
+    }
 }
 
 /// A physical card's condition (TCGplayer's scale). Stored as
@@ -391,12 +436,23 @@ mod user_key_tests {
     use super::{Board, Condition, Finish};
 
     #[test]
+    fn the_usual_finish() {
+        assert_eq!(Finish::usual(&[]), Finish::Nonfoil);
+        assert_eq!(Finish::usual(&Finish::ALL), Finish::Nonfoil);
+        assert_eq!(
+            Finish::usual(&Finish::list("[\"etched\",\"foil\"]")),
+            Finish::Foil
+        );
+    }
+
+    #[test]
     fn keys_round_trip() {
         for b in Board::ALL {
             assert_eq!(Board::from_key(b.as_str()), Some(b));
         }
         for f in Finish::ALL {
             assert_eq!(Finish::from_key(f.as_str()), Some(f));
+            assert_eq!(Finish::list(&format!("[\"{}\"]", f.as_str())), [f]);
         }
         for c in Condition::ALL {
             assert_eq!(Condition::from_key(c.as_str()), Some(c));

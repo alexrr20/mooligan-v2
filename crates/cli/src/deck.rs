@@ -6,9 +6,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use mooligan_core::decklist::{self, Style};
-use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate};
+use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot};
 use mooligan_core::legality::{self, Issue};
-use mooligan_core::model::{Board, format};
+use mooligan_core::model::{Board, Finish, format};
 use rusqlite::Connection;
 
 use crate::common::{
@@ -47,6 +47,10 @@ pub enum DeckCommand {
         deck: String,
         #[arg(long, value_enum, default_value_t = StyleArg::Arena)]
         style: StyleArg,
+        /// Mark foil (`*F*`) and etched (`*E*`) cards, for deck sites. MTG
+        /// Arena doesn't take these. Not in MTGO lists.
+        #[arg(long)]
+        finishes: bool,
         /// Output file (default: stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -62,6 +66,12 @@ pub enum DeckCommand {
         count: u32,
         #[arg(long, value_enum, default_value_t = BoardArg::Main)]
         board: BoardArg,
+        /// In foil. So does a `*F*` after the card.
+        #[arg(long)]
+        foil: bool,
+        /// In etched foil. So does a `*E*` after the card.
+        #[arg(long, conflicts_with = "foil")]
+        etched: bool,
     },
     /// Remove copies of a card (any printing of it, unless one is named).
     Remove {
@@ -77,6 +87,11 @@ pub enum DeckCommand {
         all: bool,
         #[arg(long, value_enum, default_value_t = BoardArg::Main)]
         board: BoardArg,
+    },
+    /// List the tokens, emblems and other extras a deck's cards make or use.
+    Tokens {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
     },
     /// Check a deck's legality (exit code 1 when it isn't legal).
     Check {
@@ -164,6 +179,7 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
         DeckCommand::Export {
             deck,
             style,
+            finishes,
             output,
         } => {
             let deck = find_deck(conn, deck)?;
@@ -171,7 +187,7 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
                 StyleArg::Arena => Style::Arena,
                 StyleArg::Mtgo => Style::Mtgo,
             };
-            let exported = decks::export_text(conn, &deck.id, style)?;
+            let exported = decks::export_text(conn, &deck.id, style, *finishes)?;
             for id in &exported.missing {
                 eprintln!("warning: card {id} is no longer in the catalog; left out");
             }
@@ -182,12 +198,22 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
             card,
             count,
             board,
+            foil,
+            etched,
         } => {
             let deck = find_deck(conn, deck)?;
             let card = resolve_card(conn, card)?;
             let board = Board::from(*board);
             let delta = i32::try_from(*count)?;
-            let now = decks::add_card(conn, &deck.id, board, &card.card_id, delta)?;
+            let slot = Slot {
+                finish: match (foil, etched) {
+                    (true, _) => Some(Finish::Foil),
+                    (_, true) => Some(Finish::Etched),
+                    _ => card.finish,
+                },
+                ..Slot::new(board, &card.card_id)
+            };
+            let now = decks::add_card(conn, &deck.id, &slot, delta)?;
             println!(
                 "added {count} {} to {} of {} (now {now})",
                 card.label(),
@@ -205,6 +231,7 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
             let deck = find_deck(conn, deck)?;
             remove(conn, &deck, card, (!all).then_some(*count), (*board).into())?;
         }
+        DeckCommand::Tokens { deck } => tokens(conn, &find_deck(conn, deck)?)?,
         DeckCommand::Check { deck, format } => {
             let deck = find_deck(conn, deck)?;
             let Some(format) = format.as_deref().or(deck.format.as_deref()) else {
@@ -360,12 +387,17 @@ fn show(conn: &Connection, deck: &Deck) -> Result<()> {
         for c in cards {
             match &c.card {
                 Some(card) => println!(
-                    "{:>4} {:<40} {:<16} {:<5} {}",
+                    "{:>4} {:<40} {:<16} {:<5} {}{}",
                     c.quantity,
                     card.name,
                     card.mana_cost.as_deref().unwrap_or(""),
                     card.set_code.to_uppercase(),
                     card.collector_number,
+                    match c.finish {
+                        Finish::Nonfoil => "",
+                        Finish::Foil => " foil",
+                        Finish::Etched => " etched",
+                    },
                 ),
                 None => println!("{:>4} {} (not in the catalog)", c.quantity, c.card_id),
             }
@@ -375,6 +407,25 @@ fn show(conn: &Connection, deck: &Deck) -> Result<()> {
         println!();
         let issues = check(conn, &list, format)?;
         print_issues(format, &issues);
+    }
+    Ok(())
+}
+
+fn tokens(conn: &Connection, deck: &Deck) -> Result<()> {
+    let Some(tokens) = decks::tokens::tokens(conn, &deck.id)? else {
+        bail!("the catalog has no tokens yet; run `mooligan import` again");
+    };
+    if tokens.is_empty() {
+        println!("{} needs no tokens.", deck.name);
+    }
+    for t in &tokens {
+        println!(
+            "{:<32} {:<44} own {:<3} {}",
+            t.card.name,
+            t.card.type_line.as_deref().unwrap_or(""),
+            t.owned,
+            t.sources.join(", "),
+        );
     }
     Ok(())
 }
@@ -466,7 +517,7 @@ fn remove(
             break;
         }
         let take = left.min(slot.quantity);
-        decks::add_card(conn, &deck.id, board, &slot.card_id, -i32::try_from(take)?)?;
+        decks::add_card(conn, &deck.id, &slot.slot(), -i32::try_from(take)?)?;
         left -= take;
     }
     println!(

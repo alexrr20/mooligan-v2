@@ -255,26 +255,39 @@ impl Writer<'_> {
         if changes.is_empty() {
             return Ok(());
         }
+        let banners = changes
+            .iter()
+            .map(|c| (c.banner_card_id.as_ref().and_then(|id| id.as_deref())).map(uuid))
+            .map(Option::transpose)
+            .collect::<ApiResult<Vec<Option<Uuid>>>>()?;
         // The user's lock keeps `old` from changing under us.
         let done = sqlx::query(
-            "INSERT INTO decks (user_id, id, name, format, description, deleted, created_at,
-                                updated_at, version)
+            "INSERT INTO decks (user_id, id, name, format, description, banner_card_id,
+                                banner_position, deleted, created_at, updated_at, version)
              SELECT $1, c.id,
                     -- A deleted deck only needs to be known as deleted.
                     CASE WHEN c.deleted THEN '' ELSE coalesce(c.name, old.name, '') END,
                     CASE WHEN c.deleted THEN NULL
                          WHEN c.sets_format THEN c.format ELSE old.format END,
                     CASE WHEN c.deleted THEN '' ELSE coalesce(c.description, old.description, '') END,
+                    CASE WHEN c.deleted THEN NULL
+                         WHEN c.sets_banner THEN c.banner ELSE old.banner_card_id END,
+                    CASE WHEN c.deleted THEN NULL
+                         WHEN c.sets_position THEN c.position ELSE old.banner_position END,
                     c.deleted, c.created_at, $3, $2 + row_number() OVER (ORDER BY c.n)
              FROM unnest($4::uuid[], $5::text[], $6::boolean[], $7::text[], $8::text[],
-                         $9::boolean[], $10::bigint[])
+                         $9::boolean[], $10::uuid[], $11::boolean[], $12::bigint[],
+                         $13::boolean[], $14::bigint[])
                   WITH ORDINALITY
-                  AS c (id, name, sets_format, format, description, deleted, created_at, n)
+                  AS c (id, name, sets_format, format, description, sets_banner, banner,
+                        deleted, created_at, sets_position, position, n)
              LEFT JOIN decks old ON old.user_id = $1 AND old.id = c.id
              WHERE old.deleted IS NOT TRUE
              ON CONFLICT (user_id, id) DO UPDATE SET
                  name = excluded.name, format = excluded.format,
-                 description = excluded.description, deleted = excluded.deleted,
+                 description = excluded.description,
+                 banner_card_id = excluded.banner_card_id,
+                 banner_position = excluded.banner_position, deleted = excluded.deleted,
                  updated_at = excluded.updated_at, version = excluded.version",
         )
         .bind(self.user_id)
@@ -285,8 +298,12 @@ impl Writer<'_> {
         .bind(column(changes, |c| c.format.is_some()))
         .bind(column(changes, |c| c.format.as_ref()?.as_deref()))
         .bind(column(changes, |c| c.description.as_deref()))
+        .bind(column(changes, |c| c.banner_card_id.is_some()))
+        .bind(banners)
         .bind(column(changes, |c| c.deleted))
         .bind(column(changes, |c| c.created_at))
+        .bind(column(changes, |c| c.banner_position.is_some()))
+        .bind(column(changes, |c| c.banner_position.flatten()))
         .execute(&mut *self.db)
         .await?;
         self.version += done.rows_affected().cast_signed();
@@ -312,19 +329,19 @@ impl Writer<'_> {
             return Ok(());
         }
         let done = sqlx::query(
-            "INSERT INTO deck_cards (user_id, deck_id, board, card_id, oracle_id, quantity,
+            "INSERT INTO deck_cards (user_id, deck_id, board, card_id, finish, oracle_id, quantity,
                                      updated_at, version)
-             SELECT $1, c.deck_id, c.board, c.card_id, c.oracle_id, c.quantity, $3,
+             SELECT $1, c.deck_id, c.board, c.card_id, c.finish, c.oracle_id, c.quantity, $3,
                     $2 + row_number() OVER (ORDER BY c.n)
-             FROM unnest($4::uuid[], $5::text[], $6::uuid[], $7::uuid[], $8::bigint[])
-                  WITH ORDINALITY AS c (deck_id, board, card_id, oracle_id, quantity, n)
+             FROM unnest($4::uuid[], $5::text[], $6::uuid[], $7::text[], $8::uuid[], $9::bigint[])
+                  WITH ORDINALITY AS c (deck_id, board, card_id, finish, oracle_id, quantity, n)
              JOIN decks d ON d.user_id = $1 AND d.id = c.deck_id AND NOT d.deleted
              LEFT JOIN deck_cards old
                   ON old.user_id = $1 AND old.deck_id = c.deck_id AND old.board = c.board
-                 AND old.card_id = c.card_id
+                 AND old.card_id = c.card_id AND old.finish = c.finish
              -- An empty slot is only kept to tell devices of a removal.
              WHERE c.quantity > 0 OR old.quantity IS NOT NULL
-             ON CONFLICT (user_id, deck_id, board, card_id) DO UPDATE SET
+             ON CONFLICT (user_id, deck_id, board, card_id, finish) DO UPDATE SET
                  oracle_id = excluded.oracle_id, quantity = excluded.quantity,
                  updated_at = excluded.updated_at, version = excluded.version",
         )
@@ -334,6 +351,7 @@ impl Writer<'_> {
         .bind(uuids(changes, |c| &c.deck_id)?)
         .bind(column(changes, |c| c.board.as_str()))
         .bind(uuids(changes, |c| &c.card_id)?)
+        .bind(column(changes, |c| c.finish.as_str()))
         .bind(uuids(changes, |c| &c.oracle_id)?)
         .bind(column(changes, |c| c.quantity))
         .execute(&mut *self.db)
@@ -642,9 +660,20 @@ pub(crate) async fn page(
     }
 
     if rows == Rows::All {
-        type Deck = (Uuid, String, Option<String>, String, bool, i64, i64);
+        type Deck = (
+            Uuid,
+            String,
+            Option<String>,
+            String,
+            Option<Uuid>,
+            Option<i64>,
+            bool,
+            i64,
+            i64,
+        );
         let decks: Vec<Deck> = sqlx::query_as(
-            "SELECT id, name, format, description, deleted, created_at, updated_at
+            "SELECT id, name, format, description, banner_card_id, banner_position, deleted,
+                created_at, updated_at
          FROM decks WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
         )
         .bind(user_id)
@@ -659,14 +688,16 @@ pub(crate) async fn page(
                 name: r.1,
                 format: r.2,
                 description: r.3,
-                deleted: r.4,
-                created_at: r.5,
-                updated_at: r.6,
+                banner_card_id: r.4.map(|id| id.to_string()),
+                banner_position: r.5,
+                deleted: r.6,
+                created_at: r.7,
+                updated_at: r.8,
             })
             .collect();
 
-        let deck_cards: Vec<(Uuid, String, Uuid, Uuid, i64, i64)> = sqlx::query_as(
-            "SELECT deck_id, board, card_id, oracle_id, quantity, updated_at
+        let deck_cards: Vec<(Uuid, String, Uuid, String, Uuid, i64, i64)> = sqlx::query_as(
+            "SELECT deck_id, board, card_id, finish, oracle_id, quantity, updated_at
          FROM deck_cards WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
         )
         .bind(user_id)
@@ -680,9 +711,10 @@ pub(crate) async fn page(
                 deck_id: r.0.to_string(),
                 board: r.1,
                 card_id: r.2.to_string(),
-                oracle_id: r.3.to_string(),
-                quantity: r.4,
-                updated_at: r.5,
+                finish: r.3,
+                oracle_id: r.4.to_string(),
+                quantity: r.5,
+                updated_at: r.6,
             })
             .collect();
     }
@@ -784,8 +816,9 @@ fn uuids<C>(changes: &[C], field: impl Fn(&C) -> &String) -> ApiResult<Vec<Uuid>
     changes.iter().map(|c| uuid(field(c))).collect()
 }
 
-/// `Batch::check` let it through, so it is one.
-fn uuid(id: &str) -> ApiResult<Uuid> {
+/// The id a client sent, once `is_uuid` let it through (`Batch::check` does
+/// that for a sync).
+pub fn uuid(id: &str) -> ApiResult<Uuid> {
     Uuid::try_parse(id).map_err(|_| ApiError::new(ErrorCode::Invalid, "bad id"))
 }
 

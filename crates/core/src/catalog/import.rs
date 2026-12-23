@@ -22,7 +22,7 @@ use flate2::bufread::MultiGzDecoder;
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 
-use super::scryfall::{Card, Face, ImageUris, JsonArray, MeldRole};
+use super::scryfall::{Card, Face, ImageUris, JsonArray, MeldRole, is_extra};
 use super::{Error, ImportStats};
 use super::{derive, reminder};
 use crate::model::{color, text};
@@ -66,12 +66,18 @@ INSERT INTO card_faces (
     ?16, ?17, ?18, ?19, ?20
 )";
 
+const INSERT_TOKEN: &str = "
+INSERT OR IGNORE INTO card_tokens (card_id, token_id) VALUES (?1, ?2)";
+
 pub(super) fn import_file(conn: &mut Connection, path: &Path) -> Result<ImportStats, Error> {
     let mut file = BufReader::with_capacity(BUF_SIZE, File::open(path)?);
     let gzipped = file.fill_buf()?.starts_with(&[0x1f, 0x8b]);
 
     let tx = conn.transaction()?;
-    tx.execute_batch("DELETE FROM card_images; DELETE FROM card_faces; DELETE FROM cards;")?;
+    tx.execute_batch(
+        "DELETE FROM card_tokens; DELETE FROM card_images; DELETE FROM card_faces;
+         DELETE FROM cards;",
+    )?;
 
     let (stats, unknown_formats) = {
         let mut sink = Sink::new(&tx)?;
@@ -209,6 +215,7 @@ struct Sink<'conn> {
     card: CachedStatement<'conn>,
     images: CachedStatement<'conn>,
     face: CachedStatement<'conn>,
+    token: CachedStatement<'conn>,
     stats: ImportStats,
     /// Distinct legality keys not in [`crate::model::format::ALL`], sorted.
     unknown_formats: BTreeSet<String>,
@@ -221,6 +228,7 @@ impl<'conn> Sink<'conn> {
             card: tx.prepare_cached(INSERT_CARD)?,
             images: tx.prepare_cached(INSERT_IMAGES)?,
             face: tx.prepare_cached(INSERT_FACE)?,
+            token: tx.prepare_cached(INSERT_TOKEN)?,
             stats: ImportStats::default(),
             unknown_formats: BTreeSet::new(),
             db_error: None,
@@ -402,6 +410,13 @@ impl<'conn> Sink<'conn> {
             self.images
                 .execute(params![c.id, i.small, i.normal, i.large, i.art_crop])?;
             self.stats.images += 1;
+        }
+
+        // A token lists what makes it, and itself.
+        if !type_line.as_deref().is_some_and(is_extra) {
+            for token in &c.all_parts.tokens {
+                self.token.execute([&c.id, token])?;
+            }
         }
 
         if let Some(l) = &c.legalities {

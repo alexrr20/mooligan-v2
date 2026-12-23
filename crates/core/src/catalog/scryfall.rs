@@ -89,7 +89,7 @@ pub(super) struct Card {
     pub preview: Option<Preview>,
     pub image_updated_at: Option<String>,
     #[serde(default)]
-    pub all_parts: MeldParts,
+    pub all_parts: RelatedCards,
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,20 +221,31 @@ impl<'de> Deserialize<'de> for JsonArray {
     }
 }
 
-/// The meld role of the card that owns an `all_parts` list: the `component`
-/// of the entry whose `id` is that card's (`meld_part` or `meld_result`).
-///
-/// The owning card's id isn't known while parsing, so only the (rare) meld
-/// entries are kept; every other entry (tokens, combo pieces) is dropped
-/// right after parsing.
+/// What's kept of a card's `all_parts`; every other entry (cards that go well
+/// with it) is dropped right after parsing.
 #[derive(Debug, Default)]
-pub(super) struct MeldParts(pub Vec<(String, MeldRole)>);
+pub(super) struct RelatedCards {
+    /// The pieces and the result of a meld, the card itself among them.
+    meld: Vec<(String, MeldRole)>,
+    /// Tokens, and what else isn't put in a deck but goes with the card: see
+    /// [`is_extra`].
+    pub tokens: Vec<String>,
+}
 
-impl MeldParts {
-    /// This card's role, given its id.
+impl RelatedCards {
+    /// This card's role in a meld, given its id.
     pub fn role_of(&self, id: &str) -> Option<MeldRole> {
-        self.0.iter().find(|(i, _)| i == id).map(|(_, r)| *r)
+        self.meld.iter().find(|(i, _)| i == id).map(|(_, r)| *r)
     }
+}
+
+/// Whether this is the type line of a token, an emblem, a dungeon, or a marker
+/// such as The Monarch (which is only a `Card`).
+pub(super) fn is_extra(type_line: &str) -> bool {
+    matches!(
+        type_line.split_whitespace().next(),
+        Some("Token" | "Emblem" | "Dungeon" | "Card")
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +263,7 @@ impl MeldRole {
     }
 }
 
-impl<'de> Deserialize<'de> for MeldParts {
+impl<'de> Deserialize<'de> for RelatedCards {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Part {
@@ -260,10 +271,15 @@ impl<'de> Deserialize<'de> for MeldParts {
             id: String,
             #[serde(default)]
             component: Component,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            type_line: String,
         }
         #[derive(Default)]
         enum Component {
             Meld(MeldRole),
+            Token,
             #[default]
             Other,
         }
@@ -279,6 +295,7 @@ impl<'de> Deserialize<'de> for MeldParts {
                         Ok(match s {
                             "meld_part" => Component::Meld(MeldRole::Part),
                             "meld_result" => Component::Meld(MeldRole::Result),
+                            "token" => Component::Token,
                             _ => Component::Other,
                         })
                     }
@@ -288,21 +305,30 @@ impl<'de> Deserialize<'de> for MeldParts {
         }
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = MeldParts;
+            type Value = RelatedCards;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("an array of related cards")
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<MeldParts, A::Error> {
-                let mut out = Vec::new();
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RelatedCards, A::Error> {
+                let mut out = RelatedCards::default();
                 while let Some(p) = seq.next_element::<Part>()? {
-                    if let Component::Meld(role) = p.component {
-                        out.push((p.id, role));
+                    match p.component {
+                        Component::Meld(role) => out.meld.push((p.id, role)),
+                        Component::Token => out.tokens.push(p.id),
+                        // A checklist stands in for the card itself, for
+                        // playing it without sleeves.
+                        Component::Other
+                            if is_extra(&p.type_line) && !p.name.contains("Checklist") =>
+                        {
+                            out.tokens.push(p.id);
+                        }
+                        Component::Other => {}
                     }
                 }
-                Ok(MeldParts(out))
+                Ok(out)
             }
-            fn visit_unit<E: de::Error>(self) -> Result<MeldParts, E> {
-                Ok(MeldParts::default())
+            fn visit_unit<E: de::Error>(self) -> Result<RelatedCards, E> {
+                Ok(RelatedCards::default())
             }
         }
         d.deserialize_any(V)

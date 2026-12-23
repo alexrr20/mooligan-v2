@@ -180,7 +180,7 @@ impl Server {
         let (client, account) = self.sign_in(&format!("{name}@x.test"));
         let update = ProfileUpdate {
             username: Some(name.into()),
-            collection_visibility: None,
+            ..ProfileUpdate::default()
         };
         client.update_profile(&update).unwrap();
         (client, account)
@@ -337,6 +337,8 @@ pub fn deck(id: &str, name: &str) -> DeckChange {
         name: Some(name.into()),
         format: None,
         description: None,
+        banner_card_id: None,
+        banner_position: None,
         deleted: false,
         created_at: 1,
     }

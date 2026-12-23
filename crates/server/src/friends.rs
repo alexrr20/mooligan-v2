@@ -24,7 +24,7 @@
 use mooligan_protocol::{
     BlockedPerson, ErrorCode, Friend, FriendCollectionPage, FriendCollectionRequest, FriendRequest,
     MAX_BLOCKS, MAX_FRIENDS, MAX_OUTGOING_REQUESTS, Profile, ProfileUpdate, RequestOutcome,
-    SharedCollection, Social, Visibility, validate::normalize_username,
+    SharedCollection, Social, Visibility, validate::is_uuid, validate::normalize_username,
 };
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::App;
 use crate::error::{ApiError, ApiResult};
 use crate::limits::FRIEND_REQUESTS_PER_USER;
-use crate::sync::{Rows, page};
+use crate::sync::{Rows, page, uuid};
 
 /// First key of the advisory locks (the second is the account's). Two-key
 /// locks never collide with one-key ones, like the migrations'.
@@ -56,14 +56,15 @@ pub async fn read_social(
     user_id: Uuid,
     with_collections: bool,
 ) -> sqlx::Result<Option<Social>> {
-    let profile: Option<(Option<String>, String, Uuid)> = sqlx::query_as(
-        "SELECT u.username, u.collection_visibility, s.epoch
+    type Row = (Option<String>, String, Option<Uuid>, Option<Uuid>, Uuid);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT u.username, u.collection_visibility, u.avatar_card_id, u.banner_card_id, s.epoch
          FROM users u, server_epoch s WHERE u.id = $1",
     )
     .bind(user_id)
     .fetch_optional(&mut *db)
     .await?;
-    let Some((username, visibility, server_epoch)) = profile else {
+    let Some((username, visibility, avatar, banner, server_epoch)) = row else {
         return Ok(None);
     };
 
@@ -121,10 +122,7 @@ pub async fn read_social(
         created_at,
     };
     Ok(Some(Social {
-        profile: Profile {
-            username,
-            collection_visibility: visibility_of(&visibility),
-        },
+        profile: profile_of((username, visibility, avatar, banner)),
         friends: friends
             .into_iter()
             .map(|(id, username, since, version, epoch)| Friend {
@@ -169,14 +167,23 @@ pub async fn update_profile(
             })?),
             None => None,
         };
-    let row: Option<(Option<String>, String)> = sqlx::query_as(
+    let avatar = picture(&update.avatar_card_id)?;
+    let banner = picture(&update.banner_card_id)?;
+    let row: Option<ProfileRow> = sqlx::query_as(
         "UPDATE users SET username = coalesce($2, username),
-                          collection_visibility = coalesce($3, collection_visibility)
-         WHERE id = $1 RETURNING username, collection_visibility",
+                          collection_visibility = coalesce($3, collection_visibility),
+                          avatar_card_id = CASE WHEN $4 THEN $5 ELSE avatar_card_id END,
+                          banner_card_id = CASE WHEN $6 THEN $7 ELSE banner_card_id END
+         WHERE id = $1
+         RETURNING username, collection_visibility, avatar_card_id, banner_card_id",
     )
     .bind(user_id)
     .bind(username)
     .bind(visibility)
+    .bind(avatar.is_some())
+    .bind(avatar.flatten())
+    .bind(banner.is_some())
+    .bind(banner.flatten())
     .fetch_optional(&app.db)
     .await
     .map_err(|e| {
@@ -189,11 +196,31 @@ pub async fn update_profile(
             e.into()
         }
     })?;
-    let (username, visibility) = row.ok_or_else(signed_out)?;
-    Ok(Profile {
+    row.map(profile_of).ok_or_else(signed_out)
+}
+
+/// The printing an update sets a picture to, if it does.
+fn picture(update: &Option<Option<String>>) -> ApiResult<Option<Option<Uuid>>> {
+    let Some(card_id) = update else {
+        return Ok(None);
+    };
+    match card_id {
+        Some(id) if !is_uuid(id) => Err(ApiError::new(ErrorCode::Invalid, "bad card id")),
+        Some(id) => Ok(Some(Some(uuid(id)?))),
+        None => Ok(Some(None)),
+    }
+}
+
+/// Username, visibility, avatar and banner, from `users`.
+type ProfileRow = (Option<String>, String, Option<Uuid>, Option<Uuid>);
+
+fn profile_of((username, visibility, avatar, banner): ProfileRow) -> Profile {
+    Profile {
         username,
         collection_visibility: visibility_of(&visibility),
-    })
+        avatar_card_id: avatar.map(|id| id.to_string()),
+        banner_card_id: banner.map(|id| id.to_string()),
+    }
 }
 
 /// `POST /v1/friends/requests`.

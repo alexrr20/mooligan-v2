@@ -6,13 +6,16 @@ use gpui_kit::component::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, Window, div, img, px,
+    AnyElement, App, AppContext as _, Context, DismissEvent, Div, ElementId, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, Render,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, Window, div, img, px, rems,
 };
 use mooligan_core::decks::DeckSummary;
 
+use crate::deck_name::DeckNameEdit;
 use crate::dialogs::{self, FormEvent, ImportTarget};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
@@ -21,7 +24,9 @@ use crate::user_data::{Revision, UserData, run, run_in};
 
 const TILE_WIDTH: f32 = 260.;
 /// Scryfall art crops are about 626×457.
-pub const ART_ASPECT: f32 = 457. / 626.;
+const ART_ASPECT: f32 = 457. / 626.;
+/// The deck's name, on its tile.
+const NAME_SIZE: Rems = rems(0.875);
 
 pub enum DecksEvent {
     Open(String),
@@ -38,6 +43,8 @@ pub struct DecksView {
     state: State,
     revision: u64,
     load: Option<Task<()>>,
+    /// The name of a deck, while it's being changed.
+    renaming: Option<Entity<DeckNameEdit>>,
     images: Entity<ImageStore>,
     decoded: Entity<LruImageCache>,
 }
@@ -61,6 +68,7 @@ impl DecksView {
             state: State::Loading,
             revision: Revision::current(cx).decks,
             load: None,
+            renaming: None,
             images,
             decoded,
         };
@@ -82,6 +90,16 @@ impl DecksView {
             cx,
             move || user.list_decks(),
             |this, result, cx| {
+                if let Some(edit) = this.renaming.clone() {
+                    let id = edit.read(cx).deck_id();
+                    if let Ok(decks) = &result
+                        && !decks.iter().any(|d| d.deck.id == id)
+                    {
+                        edit.update(cx, |edit, cx| edit.close(cx));
+                    } else if edit.read(cx).is_saving() {
+                        this.renaming = None;
+                    }
+                }
                 this.state = match result {
                     Ok(decks) => State::Loaded(decks),
                     Err(e) => State::Failed(e.into()),
@@ -146,30 +164,20 @@ impl DecksView {
         )
     }
 
+    /// Edit the name on the deck's tile.
     fn rename(&mut self, deck: &DeckSummary, window: &mut Window, cx: &mut Context<Self>) {
-        let user = self.user.clone();
-        let id = deck.deck.id.clone();
-        let shown = deck.deck.name.clone();
-        let this = cx.entity().downgrade();
-        dialogs::open_name_dialog(
-            "Rename deck",
-            "Rename",
-            &deck.deck.name,
-            None,
-            window,
-            cx,
-            move |name, _, window, cx| {
-                // Writing the old name back could undo a rename that came in
-                // from another device.
-                if name == shown {
-                    return;
-                }
-                let (user, id) = (user.clone(), id.clone());
-                let _ = this.update(cx, |_, cx| {
-                    write(window, cx, move || user.rename_deck(&id, &name).map(drop))
-                });
-            },
-        );
+        let (user, deck) = (self.user.clone(), &deck.deck);
+        let edit =
+            cx.new(|cx| DeckNameEdit::new(user, &deck.id, &deck.name, NAME_SIZE, window, cx));
+        cx.subscribe(&edit, |this, edit, _: &DismissEvent, cx| {
+            if this.renaming.as_ref() == Some(&edit) {
+                this.renaming = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.renaming = Some(edit);
+        cx.notify();
     }
 
     fn duplicate(&mut self, deck: &DeckSummary, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,6 +227,7 @@ impl DecksView {
         let theme = cx.theme();
         let open =
             |id: String| cx.listener(move |_, _, _, cx| cx.emit(DecksEvent::Open(id.clone())));
+        let renaming = (self.renaming.clone()).filter(|edit| edit.read(cx).deck_id() == id);
         let menu_deck = deck.clone();
         let this = cx.entity().downgrade();
         v_flex()
@@ -250,22 +259,25 @@ impl DecksView {
                             .id(ElementId::Name(format!("deck-name-{id}").into()))
                             .flex_1()
                             .min_w_0()
-                            .cursor_pointer()
-                            .on_click(open(id.clone()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(deck.deck.name.clone()),
-                            )
+                            .map(|s| match renaming {
+                                // A click there is for the text.
+                                Some(edit) => s.child(edit),
+                                None => s.cursor_pointer().on_click(open(id.clone())).child(
+                                    div()
+                                        .text_size(NAME_SIZE)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(deck.deck.name.clone()),
+                                ),
+                            })
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
                                     .child(facts(deck)),
-                            ),
+                            )
+                            .test_support(),
                     )
                     .child(
                         Button::new(ElementId::Name(format!("deck-menu-{id}").into()))
@@ -290,7 +302,7 @@ impl DecksView {
                                 menu.item(item("Open", |_, deck, _, cx| {
                                     cx.emit(DecksEvent::Open(deck.deck.id.clone()))
                                 }))
-                                .item(item("Rename…", Self::rename))
+                                .item(item("Rename", Self::rename))
                                 .item(item("Duplicate…", Self::duplicate))
                                 .separator()
                                 .item(item("Delete…", Self::delete))
@@ -302,7 +314,7 @@ impl DecksView {
 }
 
 /// A deck's format and size, on one line.
-pub fn facts(deck: &DeckSummary) -> String {
+fn facts(deck: &DeckSummary) -> String {
     let format = ui::format_name(deck.deck.format.as_deref());
     let mut facts = format!(
         "{format} · {}",
@@ -314,9 +326,55 @@ pub fn facts(deck: &DeckSummary) -> String {
     facts
 }
 
+/// A deck's tile to look at and click, without the menu of those in the Decks
+/// tab. `prefix` sets its id apart from other views' tiles.
+pub fn small_tile(
+    prefix: &str,
+    deck: &DeckSummary,
+    width: Pixels,
+    images: &Entity<ImageStore>,
+    decoded: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let cover = cover(deck, images, decoded, cx);
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    v_flex()
+        .id(ElementId::Name(format!("{prefix}-{}", deck.deck.id).into()))
+        .w(width)
+        .flex_none()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .shadow_xs()
+        .cursor_pointer()
+        .hover(|s| s.border_color(muted.opacity(0.6)))
+        .child(div().w_full().h((width - px(2.)) * ART_ASPECT).child(cover))
+        .child(
+            v_flex()
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(deck.deck.name.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(facts(deck)),
+                ),
+        )
+}
+
 /// The top of a deck's tile: its art and colors. Fills its container, which
 /// should have the proportions [`ART_ASPECT`].
-pub fn cover(
+fn cover(
     deck: &DeckSummary,
     images: &Entity<ImageStore>,
     decoded: &Entity<LruImageCache>,

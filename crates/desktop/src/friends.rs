@@ -199,7 +199,7 @@ impl Friends {
         let Some(identity) = self.identity.clone() else {
             return Task::ready(Err(Failure::new(
                 FailureKind::SignedOut,
-                "sign in to add friends",
+                "you're signed out",
             )));
         };
         let backend = self.account.read(cx).backend();

@@ -389,13 +389,16 @@ fn store_social(
     let changed = cached_social(&tx)?.map(|s| shape(&s)) != Some(shape(social));
 
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO social_profile (id, username, visibility, refreshed_at)
-         VALUES (1, ?1, ?2, ?3)",
+        "INSERT OR REPLACE INTO social_profile 
+             (id, username, visibility, refreshed_at, avatar_card_id, banner_card_id)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![
         social.profile.username,
         visibility_key(social.profile.collection_visibility),
-        refreshed_at
+        refreshed_at,
+        social.profile.avatar_card_id,
+        social.profile.banner_card_id
     ])?;
     tx.execute_batch("DELETE FROM friend_requests; DELETE FROM friend_blocks;")?;
     for (direction, list) in [(INCOMING, &social.incoming), (OUTGOING, &social.outgoing)] {
@@ -830,7 +833,8 @@ const OUTGOING: &str = "outgoing";
 /// The cached profile and when it was fetched, while signed in.
 fn profile(conn: &Connection) -> rusqlite::Result<Option<(Profile, i64)>> {
     conn.prepare_cached(
-        "SELECT username, visibility, refreshed_at FROM social_profile
+        "SELECT username, visibility, refreshed_at, avatar_card_id, banner_card_id
+         FROM social_profile
          WHERE EXISTS (SELECT 1 FROM sync_state WHERE signed_in)",
     )?
     .query_row([], |r| {
@@ -839,6 +843,8 @@ fn profile(conn: &Connection) -> rusqlite::Result<Option<(Profile, i64)>> {
             Profile {
                 username: r.get(0)?,
                 collection_visibility: visibility_of(&visibility),
+                avatar_card_id: r.get(3)?,
+                banner_card_id: r.get(4)?,
             },
             r.get(2)?,
         ))

@@ -61,7 +61,7 @@ struct State {
     version: i64,
     batches: HashSet<String>,
     decks: BTreeMap<String, (i64, DeckRow)>,
-    deck_cards: BTreeMap<[String; 3], (i64, DeckCardRow)>,
+    deck_cards: BTreeMap<[String; 4], (i64, DeckCardRow)>,
     collection: BTreeMap<[String; 4], (i64, CollectionRow)>,
     groups: BTreeMap<String, (i64, GroupRow)>,
     group_cards: BTreeMap<[String; 5], (i64, GroupCardRow)>,
@@ -133,6 +133,8 @@ impl State {
                     name: String::new(),
                     format: None,
                     description: String::new(),
+                    banner_card_id: None,
+                    banner_position: None,
                     deleted: false,
                     created_at: c.created_at,
                     updated_at: now,
@@ -147,13 +149,19 @@ impl State {
             if let Some(description) = &c.description {
                 row.description.clone_from(description);
             }
+            if let Some(banner) = &c.banner_card_id {
+                row.banner_card_id.clone_from(banner);
+            }
+            if let Some(position) = c.banner_position {
+                row.banner_position = position;
+            }
             row.deleted = c.deleted;
             row.updated_at = now;
             let version = self.bump();
             self.decks.insert(c.id.clone(), (version, row));
         }
         for c in &changes.deck_cards {
-            let key = [c.deck_id.clone(), c.board.clone(), c.card_id.clone()];
+            let key = [&c.deck_id, &c.board, &c.card_id, &c.finish].map(Clone::clone);
             if self.decks.get(&c.deck_id).is_none_or(|(_, d)| d.deleted)
                 // Like the server: emptying a slot that isn't there keeps no row.
                 || (c.quantity == 0 && !self.deck_cards.contains_key(&key))
@@ -169,6 +177,7 @@ impl State {
                         deck_id: c.deck_id.clone(),
                         board: c.board.clone(),
                         card_id: c.card_id.clone(),
+                        finish: c.finish.clone(),
                         oracle_id: c.oracle_id.clone(),
                         quantity: c.quantity,
                         updated_at: now,
@@ -424,12 +433,14 @@ pub fn decks_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
         }
     };
     add(
-        "SELECT id, name || '|' || coalesce(format, '-') || '|' || description FROM decks
+        "SELECT id, name || '|' || coalesce(format, '-') || '|' || description
+                || '|' || coalesce(banner_card_id, '-')
+                || '|' || coalesce(banner_position, '-') FROM decks
          WHERE deleted_at IS NULL",
     );
     add(
-        "SELECT deck_id, board || '|' || card_id || '|' || quantity FROM deck_cards
-         WHERE deleted_at IS NULL ORDER BY board, card_id",
+        "SELECT deck_id, board || '|' || card_id || '|' || finish || '|' || quantity FROM deck_cards
+         WHERE deleted_at IS NULL ORDER BY board, card_id, finish",
     );
     out
 }
@@ -524,7 +535,10 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
         .unwrap()
         .get(rng.below(4))
         .map(|d| d.deck.id.clone());
-    let board = *rng.pick(&[Board::Main, Board::Sideboard]);
+    let deck_slot = decks::Slot {
+        finish: Some(slot.finish),
+        ..decks::Slot::new(*rng.pick(&[Board::Main, Board::Sideboard]), card.clone())
+    };
     match (rng.below(if additive { 11 } else { 15 }), deck) {
         (0..=2, _) => {
             collection::add(conn, &slot, 1 + rng.below(3) as i32).unwrap();
@@ -539,22 +553,29 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
                     .chance(50)
                     .then(|| rng.chance(50).then(|| "modern".to_string())),
                 description: rng.chance(50).then(|| format!("Text {}", rng.below(100))),
+                banner_card_id: rng.chance(50).then(|| rng.chance(50).then(|| card.clone())),
+                banner_position: (rng.chance(50))
+                    .then(|| rng.chance(50).then(|| rng.below(1000) as i64)),
             };
             decks::update_deck(conn, &d, &update).unwrap();
         }
         (5 | 6, Some(d)) => {
-            decks::set_quantity(conn, &d, board, &card, rng.below(5) as u32).unwrap();
+            decks::set_quantity(conn, &d, &deck_slot, rng.below(5) as u32).unwrap();
         }
         (7, Some(d)) => {
-            decks::add_card(conn, &d, board, &card, 1).unwrap();
+            decks::add_card(conn, &d, &deck_slot, 1).unwrap();
         }
         (8, Some(d)) => {
-            decks::move_card(conn, &d, &card, Board::Main, Board::Sideboard, 2).unwrap();
+            if rng.chance(50) {
+                decks::move_card(conn, &d, &deck_slot, Board::Sideboard, 2).unwrap();
+            } else {
+                decks::set_finish(conn, &d, &deck_slot, Finish::Foil, 2).unwrap();
+            }
         }
         (9, Some(d)) => {
             // The other printing of the same card.
             let i = (0..CARDS).find(|i| card_id(*i) == card).unwrap();
-            decks::set_printing(conn, &d, board, &card, &card_id(i ^ 1)).unwrap();
+            decks::set_printing(conn, &d, &deck_slot, &card_id(i ^ 1)).unwrap();
         }
         (10, Some(d)) => {
             if rng.chance(30) {

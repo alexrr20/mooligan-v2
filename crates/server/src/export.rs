@@ -23,19 +23,29 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
     .fetch_one(&mut *tx)
     .await?;
 
-    type Deck = (Uuid, String, Option<String>, String, i64, i64);
+    type Deck = (
+        Uuid,
+        String,
+        Option<String>,
+        String,
+        Option<Uuid>,
+        Option<i64>,
+        i64,
+        i64,
+    );
     let decks: Vec<Deck> = sqlx::query_as(
-        "SELECT id, name, format, description, created_at, updated_at
+        "SELECT id, name, format, description, banner_card_id, banner_position, created_at,
+                updated_at
          FROM decks WHERE user_id = $1 AND NOT deleted ORDER BY created_at, id",
     )
     .bind(user_id)
     .fetch_all(&mut *tx)
     .await?;
-    let deck_cards: Vec<(Uuid, String, Uuid, Uuid, i64, i64)> = sqlx::query_as(
-        "SELECT c.deck_id, c.board, c.card_id, c.oracle_id, c.quantity, c.updated_at
+    let deck_cards: Vec<(Uuid, String, Uuid, String, Uuid, i64, i64)> = sqlx::query_as(
+        "SELECT c.deck_id, c.board, c.card_id, c.finish, c.oracle_id, c.quantity, c.updated_at
          FROM deck_cards c JOIN decks d ON d.user_id = c.user_id AND d.id = c.deck_id
          WHERE c.user_id = $1 AND c.quantity > 0 AND NOT d.deleted
-         ORDER BY c.deck_id, c.board, c.card_id",
+         ORDER BY c.deck_id, c.board, c.card_id, c.finish",
     )
     .bind(user_id)
     .fetch_all(&mut *tx)
@@ -80,9 +90,11 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
                 name: r.1,
                 format: r.2,
                 description: r.3,
+                banner_card_id: r.4.map(|id| id.to_string()),
+                banner_position: r.5,
                 deleted: false,
-                created_at: r.4,
-                updated_at: r.5,
+                created_at: r.6,
+                updated_at: r.7,
             })
             .collect(),
         deck_cards: deck_cards
@@ -91,9 +103,10 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
                 deck_id: r.0.to_string(),
                 board: r.1,
                 card_id: r.2.to_string(),
-                oracle_id: r.3.to_string(),
-                quantity: r.4,
-                updated_at: r.5,
+                finish: r.3,
+                oracle_id: r.4.to_string(),
+                quantity: r.5,
+                updated_at: r.6,
             })
             .collect(),
         collection: collection

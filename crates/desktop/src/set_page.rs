@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
@@ -126,11 +124,9 @@ impl Render for SetPage {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                Button::new("set-back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .label("Sets")
+                ui::back_button("set-back", "Back to sets")
+                    // Closer to the symbol than the header's gap.
+                    .mr(px(-8.))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SetPageEvent::Back))),
             )
             .child(symbol)

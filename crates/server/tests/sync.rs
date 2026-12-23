@@ -44,6 +44,7 @@ fn cards(deck_id: &str, card_id: &str, quantity: i64) -> Changes {
         deck_cards: vec![DeckCardChange {
             deck_id: deck_id.into(),
             board: "main".into(),
+            finish: "nonfoil".into(),
             card_id: card_id.into(),
             oracle_id: card_id.into(),
             quantity,
@@ -322,6 +323,8 @@ fn fields_merge_and_deletes_win() {
     change(DeckChange {
         format: Some(Some("modern".into())),
         description: Some("Text".into()),
+        banner_card_id: Some(Some(card.clone())),
+        banner_position: Some(Some(250)),
         ..deck(&id, "Name")
     });
     let row = change(DeckChange {
@@ -333,18 +336,28 @@ fn fields_merge_and_deletes_win() {
             row.name.as_str(),
             row.format.as_deref(),
             row.description.as_str(),
+            row.banner_card_id.as_ref(),
+            row.banner_position,
             row.created_at
         ),
-        ("New", Some("modern"), "Text", 1)
+        ("New", Some("modern"), "Text", Some(&card), Some(250), 1)
     );
     let row = change(DeckChange {
         format: Some(None),
         description: Some(String::new()),
+        banner_card_id: Some(None),
+        banner_position: Some(None),
         ..edit()
     });
     assert_eq!(
-        (row.name.as_str(), row.format, row.description.as_str()),
-        ("New", None, "")
+        (
+            row.name.as_str(),
+            row.format,
+            row.description.as_str(),
+            row.banner_card_id,
+            row.banner_position
+        ),
+        ("New", None, "", None, None)
     );
 
     // Slots are absolute, and stay as 0.

@@ -77,7 +77,7 @@ fn offline_additions_add_up_and_deck_counts_do_not() {
     collection::add(&a, &Slot::new(card_id(0)), 2).unwrap();
     collection::add(&b, &Slot::new(card_id(0)), 1).unwrap();
     for conn in [&a, &b] {
-        decks::set_quantity(conn, &deck, Board::Main, &card_id(0), 4).unwrap();
+        decks::set_quantity(conn, &deck, &decks::Slot::new(Board::Main, card_id(0)), 4).unwrap();
     }
     for conn in [&a, &b, &a] {
         sync(conn, &server).unwrap();
@@ -119,7 +119,7 @@ fn deck_fields_merge_one_by_one_and_deletion_wins() {
     }
 
     decks::delete_deck(&a, &deck).unwrap();
-    decks::add_card(&b, &deck, Board::Main, &card_id(0), 1).unwrap();
+    decks::add_card(&b, &deck, &decks::Slot::new(Board::Main, card_id(0)), 1).unwrap();
     for conn in [&a, &b, &a] {
         sync(conn, &server).unwrap();
     }
@@ -331,7 +331,7 @@ fn restore_from_backup(new_epoch: bool) {
     let deck = decks::create_deck(&a, "Made after the backup", None)
         .unwrap()
         .id;
-    decks::set_quantity(&a, &deck, Board::Main, &card_id(2), 3).unwrap();
+    decks::set_quantity(&a, &deck, &decks::Slot::new(Board::Main, card_id(2)), 3).unwrap();
     let binder = groups::create(&a, "Binder", Kind::Owned).unwrap().id;
     groups::add(&a, &binder, &Slot::new(card_id(1)), 2).unwrap();
     sync(&a, &server).unwrap();
@@ -615,7 +615,7 @@ fn a_local_edit_survives_its_row_on_two_pages() {
     let server = MemoryServer::default();
     let a = signed_in();
     let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
-    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 2).unwrap();
+    decks::set_quantity(&a, &deck, &decks::Slot::new(Board::Main, card_id(0)), 2).unwrap();
     sync(&a, &server).unwrap();
     sync(&a, &server).unwrap();
 
@@ -627,7 +627,7 @@ fn a_local_edit_survives_its_row_on_two_pages() {
         ..Default::default()
     };
     decks::update_deck(&a, &deck, &rename).unwrap();
-    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 3).unwrap();
+    decks::set_quantity(&a, &deck, &decks::Slot::new(Board::Main, card_id(0)), 3).unwrap();
     let page = server
         .sync(&SyncRequest {
             cursor: 0,
@@ -678,13 +678,13 @@ fn coming_back_from_another_account_takes_the_newer_slot() {
     let (one, two) = (MemoryServer::default(), MemoryServer::default());
     let (a, b) = (signed_in(), signed_in());
     let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
-    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 4).unwrap();
+    decks::set_quantity(&a, &deck, &decks::Slot::new(Board::Main, card_id(0)), 4).unwrap();
     sync(&a, &one).unwrap();
     sync(&a, &one).unwrap();
     sync(&b, &one).unwrap();
     link_device(&a, &account("other", 0));
     sync(&a, &two).unwrap();
-    decks::set_quantity(&b, &deck, Board::Main, &card_id(0), 2).unwrap();
+    decks::set_quantity(&b, &deck, &decks::Slot::new(Board::Main, card_id(0)), 2).unwrap();
     sync(&b, &one).unwrap();
 
     link_device(&a, &account("a", 0));
@@ -702,7 +702,7 @@ fn an_edit_during_the_first_sync_after_coming_back_stays() {
     let (one, two) = (MemoryServer::default(), MemoryServer::default());
     let (a, b) = (signed_in(), signed_in());
     let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
-    decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 4).unwrap();
+    decks::set_quantity(&a, &deck, &decks::Slot::new(Board::Main, card_id(0)), 4).unwrap();
     sync(&a, &one).unwrap();
     sync(&a, &one).unwrap();
     sync(&b, &one).unwrap();
@@ -714,7 +714,7 @@ fn an_edit_during_the_first_sync_after_coming_back_stays() {
     // new and must stay, and be sent.
     link_device(&a, &account("a", 0));
     let editing = Meanwhile::new(&one, || {
-        decks::set_quantity(&a, &deck, Board::Main, &card_id(0), 3).unwrap();
+        decks::set_quantity(&a, &deck, &decks::Slot::new(Board::Main, card_id(0)), 3).unwrap();
         let rename = decks::DeckUpdate {
             name: Some("Burn 2".into()),
             ..Default::default()

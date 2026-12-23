@@ -12,16 +12,21 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task, Window};
+use mooligan_core::art::{self, Art};
 use mooligan_core::collection::{
     self, CollectionEntry, CollectionPage, ImportMode, ListOptions, Slot, Stats,
 };
 use mooligan_core::db;
 use mooligan_core::decklist::{Exported, ImportReport, Style};
-use mooligan_core::decks::{self, Deck, DeckList, DeckSummary, DeckUpdate};
+use mooligan_core::decks::price::{self, DeckPrice};
+use mooligan_core::decks::primer::{self, Primer};
+use mooligan_core::decks::tokens::{self, Token};
+use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckSummary, DeckUpdate};
 use mooligan_core::friends::{self, Owner, Snapshot};
 use mooligan_core::groups::{self, Added, Group, GroupSummary, ImportFrom, Kind, Memberships};
 use mooligan_core::legality::Issue;
-use mooligan_core::model::Board;
+use mooligan_core::model::{Board, Finish};
+use mooligan_core::settings;
 use mooligan_core::sync::Db;
 use rusqlite::Connection;
 
@@ -35,10 +40,16 @@ pub struct UserData {
 /// Everything the deck editor shows about one deck.
 pub struct DeckPage {
     pub list: DeckList,
+    /// The art behind the header.
+    pub banner: Option<Art>,
     /// Empty when the deck is legal or has no format.
     pub issues: Vec<Issue>,
     /// Copies owned per Oracle id (any printing).
     pub owned: HashMap<String, u32>,
+    pub price: DeckPrice,
+    /// `None` if the catalog doesn't know them.
+    pub tokens: Option<Vec<Token>>,
+    pub primer: Primer,
 }
 
 /// One page of the collection plus its totals.
@@ -129,6 +140,16 @@ impl UserData {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // Settings, see [`settings`].
+
+    pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        call!(self, |c| settings::get(c, name))
+    }
+
+    pub fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        call!(self, |c| settings::set(c, name, value))
+    }
+
     // Decks.
 
     pub fn list_decks(&self) -> Result<Vec<DeckSummary>> {
@@ -172,10 +193,18 @@ impl UserData {
             };
             let issues = decks::check_legality(c, id)?;
             let owned = decks::owned_counts(c, id)?;
+            let price = price::price(c, &list, &owned)?;
+            let tokens = tokens::tokens(c, id)?;
+            let primer = Primer::new(&list.deck.description);
+            let banner = decks::banner(c, &list)?;
             Ok::<_, decks::Error>(Some(DeckPage {
                 list,
+                banner,
                 issues,
                 owned,
+                price,
+                tokens,
+                primer,
             }))
         })
     }
@@ -184,49 +213,69 @@ impl UserData {
         call!(self, |c| decks::deck(c, id))
     }
 
-    pub fn add_to_deck(&self, deck: &str, board: Board, card_id: &str, delta: i32) -> Result<u32> {
-        call!(self, |c| decks::add_card(c, deck, board, card_id, delta))
+    pub fn add_to_deck(&self, deck: &str, slot: &decks::Slot, delta: i32) -> Result<u32> {
+        call!(self, |c| decks::add_card(c, deck, slot, delta))
     }
 
-    pub fn set_deck_quantity(
-        &self,
-        deck: &str,
-        board: Board,
-        card_id: &str,
-        quantity: u32,
-    ) -> Result<()> {
-        call!(self, |c| decks::set_quantity(
-            c, deck, board, card_id, quantity
-        ))
+    pub fn set_deck_quantity(&self, deck: &str, slot: &decks::Slot, quantity: u32) -> Result<()> {
+        call!(self, |c| decks::set_quantity(c, deck, slot, quantity))
     }
 
     pub fn move_card(
         &self,
         deck: &str,
-        card_id: &str,
-        from: Board,
+        slot: &decks::Slot,
         to: Board,
         quantity: u32,
     ) -> Result<()> {
-        call!(self, |c| decks::move_card(
-            c, deck, card_id, from, to, quantity
-        ))
+        call!(self, |c| decks::move_card(c, deck, slot, to, quantity))
     }
 
-    pub fn set_printing(
+    /// Turn `quantity` copies in a slot into another finish.
+    pub fn set_finish(
         &self,
         deck: &str,
-        board: Board,
-        card_id: &str,
-        new_card_id: &str,
+        slot: &decks::Slot,
+        finish: Finish,
+        quantity: u32,
     ) -> Result<()> {
-        call!(self, |c| decks::set_printing(
-            c,
-            deck,
-            board,
-            card_id,
-            new_card_id
-        ))
+        call!(self, |c| decks::set_finish(c, deck, slot, finish, quantity))
+    }
+
+    pub fn set_printing(&self, deck: &str, slot: &decks::Slot, new_card_id: &str) -> Result<()> {
+        call!(self, |c| decks::set_printing(c, deck, slot, new_card_id))
+    }
+
+    pub fn set_primer(&self, deck: &str, text: &str) -> Result<()> {
+        let update = DeckUpdate {
+            description: Some(text.to_string()),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, deck, &update).map(drop))
+    }
+
+    /// Use the art of `card_id` as the deck's banner, or the usual again.
+    pub fn set_deck_banner(&self, deck: &str, card_id: Option<String>) -> Result<()> {
+        let update = DeckUpdate {
+            banner_card_id: Some(card_id),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, deck, &update).map(drop))
+    }
+
+    /// Change what part of the banner shows, or go back to the usual.
+    pub fn set_banner_position(&self, deck: &str, position: Option<i64>) -> Result<()> {
+        let update = DeckUpdate {
+            banner_position: Some(position),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, deck, &update).map(drop))
+    }
+
+    /// The printing to show for a card named in the primer of a deck with
+    /// these cards; see [`primer::find_card`].
+    pub fn primer_card(&self, cards: &[DeckCard], name: &str) -> Result<Option<String>> {
+        call!(self, |c| primer::find_card(c, cards, name))
     }
 
     pub fn import_deck(
@@ -242,8 +291,9 @@ impl UserData {
         call!(self, |c| decks::replace_from_text(c, id, text))
     }
 
-    pub fn export_deck(&self, id: &str, style: Style) -> Result<Exported> {
-        call!(self, |c| decks::export_text(c, id, style))
+    /// `finishes`: with the foil and etched cards marked.
+    pub fn export_deck(&self, id: &str, style: Style, finishes: bool) -> Result<Exported> {
+        call!(self, |c| decks::export_text(c, id, style, finishes))
     }
 
     // Collection.
@@ -349,6 +399,18 @@ impl UserData {
 
     pub fn export_group(&self, id: &str, style: Style) -> Result<Exported> {
         call!(self, |c| groups::export_text(c, id, style))
+    }
+
+    // Card art, for the profile's pictures.
+
+    /// `None` if the catalog doesn't have it.
+    pub fn art(&self, card_id: &str) -> Result<Option<Art>> {
+        call!(self, |c| art::get(c, card_id))
+    }
+
+    /// Art to pick from, see [`art::find`].
+    pub fn find_art(&self, query: &str, deck: Option<&str>, limit: usize) -> Result<Vec<Art>> {
+        call!(self, |c| art::find(c, query, deck, limit))
     }
 
     // Friends (local copies of what the server last said).
