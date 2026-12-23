@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::{Popover, PopoverState};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
@@ -315,12 +315,10 @@ impl FilterBar {
             .find(|(m, ..)| *m == mode)
             .map_or("", |(_, l, _)| l);
         let this = cx.entity().downgrade();
-        let mode_button = Button::new("filter-color-mode")
+        let mode_button = ui::dropdown("filter-color-mode")
             .ghost()
-            .small()
             .label(label)
             .tooltip("How the colors have to match")
-            .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
                 for (m, _, label) in COLOR_MODES {
                     let this = this.clone();
@@ -440,7 +438,7 @@ impl FilterBar {
                     .child(ui::section_title("That are also", cx).pt_1())
                     .child(h_flex().child(legendary))
                     .child(ui::section_title("Subtype", cx).pt_1())
-                    .child(Input::new(&this.subtype).small().cleanable(true))
+                    .child(ui::text_box(&this.subtype).cleanable(true))
                     .into_any_element()
             },
         )
@@ -461,7 +459,7 @@ impl FilterBar {
                 v_flex()
                     .gap_2()
                     .child(ui::section_title("The card's text contains", cx))
-                    .child(Input::new(&this.text).small().cleanable(true))
+                    .child(ui::text_box(&this.text).cleanable(true))
                     .into_any_element()
             },
         )
@@ -716,7 +714,7 @@ impl FilterBar {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.set_filter).small().cleanable(true)),
+                            .child(ui::text_box(&self.set_filter).cleanable(true)),
                     )
                     .children(any),
             )
@@ -803,12 +801,10 @@ impl Render for FilterBar {
 
 /// The button of one filter, highlighted when it's in use.
 fn trigger(id: &'static str, label: String, active: bool, cx: &App) -> Button {
-    Button::new(SharedString::from(format!("{id}-button")))
+    ui::dropdown(SharedString::from(format!("{id}-button")))
         .outline()
-        .small()
         .when(active, |b| b.border_color(cx.theme().primary))
         .label(label)
-        .dropdown_caret(true)
 }
 
 /// A choice that can be switched on and off.

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, ScrollStrategy,
+    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollStrategy,
     StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div, img, px,
     uniform_list,
 };
@@ -101,27 +101,13 @@ impl CardGrid {
     fn render_card(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let card = self.cards[ix].clone();
         let width = self.card_width;
-        let height = width * CARD_ASPECT;
         let selected = self.selected.as_deref() == Some(card.id.as_str());
 
-        let image = card.image_normal.as_deref().map(|url| {
-            let key = ImageKey::new(&card.id, 0, ImageSize::Normal);
-            self.images.update(cx, |store, _| store.request(&key, url))
-        });
-        let picture = match image {
-            Some(ImageState::Ready(path)) => Some(
-                img(path)
-                    .image_cache(&self.decoded)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .rounded(width * 0.045),
-            ),
-            _ => None,
-        };
-
+        let mut picture = picture(&card, width, &self.images, &self.decoded, cx);
         let theme = cx.theme();
-        let border = if selected { theme.ring } else { theme.border };
+        if selected {
+            picture = picture.border_color(theme.ring);
+        }
         let open = card.clone();
         v_flex()
             .id(ElementId::Name(format!("card-{}", card.id).into()))
@@ -130,21 +116,7 @@ impl CardGrid {
             .gap_1()
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(GridEvent::Open(open.clone()))))
-            .child(
-                div()
-                    .relative()
-                    .w(width)
-                    .h(height)
-                    .rounded(width * 0.045)
-                    .border_1()
-                    .border_color(border)
-                    .bg(theme.muted)
-                    .overflow_hidden()
-                    .hover(|s| s.border_color(theme.ring))
-                    // Placeholder text sits underneath; the image covers it once loaded.
-                    .child(placeholder(&card, cx))
-                    .children(picture),
-            )
+            .child(picture)
             .child(
                 div()
                     .h(px(LABEL_HEIGHT))
@@ -159,6 +131,57 @@ impl CardGrid {
             )
             .into_any_element()
     }
+}
+
+/// A card's [`face`] that lights up under the pointer.
+pub fn picture(
+    card: &CardSummary,
+    width: Pixels,
+    images: &Entity<ImageStore>,
+    decoded: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> Div {
+    let ring = cx.theme().ring;
+    face(card, width, images, decoded, cx).hover(|s| s.border_color(ring))
+}
+
+/// A card's image, or what's known of the card until there is one.
+pub fn face(
+    card: &CardSummary,
+    width: Pixels,
+    images: &Entity<ImageStore>,
+    decoded: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> Div {
+    let image = card.image_normal.as_deref().map(|url| {
+        let key = ImageKey::new(&card.id, 0, ImageSize::Normal);
+        images.update(cx, |store, _| store.request(&key, url))
+    });
+    let radius = width * 0.045;
+    let image = match image {
+        Some(ImageState::Ready(path)) => Some(
+            img(path)
+                .image_cache(decoded)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .rounded(radius),
+        ),
+        _ => None,
+    };
+    let theme = cx.theme();
+    div()
+        .relative()
+        .w(width)
+        .h(width * CARD_ASPECT)
+        .rounded(radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .overflow_hidden()
+        // Placeholder text sits underneath; the image covers it once loaded.
+        .child(placeholder(card, cx))
+        .children(image)
 }
 
 fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {

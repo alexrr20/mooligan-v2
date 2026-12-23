@@ -4,8 +4,8 @@
 
 use crate::{
     BOARDS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES, GROUP_KINDS,
-    GroupCardChange, GroupChange, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME,
-    MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
+    GroupCardChange, GroupChange, MAX_BANNER_POSITION, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION,
+    MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
 };
 use std::collections::HashSet;
 
@@ -38,7 +38,7 @@ impl Batch {
         let deck_cards: HashSet<_> = c
             .deck_cards
             .iter()
-            .map(|d| (&d.deck_id, &d.board, &d.card_id))
+            .map(|d| (&d.deck_id, &d.board, &d.card_id, &d.finish))
             .collect();
         let collection: HashSet<_> = c
             .collection
@@ -76,6 +76,15 @@ impl DeckChange {
                 .as_ref()
                 .and_then(|f| f.as_deref())
                 .is_none_or(is_key)
+            && self
+                .banner_card_id
+                .as_ref()
+                .and_then(|id| id.as_deref())
+                .is_none_or(is_uuid)
+            && self
+                .banner_position
+                .flatten()
+                .is_none_or(|p| (0..=MAX_BANNER_POSITION).contains(&p))
     }
 }
 
@@ -85,6 +94,7 @@ impl DeckCardChange {
             && is_uuid(&self.card_id)
             && is_uuid(&self.oracle_id)
             && BOARDS.contains(&self.board.as_str())
+            && FINISHES.contains(&self.finish.as_str())
             && (0..=MAX_QUANTITY).contains(&self.quantity)
     }
 }

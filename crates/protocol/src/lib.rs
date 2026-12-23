@@ -91,7 +91,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Raised when old clients or servers can no longer understand new ones.
 ///
 /// - 2: groups. A server that ignored them would look like it had them.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// - 3: a deck slot has a finish, which is part of what identifies it.
+/// - 4: decks have banners. As with groups, ignoring them would lose them.
+/// - 5: likewise for what part of a banner shows.
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Request header with the client's [`PROTOCOL_VERSION`].
 pub const VERSION_HEADER: &str = "x-mooligan-protocol";
 
@@ -105,6 +108,8 @@ pub const MAX_PAGE_ROWS: usize = 5_000;
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// In characters.
 pub const MAX_DECK_NAME: usize = 500;
+/// See [`DeckChange::banner_position`].
+pub const MAX_BANNER_POSITION: i64 = 1000;
 /// In characters.
 pub const MAX_DECK_DESCRIPTION: usize = 20_000;
 /// In characters.
@@ -157,7 +162,7 @@ pub const MAX_BLOCKS: i64 = 10_000;
 
 /// `deck_cards.board` keys.
 pub const BOARDS: &[&str] = &["commander", "companion", "main", "side", "maybe"];
-/// `collection_cards.finish` keys.
+/// `finish` keys, of collection entries, group entries and deck slots.
 pub const FINISHES: &[&str] = &["nonfoil", "foil", "etched"];
 /// `collection_cards.condition` keys.
 pub const CONDITIONS: &[&str] = &["nm", "lp", "mp", "hp", "dmg"];
@@ -345,6 +350,23 @@ pub struct DeckChange {
     pub format: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The printing whose art was picked for the deck. `Some(None)` (JSON
+    /// `null`) clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub banner_card_id: Option<Option<String>>,
+    /// What part of that art shows, 0 (its top) to [`MAX_BANNER_POSITION`]
+    /// (its bottom). `Some(None)` (JSON `null`) goes back to the usual. Sent
+    /// whenever the banner is, and the banner with it: it's for that art only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub banner_position: Option<Option<i64>>,
     #[serde(default)]
     pub deleted: bool,
     /// Unix ms, by the client's clock. Only used for a new deck.
@@ -352,8 +374,14 @@ pub struct DeckChange {
 }
 
 /// Tells an absent field (`None`, from `default`) from `null`.
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(d).map(Some)
+}
+
+fn nonfoil() -> String {
+    FINISHES[0].to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +389,9 @@ pub struct DeckCardChange {
     pub deck_id: String,
     pub board: String,
     pub card_id: String,
+    /// Absent in a batch that was waiting to be sent when finishes came.
+    #[serde(default = "nonfoil")]
+    pub finish: String,
     pub oracle_id: String,
     /// The new quantity; 0 removes the card.
     pub quantity: i64,
@@ -439,6 +470,8 @@ pub struct DeckRow {
     pub name: String,
     pub format: Option<String>,
     pub description: String,
+    pub banner_card_id: Option<String>,
+    pub banner_position: Option<i64>,
     pub deleted: bool,
     /// Unix ms.
     pub created_at: i64,
@@ -451,6 +484,7 @@ pub struct DeckCardRow {
     pub deck_id: String,
     pub board: String,
     pub card_id: String,
+    pub finish: String,
     pub oracle_id: String,
     pub quantity: i64,
     /// Unix ms, by the server's clock.
@@ -517,6 +551,13 @@ pub struct Profile {
     /// `None` until chosen. Once chosen it can be changed, not removed.
     pub username: Option<String>,
     pub collection_visibility: Visibility,
+    /// The printing whose art is the avatar, `None` without one (or from a
+    /// server too old to keep it). Only the account itself sees the pictures.
+    #[serde(default)]
+    pub avatar_card_id: Option<String>,
+    /// Likewise for the banner.
+    #[serde(default)]
+    pub banner_card_id: Option<String>,
 }
 
 /// Absent fields are unchanged.
@@ -527,6 +568,20 @@ pub struct ProfileUpdate {
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_visibility: Option<Visibility>,
+    /// `Some(None)` (JSON `null`) removes it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub avatar_card_id: Option<Option<String>>,
+    /// Likewise.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub banner_card_id: Option<Option<String>>,
 }
 
 /// Everything about the account's friends, as of now. Lists are sorted by
@@ -675,6 +730,8 @@ mod tests {
             name: None,
             format: Some(None),
             description: None,
+            banner_card_id: Some(None),
+            banner_position: Some(None),
             deleted: false,
             created_at: 0,
         };

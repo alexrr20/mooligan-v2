@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
@@ -590,12 +590,10 @@ impl CollectionView {
         let in_group = group.is_some();
         let editable = self.editable();
         let this = cx.entity().downgrade();
-        let export = Button::new("collection-export")
+        let export = ui::dropdown("collection-export")
             .outline()
-            .small()
             .icon(IconName::Copy)
             .label("Export")
-            .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let item = |label: &'static str, style: Style| {
                     let this = this.clone();
@@ -845,13 +843,11 @@ impl CollectionView {
             .collect();
         let this = cx.entity().downgrade();
         Some(
-            Button::new("collection-add-all")
+            ui::dropdown("collection-add-all")
                 .outline()
-                .small()
                 .icon(IconName::Folder)
                 .label(format!("Add all {}", ui::count(total as u64)))
                 .tooltip("Add everything listed, on all pages, to a group")
-                .dropdown_caret(true)
                 .dropdown_menu(move |menu, _, _| {
                     let new_group = {
                         let this = this.clone();
@@ -889,11 +885,9 @@ impl CollectionView {
             .find(|(s, _)| *s == sort)
             .map_or("Name", |(_, l)| l);
         let this = cx.entity().downgrade();
-        let sort_button = Button::new(self.element_id("sort"))
+        let sort_button = ui::dropdown(self.element_id("sort"))
             .outline()
-            .small()
             .label(format!("Sort: {sort_label}"))
-            .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
                 for (s, label) in SORTS {
                     let this = this.clone();
@@ -936,7 +930,7 @@ impl CollectionView {
                     .flex_1()
                     .min_w(px(140.))
                     .max_w(px(520.))
-                    .child(Input::new(&self.filter).small().cleanable(true)),
+                    .child(ui::text_box(&self.filter).cleanable(true)),
             )
             .child(sort_button)
             .children(add_all)

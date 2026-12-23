@@ -30,7 +30,7 @@ use gpui_kit::{
 };
 use mooligan_core::cards::{CardDetail, CardFace};
 use mooligan_core::collection::{CollectionEntry, Slot};
-use mooligan_core::decks::DeckSummary;
+use mooligan_core::decks::{self, DeckCard, DeckSummary};
 use mooligan_core::friends::Owner;
 use mooligan_core::groups::{GroupSummary, Kind};
 use mooligan_core::model::format::{self, Status};
@@ -74,9 +74,7 @@ enum State {
 #[derive(Clone, PartialEq)]
 pub struct DeckSlot {
     pub deck_id: String,
-    pub board: Board,
-    /// The slot's printing.
-    pub card_id: String,
+    pub slot: decks::Slot,
 }
 
 /// The user's data about the shown card.
@@ -91,8 +89,8 @@ struct Owned {
     /// Where copies of the shown printing are: the group, and the pile's
     /// copies there.
     in_groups: Vec<(GroupSummary, Slot, u32)>,
-    /// Name of the context deck and copies in the context slot.
-    slot: Option<(String, u32)>,
+    /// Name of the context deck and what's in the context slot.
+    slot: Option<(String, Option<DeckCard>)>,
 }
 
 pub struct CardDetailView {
@@ -322,6 +320,7 @@ impl CardDetailView {
             .unwrap_or_else(|| page.card.id.clone());
         let card_id = page.card.id.clone();
         let slot = self.slot.clone();
+        let asked = slot.clone();
         self.owned_load = Some(run(
             cx,
             move || -> Result<Owned, String> {
@@ -339,14 +338,21 @@ impl CardDetailView {
                     in_groups.extend(piles);
                 }
                 let slot = match slot {
-                    Some(s) => user.deck(&s.deck_id)?.map(|list| {
-                        let n = list
-                            .cards
-                            .iter()
-                            .filter(|c| c.board == s.board && c.card_id == s.card_id)
-                            .map(|c| c.quantity)
-                            .sum();
-                        (list.deck.name, n)
+                    Some(DeckSlot { deck_id, slot }) => user.deck(&deck_id)?.map(|list| {
+                        let mut printing = (list.cards.into_iter())
+                            .filter(|c| c.board == slot.board && c.card_id == slot.card_id)
+                            .collect::<Vec<_>>();
+                        let ix = (printing.iter())
+                            .position(|c| Some(c.finish) == slot.finish)
+                            // Of another printing, which may not be made in
+                            // the finish the last one had.
+                            .or_else(|| {
+                                (printing.iter()).position(|c| {
+                                    slot.finish.is_none_or(|f| !c.finishes.contains(&f))
+                                })
+                            });
+                        let card = ix.map(|ix| printing.swap_remove(ix));
+                        (list.deck.name, card)
                     }),
                     None => None,
                 };
@@ -359,9 +365,19 @@ impl CardDetailView {
                     slot,
                 })
             },
-            |this, result, cx| {
+            move |this, result, cx| {
                 match result {
-                    Ok(owned) => this.owned = Some(owned),
+                    Ok(owned) => {
+                        // Not if it was changed meanwhile, to another finish.
+                        if this.slot == asked
+                            && let (Some(context), Some((_, Some(card)))) =
+                                (&mut this.slot, &owned.slot)
+                            && context.slot.card_id == card.card_id
+                        {
+                            context.slot = card.slot();
+                        }
+                        this.owned = Some(owned);
+                    }
                     Err(e) => {
                         eprintln!("card detail: can't load user data: {e}");
                         this.owned = None;
@@ -436,14 +452,17 @@ impl CardDetailView {
 
     fn add_to_deck(&mut self, deck: &DeckSummary, window: &mut Window, cx: &mut Context<Self>) {
         let (deck_id, name) = (deck.deck.id.clone(), deck.deck.name.clone());
-        let card_id = self.card_id.clone();
         let board = self.add_board;
+        let slot = decks::Slot {
+            finish: self.foil.then_some(Finish::Foil),
+            ..decks::Slot::new(board, self.card_id.clone())
+        };
         let card_name = match &self.state {
             State::Loaded(page) => page.card.name.clone(),
             _ => String::new(),
         };
         self.deck_write(window, cx, move |user| {
-            user.add_to_deck(&deck_id, board, &card_id, 1)?;
+            user.add_to_deck(&deck_id, &slot, 1)?;
             Ok(format!(
                 "Added {card_name} to {name} ({})",
                 board.display_name().to_lowercase()
@@ -540,7 +559,27 @@ impl CardDetailView {
             return;
         };
         self.deck_write(window, cx, move |user| {
-            user.add_to_deck(&slot.deck_id, slot.board, &slot.card_id, delta)?;
+            user.add_to_deck(&slot.deck_id, &slot.slot, delta)?;
+            Ok(String::new())
+        });
+    }
+
+    /// Turn the copies in the context slot into another finish.
+    fn change_finish(
+        &mut self,
+        finish: Finish,
+        copies: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.slot.clone() else {
+            return;
+        };
+        if let Some(s) = &mut self.slot {
+            s.slot.finish = Some(finish);
+        }
+        self.deck_write(window, cx, move |user| {
+            user.set_finish(&slot.deck_id, &slot.slot, finish, copies)?;
             Ok(String::new())
         });
     }
@@ -552,10 +591,10 @@ impl CardDetailView {
         };
         let new_id = self.card_id.clone();
         if let Some(s) = &mut self.slot {
-            s.card_id = new_id.clone();
+            s.slot.card_id = new_id.clone();
         }
         self.deck_write(window, cx, move |user| {
-            user.set_printing(&slot.deck_id, slot.board, &slot.card_id, &new_id)?;
+            user.set_printing(&slot.deck_id, &slot.slot, &new_id)?;
             Ok("Printing changed".to_string())
         });
         cx.notify();
@@ -662,12 +701,10 @@ impl CardDetailView {
             .gap_2()
             .items_center()
             .child(
-                Button::new("add-to-deck")
-                    .small()
+                ui::dropdown("add-to-deck")
                     .outline()
                     .icon(IconName::Plus)
                     .label("Add to deck…")
-                    .dropdown_caret(true)
                     .disabled(decks.is_empty())
                     .dropdown_menu(move |mut menu, _, _| {
                         menu = menu.scrollable(true).max_h(px(360.));
@@ -709,8 +746,19 @@ impl CardDetailView {
             self.slot
                 .as_ref()
                 .zip(owned.and_then(|o| o.slot.clone()))
-                .map(|(slot, (deck_name, quantity))| {
+                .map(|(DeckSlot { slot, .. }, (deck_name, in_deck))| {
                     let other_printing = slot.card_id != card.id;
+                    let quantity = in_deck.as_ref().map_or(0, |c| c.quantity);
+                    let mut place = slot.board.display_name().to_string();
+                    if let Some(finish) = slot.finish.filter(|f| *f != Finish::Nonfoil) {
+                        place = format!("{place} · {}", finish.display_name());
+                    }
+                    // A click goes to the next finish there is.
+                    let finish = in_deck.as_ref().and_then(|c| {
+                        let at = c.finishes.iter().position(|f| *f == c.finish)?;
+                        let next = *c.finishes.get(at + 1).or(c.finishes.first())?;
+                        (next != c.finish).then_some(next)
+                    });
                     v_flex()
                         .gap_2()
                         .pt_2()
@@ -725,19 +773,27 @@ impl CardDetailView {
                                         .flex_1()
                                         .min_w_0()
                                         .child(
-                                            div()
+                                            Label::new(format!("In {deck_name}: {quantity}"))
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .truncate()
-                                                .child(format!("In {deck_name}: {quantity}")),
+                                                .truncate(),
                                         )
                                         .child(
-                                            div()
+                                            Label::new(place)
                                                 .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(slot.board.display_name()),
+                                                .text_color(theme.muted_foreground),
                                         ),
                                 )
+                                .children(finish.map(|finish| {
+                                    let name = finish.display_name().to_lowercase();
+                                    Button::new("slot-finish")
+                                        .small()
+                                        .outline()
+                                        .label(format!("Make {name}"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.change_finish(finish, quantity, window, cx)
+                                        }))
+                                }))
                                 .child(
                                     Button::new("slot-remove")
                                         .icon(IconName::Minus)
@@ -845,12 +901,10 @@ impl CardDetailView {
         };
         let owns_it = self.owned_pile().is_some();
         let this = cx.entity().downgrade();
-        let add = Button::new("add-to-group")
-            .small()
+        let add = ui::dropdown("add-to-group")
             .outline()
             .icon(IconName::Plus)
             .label("Add to group…")
-            .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let new_group = {
                     let this = this.clone();

@@ -315,7 +315,7 @@ fn update_deck_fields() {
 fn delete_deck_is_soft() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
     delete_deck(&conn, &d.id).unwrap();
 
     assert_eq!(deck(&conn, &d.id).unwrap(), None);
@@ -337,10 +337,21 @@ fn delete_deck_is_soft() {
 
     for result in [
         delete_deck(&conn, &d.id).map(|_| ()),
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", 1).map(|_| ()),
-        set_quantity(&conn, &d.id, Board::Main, "bolt-m10", 1),
-        move_card(&conn, &d.id, "bolt-m10", Board::Main, Board::Sideboard, 1),
-        set_printing(&conn, &d.id, Board::Main, "bolt-m10", "bolt-2xm"),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1).map(|_| ()),
+        set_quantity(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1),
+        move_card(
+            &conn,
+            &d.id,
+            &Slot::new(Board::Main, "bolt-m10"),
+            Board::Sideboard,
+            1,
+        ),
+        set_printing(
+            &conn,
+            &d.id,
+            &Slot::new(Board::Main, "bolt-m10"),
+            "bolt-2xm",
+        ),
         duplicate_deck(&conn, &d.id, "Copy").map(|_| ()),
         update_deck(&conn, &d.id, &DeckUpdate::default()).map(|_| ()),
         check_legality(&conn, &d.id).map(|_| ()),
@@ -359,20 +370,24 @@ fn duplicate_copies_live_cards() {
         &d.id,
         &DeckUpdate {
             description: Some("desc".into()),
+            banner_card_id: Some(Some("cs".into())),
+            banner_position: Some(Some(400)),
             ..Default::default()
         },
     )
     .unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
-    add_card(&conn, &d.id, Board::Sideboard, "cs", 2).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", 1).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", -1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Sideboard, "cs"), 2).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), -1).unwrap();
 
     let copy = duplicate_deck(&conn, &d.id, "Burn v2").unwrap();
     assert_ne!(copy.id, d.id);
     assert_eq!(copy.name, "Burn v2");
     assert_eq!(copy.format.as_deref(), Some("modern"));
     assert_eq!(copy.description, "desc");
+    assert_eq!(copy.banner_card_id.as_deref(), Some("cs"));
+    assert_eq!(copy.banner_position, Some(400));
     assert_eq!(slots(&conn, &copy.id), slots(&conn, &d.id));
     // Only live slots, with fresh row ids.
     assert_eq!(raw_rows(&conn, &copy.id).len(), 2);
@@ -388,7 +403,7 @@ fn duplicate_copies_live_cards() {
     assert!(ids(&copy.id).iter().all(|i| !ids(&d.id).contains(i)));
 
     // Independent afterwards.
-    add_card(&conn, &copy.id, Board::Main, "bolt-m10", -4).unwrap();
+    add_card(&conn, &copy.id, &Slot::new(Board::Main, "bolt-m10"), -4).unwrap();
     assert_eq!(deck(&conn, &d.id).unwrap().unwrap().count(Board::Main), 4);
 }
 
@@ -400,22 +415,22 @@ fn add_card_adds_removes_and_revives() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
     assert_eq!(
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", 3).unwrap(),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 3).unwrap(),
         3
     );
     assert_eq!(
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", 1).unwrap(),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1).unwrap(),
         4
     );
     assert_eq!(
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", -1).unwrap(),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), -1).unwrap(),
         3
     );
     let row_id = deck(&conn, &d.id).unwrap().unwrap().cards[0].id.clone();
 
     // Never below zero; zero soft-deletes.
     assert_eq!(
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", -10).unwrap(),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), -10).unwrap(),
         0
     );
     assert!(slots(&conn, &d.id).is_empty());
@@ -425,13 +440,13 @@ fn add_card_adds_removes_and_revives() {
     );
     // Removing from an empty slot is a no-op.
     assert_eq!(
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", -1).unwrap(),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), -1).unwrap(),
         0
     );
 
     // Re-adding revives the same row.
     assert_eq!(
-        add_card(&conn, &d.id, Board::Main, "bolt-m10", 2).unwrap(),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 2).unwrap(),
         2
     );
     let list = deck(&conn, &d.id).unwrap().unwrap();
@@ -440,7 +455,7 @@ fn add_card_adds_removes_and_revives() {
     assert_eq!(raw_rows(&conn, &d.id).len(), 1);
 
     // Same printing on another board is another slot.
-    add_card(&conn, &d.id, Board::Sideboard, "bolt-m10", 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Sideboard, "bolt-m10"), 1).unwrap();
     assert_eq!(
         slots(&conn, &d.id),
         [
@@ -455,15 +470,15 @@ fn add_card_validates() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
     assert!(matches!(
-        add_card(&conn, &d.id, Board::Main, "nope", 1),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "nope"), 1),
         Err(Error::UnknownCard(id)) if id == "nope"
     ));
     assert!(matches!(
-        set_quantity(&conn, &d.id, Board::Main, "nope", 1),
+        set_quantity(&conn, &d.id, &Slot::new(Board::Main, "nope"), 1),
         Err(Error::UnknownCard(_))
     ));
     assert!(matches!(
-        add_card(&conn, "nope", Board::Main, "bolt-m10", 1),
+        add_card(&conn, "nope", &Slot::new(Board::Main, "bolt-m10"), 1),
         Err(Error::NotFound(_))
     ));
     assert!(raw_rows(&conn, &d.id).is_empty());
@@ -473,8 +488,8 @@ fn add_card_validates() {
 fn stores_oracle_id_or_card_id() {
     let conn = catalog();
     let d = create_deck(&conn, "X", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-2xm", 1).unwrap();
-    add_card(&conn, &d.id, Board::Main, "nooracle", 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-2xm"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "nooracle"), 1).unwrap();
     let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
     let oracle = |id: &str| {
         cards
@@ -502,19 +517,32 @@ fn card_changes_bump_the_deck() {
         }
         last = now;
     };
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
     check("add", true);
-    set_quantity(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
     check("same quantity", false);
-    set_quantity(&conn, &d.id, Board::Main, "bolt-m10", 3).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 3).unwrap();
     check("set", true);
-    move_card(&conn, &d.id, "bolt-m10", Board::Main, Board::Sideboard, 1).unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        Board::Sideboard,
+        1,
+    )
+    .unwrap();
     check("move", true);
-    set_printing(&conn, &d.id, Board::Main, "bolt-m10", "bolt-2xm").unwrap();
+    set_printing(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        "bolt-2xm",
+    )
+    .unwrap();
     check("set printing", true);
-    set_quantity(&conn, &d.id, Board::Main, "bolt-2xm", 0).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "bolt-2xm"), 0).unwrap();
     check("remove", true);
-    set_quantity(&conn, &d.id, Board::Main, "bolt-2xm", 0).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "bolt-2xm"), 0).unwrap();
     check("remove again", false);
 }
 
@@ -522,7 +550,7 @@ fn card_changes_bump_the_deck() {
 fn slot_rows_carry_timestamps() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1).unwrap();
     let read = || -> (i64, i64) {
         conn.query_row(
             "SELECT created_at, updated_at FROM deck_cards WHERE deck_id = ?1",
@@ -534,7 +562,7 @@ fn slot_rows_carry_timestamps() {
     let (created, updated) = read();
     assert_eq!(created, updated);
     assert!(created >= d.created_at);
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1).unwrap();
     let (created2, updated2) = read();
     assert_eq!(created2, created);
     assert!(updated2 > updated, "updated_at strictly grows");
@@ -544,13 +572,13 @@ fn slot_rows_carry_timestamps() {
 fn set_quantity_sets_and_deletes() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    set_quantity(&conn, &d.id, Board::Main, "guide", 3).unwrap();
-    set_quantity(&conn, &d.id, Board::Main, "guide", 1).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "guide"), 3).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "guide"), 1).unwrap();
     assert_eq!(slots(&conn, &d.id), [slot(Board::Main, "guide", 1)]);
-    set_quantity(&conn, &d.id, Board::Main, "guide", 0).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "guide"), 0).unwrap();
     assert!(slots(&conn, &d.id).is_empty());
-    set_quantity(&conn, &d.id, Board::Main, "guide", 0).unwrap();
-    set_quantity(&conn, &d.id, Board::Main, "guide", 2).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "guide"), 0).unwrap();
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "guide"), 2).unwrap();
     assert_eq!(slots(&conn, &d.id), [slot(Board::Main, "guide", 2)]);
     assert_eq!(raw_rows(&conn, &d.id).len(), 1);
 }
@@ -559,8 +587,15 @@ fn set_quantity_sets_and_deletes() {
 fn move_card_between_boards() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
-    move_card(&conn, &d.id, "bolt-m10", Board::Main, Board::Sideboard, 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        Board::Sideboard,
+        1,
+    )
+    .unwrap();
     assert_eq!(
         slots(&conn, &d.id),
         [
@@ -569,10 +604,24 @@ fn move_card_between_boards() {
         ]
     );
     // Merges into the target; moves at most what's there.
-    move_card(&conn, &d.id, "bolt-m10", Board::Main, Board::Sideboard, 10).unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        Board::Sideboard,
+        10,
+    )
+    .unwrap();
     assert_eq!(slots(&conn, &d.id), [slot(Board::Sideboard, "bolt-m10", 4)]);
     // Back, reviving the main slot's row.
-    move_card(&conn, &d.id, "bolt-m10", Board::Sideboard, Board::Main, 2).unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Sideboard, "bolt-m10"),
+        Board::Main,
+        2,
+    )
+    .unwrap();
     assert_eq!(
         slots(&conn, &d.id),
         [
@@ -584,10 +633,38 @@ fn move_card_between_boards() {
 
     // No-ops.
     let before = slots(&conn, &d.id);
-    move_card(&conn, &d.id, "bolt-m10", Board::Main, Board::Main, 1).unwrap();
-    move_card(&conn, &d.id, "bolt-m10", Board::Main, Board::Maybe, 0).unwrap();
-    move_card(&conn, &d.id, "guide", Board::Main, Board::Maybe, 1).unwrap();
-    move_card(&conn, &d.id, "nope", Board::Main, Board::Maybe, 1).unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        Board::Main,
+        1,
+    )
+    .unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        Board::Maybe,
+        0,
+    )
+    .unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "guide"),
+        Board::Maybe,
+        1,
+    )
+    .unwrap();
+    move_card(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "nope"),
+        Board::Maybe,
+        1,
+    )
+    .unwrap();
     assert_eq!(slots(&conn, &d.id), before);
 }
 
@@ -595,17 +672,35 @@ fn move_card_between_boards() {
 fn set_printing_swaps_and_merges() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 3).unwrap();
-    set_printing(&conn, &d.id, Board::Main, "bolt-m10", "bolt-2xm").unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 3).unwrap();
+    set_printing(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        "bolt-2xm",
+    )
+    .unwrap();
     assert_eq!(slots(&conn, &d.id), [slot(Board::Main, "bolt-2xm", 3)]);
 
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 1).unwrap();
-    set_printing(&conn, &d.id, Board::Main, "bolt-m10", "bolt-2xm").unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1).unwrap();
+    set_printing(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        "bolt-2xm",
+    )
+    .unwrap();
     assert_eq!(slots(&conn, &d.id), [slot(Board::Main, "bolt-2xm", 4)]);
 
     // Only that board.
-    add_card(&conn, &d.id, Board::Sideboard, "bolt-2xm", 1).unwrap();
-    set_printing(&conn, &d.id, Board::Sideboard, "bolt-2xm", "bolt-m10").unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Sideboard, "bolt-2xm"), 1).unwrap();
+    set_printing(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Sideboard, "bolt-2xm"),
+        "bolt-m10",
+    )
+    .unwrap();
     assert_eq!(
         slots(&conn, &d.id),
         [
@@ -619,18 +714,30 @@ fn set_printing_swaps_and_merges() {
 fn set_printing_validates() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 3).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 3).unwrap();
     assert!(matches!(
-        set_printing(&conn, &d.id, Board::Main, "bolt-m10", "cs"),
+        set_printing(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), "cs"),
         Err(Error::DifferentCard(id)) if id == "cs"
     ));
     assert!(matches!(
-        set_printing(&conn, &d.id, Board::Main, "bolt-m10", "nope"),
+        set_printing(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), "nope"),
         Err(Error::UnknownCard(id)) if id == "nope"
     ));
     // Empty slot or same printing: nothing to do.
-    set_printing(&conn, &d.id, Board::Sideboard, "bolt-m10", "bolt-2xm").unwrap();
-    set_printing(&conn, &d.id, Board::Main, "bolt-m10", "bolt-m10").unwrap();
+    set_printing(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Sideboard, "bolt-m10"),
+        "bolt-2xm",
+    )
+    .unwrap();
+    set_printing(
+        &conn,
+        &d.id,
+        &Slot::new(Board::Main, "bolt-m10"),
+        "bolt-m10",
+    )
+    .unwrap();
     assert_eq!(slots(&conn, &d.id), [slot(Board::Main, "bolt-m10", 3)]);
     assert_eq!(raw_rows(&conn, &d.id).len(), 1);
 }
@@ -642,12 +749,12 @@ fn set_printing_validates() {
 fn deck_orders_by_board_then_name_with_card_data() {
     let conn = catalog();
     let d = create_deck(&conn, "Krenko", Some("commander")).unwrap();
-    add_card(&conn, &d.id, Board::Maybe, "elf", 1).unwrap();
-    add_card(&conn, &d.id, Board::Sideboard, "cs", 1).unwrap();
-    add_card(&conn, &d.id, Board::Main, "mountain", 30).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 1).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", 1).unwrap();
-    add_card(&conn, &d.id, Board::Commander, "krenko", 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Maybe, "elf"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Sideboard, "cs"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "mountain"), 30).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Commander, "krenko"), 1).unwrap();
     let list = deck(&conn, &d.id).unwrap().unwrap();
     let order: Vec<(Board, &str)> = list
         .cards
@@ -710,12 +817,15 @@ fn deck_falls_back_to_default_printing() {
     assert_eq!((gone.cmc, gone.colors, gone.color_identity), (0.0, 0, 0));
 
     // Copies of a missing printing can still be changed and removed.
-    assert_eq!(add_card(&conn, &d.id, Board::Main, "gone", 1).unwrap(), 3);
-    set_quantity(&conn, &d.id, Board::Main, "gone", 0).unwrap();
+    assert_eq!(
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "gone"), 1).unwrap(),
+        3
+    );
+    set_quantity(&conn, &d.id, &Slot::new(Board::Main, "gone"), 0).unwrap();
     assert_eq!(deck(&conn, &d.id).unwrap().unwrap().cards.len(), 1);
     // But not re-added once removed.
     assert!(matches!(
-        add_card(&conn, &d.id, Board::Main, "gone", 1),
+        add_card(&conn, &d.id, &Slot::new(Board::Main, "gone"), 1),
         Err(Error::UnknownCard(_))
     ));
 }
@@ -724,7 +834,7 @@ fn deck_falls_back_to_default_printing() {
 fn deck_skips_unknown_boards() {
     let conn = catalog();
     let d = create_deck(&conn, "X", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), 1).unwrap();
     conn.execute(
         "INSERT INTO deck_cards (id, deck_id, board, card_id, oracle_id, quantity,
                                  created_at, updated_at)
@@ -741,21 +851,21 @@ fn deck_skips_unknown_boards() {
 fn list_decks_summaries() {
     let conn = catalog();
     let krenko = create_deck(&conn, "Krenko", Some("commander")).unwrap();
-    add_card(&conn, &krenko.id, Board::Commander, "krenko", 1).unwrap();
-    add_card(&conn, &krenko.id, Board::Main, "guide", 1).unwrap();
-    add_card(&conn, &krenko.id, Board::Main, "mountain", 30).unwrap();
-    add_card(&conn, &krenko.id, Board::Companion, "elf", 1).unwrap();
-    add_card(&conn, &krenko.id, Board::Maybe, "cs", 1).unwrap();
+    add_card(&conn, &krenko.id, &Slot::new(Board::Commander, "krenko"), 1).unwrap();
+    add_card(&conn, &krenko.id, &Slot::new(Board::Main, "guide"), 1).unwrap();
+    add_card(&conn, &krenko.id, &Slot::new(Board::Main, "mountain"), 30).unwrap();
+    add_card(&conn, &krenko.id, &Slot::new(Board::Companion, "elf"), 1).unwrap();
+    add_card(&conn, &krenko.id, &Slot::new(Board::Maybe, "cs"), 1).unwrap();
     // Writes within one millisecond get strictly increasing (so slightly
     // future) timestamps; space the decks out so wall-clock order shows.
     let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
     pause();
 
     let burn = create_deck(&conn, "Burn", Some("modern")).unwrap();
-    add_card(&conn, &burn.id, Board::Main, "mountain", 20).unwrap();
-    add_card(&conn, &burn.id, Board::Main, "guide", 2).unwrap();
-    add_card(&conn, &burn.id, Board::Main, "bolt-m10", 4).unwrap();
-    add_card(&conn, &burn.id, Board::Sideboard, "cs", 3).unwrap();
+    add_card(&conn, &burn.id, &Slot::new(Board::Main, "mountain"), 20).unwrap();
+    add_card(&conn, &burn.id, &Slot::new(Board::Main, "guide"), 2).unwrap();
+    add_card(&conn, &burn.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
+    add_card(&conn, &burn.id, &Slot::new(Board::Sideboard, "cs"), 3).unwrap();
     pause();
 
     let empty = create_deck(&conn, "Empty", None).unwrap();
@@ -801,7 +911,7 @@ fn list_decks_summaries() {
 
     // Editing a deck moves it to the top.
     pause();
-    add_card(&conn, &krenko.id, Board::Main, "bolt-m10", 1).unwrap();
+    add_card(&conn, &krenko.id, &Slot::new(Board::Main, "bolt-m10"), 1).unwrap();
     assert_eq!(list_decks(&conn).unwrap()[0].deck.id, krenko.id);
 }
 
@@ -809,8 +919,8 @@ fn list_decks_summaries() {
 fn cover_ties_break_by_name() {
     let conn = catalog();
     let d = create_deck(&conn, "X", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", 2).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 2).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), 2).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 2).unwrap();
     assert_eq!(
         list_decks(&conn).unwrap()[0].cover_image.as_deref(),
         Some("guide/art"),
@@ -818,8 +928,83 @@ fn cover_ties_break_by_name() {
     );
     // Only lands: no cover.
     let lands = create_deck(&conn, "Lands", None).unwrap();
-    add_card(&conn, &lands.id, Board::Main, "mountain", 20).unwrap();
+    add_card(&conn, &lands.id, &Slot::new(Board::Main, "mountain"), 20).unwrap();
     assert_eq!(list_decks(&conn).unwrap()[0].cover_image, None);
+}
+
+#[test]
+fn a_banner_is_the_pick_or_the_usual() {
+    let conn = catalog();
+    let id = create_deck(&conn, "X", None).unwrap().id;
+    let banner = || {
+        let list = deck(&conn, &id).unwrap().unwrap();
+        let art = banner(&conn, &list).unwrap();
+        // The deck's tile shows the same.
+        assert_eq!(
+            list_decks(&conn).unwrap()[0].cover_image,
+            art.as_ref().map(|art| art.url.clone())
+        );
+        art.map(|art| art.card_id)
+    };
+    let pick = |card: Option<&str>| {
+        let update = DeckUpdate {
+            banner_card_id: Some(card.map(str::to_string)),
+            ..Default::default()
+        };
+        update_deck(&conn, &id, &update).unwrap();
+    };
+    let add = |board, card: &str, copies| {
+        add_card(&conn, &id, &Slot::new(board, card), copies).unwrap();
+    };
+    assert_eq!(banner(), None);
+    add(Board::Main, "mountain", 20);
+    assert_eq!(banner(), None, "a land says little");
+    add(Board::Main, "bolt-m10", 2);
+    add(Board::Main, "guide", 2);
+    assert_eq!(banner().as_deref(), Some("guide"));
+    add(Board::Main, "bolt-m10", 1);
+    assert_eq!(banner().as_deref(), Some("bolt-m10"));
+    // Copies count together whatever their finish and printing.
+    add(Board::Main, "guide", 2);
+    assert_eq!(banner().as_deref(), Some("guide"));
+    add_card(&conn, &id, &foil(Board::Main, "bolt-m10"), 1).unwrap();
+    add(Board::Main, "bolt-2xm", 3);
+    assert_eq!(banner().as_deref(), Some("bolt-m10"));
+    add(Board::Commander, "krenko", 1);
+    assert_eq!(banner().as_deref(), Some("krenko"));
+
+    // Any card will do, in the deck or not.
+    pick(Some("cs"));
+    assert_eq!(banner().as_deref(), Some("cs"));
+    pick(Some("gone"));
+    assert_eq!(banner().as_deref(), Some("krenko"));
+    pick(None);
+    assert_eq!(banner().as_deref(), Some("krenko"));
+}
+
+#[test]
+fn a_banner_position_is_for_its_art() {
+    let conn = catalog();
+    let id = create_deck(&conn, "X", None).unwrap().id;
+    let update = |card: Option<Option<&str>>, position| {
+        let update = DeckUpdate {
+            banner_card_id: card.map(|c| c.map(str::to_string)),
+            banner_position: position,
+            ..Default::default()
+        };
+        update_deck(&conn, &id, &update).unwrap();
+        deck(&conn, &id).unwrap().unwrap().deck.banner_position
+    };
+    assert_eq!(update(None, None), None);
+    assert_eq!(update(None, Some(Some(300))), Some(300));
+    assert_eq!(update(None, None), Some(300));
+    assert_eq!(update(None, Some(Some(-5))), Some(0));
+    assert_eq!(update(None, Some(Some(5000))), Some(MAX_BANNER_POSITION));
+    assert_eq!(update(Some(Some("cs")), None), None, "other art");
+    assert_eq!(update(None, Some(Some(300))), Some(300));
+    assert_eq!(update(Some(Some("cs")), None), Some(300), "the same art");
+    assert_eq!(update(Some(None), Some(Some(20))), Some(20));
+    assert_eq!(update(None, Some(None)), None);
 }
 
 #[test]
@@ -833,12 +1018,231 @@ fn is_land_reads_the_front_face() {
     assert!(!is_land(None));
 }
 
+/// `(board, card_id, finish, quantity)` of a deck, in deck order.
+fn finishes_of(conn: &Connection, id: &str) -> Vec<(Board, String, Finish, u32)> {
+    let list = deck(conn, id).unwrap().unwrap();
+    (list.cards.into_iter())
+        .map(|c| (c.board, c.card_id, c.finish, c.quantity))
+        .collect()
+}
+
+#[test]
+fn a_deck_has_prices() {
+    let conn = catalog();
+    let id = create_deck(&conn, "X", None).unwrap().id;
+    let prices = || {
+        let list = deck(&conn, &id).unwrap().unwrap();
+        price::price(&conn, &list, &owned_counts(&conn, &id).unwrap()).unwrap()
+    };
+    assert_eq!(prices(), price::DeckPrice::default());
+
+    let add = |board, card: &str, copies| {
+        add_card(&conn, &id, &Slot::new(board, card), copies).unwrap();
+    };
+    conn.execute("UPDATE cards SET usd = 0.5 WHERE id = 'mountain'", [])
+        .unwrap();
+    add(Board::Main, "bolt-m10", 3);
+    add(Board::Main, "mountain", 10);
+    add(Board::Main, "krenko", 2);
+    add(Board::Sideboard, "bolt-m10", 1);
+    add(Board::Sideboard, "guide", 1);
+    add(Board::Maybe, "cs", 4);
+    let all = price::DeckPrice {
+        total: 4. * 2. + 5. + 3.,
+        sideboard: 2. + 3.,
+        without_basics: 4. * 2. + 3.,
+        // Bolts are $1 in 2XM.
+        cheapest: 4. + 5. + 3.,
+        missing: 16.,
+        unpriced: 2,
+    };
+    assert_eq!(prices(), all);
+
+    // Any printing will do, and each copy counts once.
+    crate::collection::add(&conn, &crate::collection::Slot::new("bolt-2xm"), 2).unwrap();
+    assert_eq!(prices().missing, 16. - 2. * 2.);
+    crate::collection::add(&conn, &crate::collection::Slot::new("bolt-2xm"), 9).unwrap();
+    assert_eq!(prices().missing, 5. + 3.);
+
+    // A foil can be the cheapest; what can't be played with isn't.
+    conn.execute("UPDATE cards SET usd_foil = 0.25 WHERE id = 'bolt-2xm'", [])
+        .unwrap();
+    assert_eq!(prices().cheapest, 1. + 5. + 3.);
+    for unplayable in ["digital = 1", "oversized = 1", "set_type = 'memorabilia'"] {
+        let sql = format!("UPDATE cards SET {unplayable} WHERE id = 'bolt-2xm'");
+        conn.execute(&sql, []).unwrap();
+        assert_eq!(prices().cheapest, all.total, "{unplayable}");
+        conn.execute(
+            "UPDATE cards SET digital = 0, oversized = 0, set_type = '' WHERE id = 'bolt-2xm'",
+            [],
+        )
+        .unwrap();
+    }
+}
+
+/// Like [`catalog`], with the finishes some printings are made in.
+fn finishes_catalog() -> Connection {
+    let conn = catalog();
+    for (id, finishes) in [
+        ("bolt-m10", r#"["nonfoil","foil"]"#),
+        ("bolt-2xm", r#"["foil","etched"]"#),
+        ("guide", r#"["nonfoil"]"#),
+    ] {
+        conn.execute(
+            "UPDATE cards SET finishes = ?2 WHERE id = ?1",
+            [id, finishes],
+        )
+        .unwrap();
+    }
+    conn
+}
+
+fn foil(board: Board, card: &str) -> Slot {
+    Slot {
+        finish: Some(Finish::Foil),
+        ..Slot::new(board, card)
+    }
+}
+
+#[test]
+fn copies_of_a_card_can_have_different_finishes() {
+    let conn = finishes_catalog();
+    let d = create_deck(&conn, "Burn", None).unwrap();
+    let bolt = Slot::new(Board::Main, "bolt-m10");
+    add_card(&conn, &d.id, &bolt, 4).unwrap();
+    let of = |n, f| (Board::Main, "bolt-m10".to_string(), f, n);
+
+    set_finish(&conn, &d.id, &bolt, Finish::Foil, 1).unwrap();
+    assert_eq!(
+        finishes_of(&conn, &d.id),
+        [of(3, Finish::Nonfoil), of(1, Finish::Foil)]
+    );
+    let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
+    assert_eq!(cards[0].unit_usd(), Some(2.0));
+    assert_eq!(cards[1].unit_usd(), Some(20.0));
+    assert_eq!(cards[1].finishes, [Finish::Nonfoil, Finish::Foil]);
+    assert_eq!(cards[1].slot(), foil(Board::Main, "bolt-m10"));
+
+    // Each is changed on its own.
+    let n = add_card(&conn, &d.id, &foil(Board::Main, "bolt-m10"), 1).unwrap();
+    assert_eq!(n, 2);
+    move_card(
+        &conn,
+        &d.id,
+        &foil(Board::Main, "bolt-m10"),
+        Board::Sideboard,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        finishes_of(&conn, &d.id),
+        [
+            of(3, Finish::Nonfoil),
+            of(1, Finish::Foil),
+            (Board::Sideboard, "bolt-m10".into(), Finish::Foil, 1)
+        ]
+    );
+
+    // More than there are is all of them, and they merge.
+    set_finish(&conn, &d.id, &bolt, Finish::Foil, 99).unwrap();
+    assert_eq!(finishes_of(&conn, &d.id)[0], of(4, Finish::Foil));
+
+    let copy = duplicate_deck(&conn, &d.id, "Copy").unwrap();
+    assert_eq!(finishes_of(&conn, &copy.id), finishes_of(&conn, &d.id));
+}
+
+#[test]
+fn only_finishes_the_printing_is_made_in() {
+    let conn = finishes_catalog();
+    let d = create_deck(&conn, "Burn", None).unwrap();
+    let guide = Slot::new(Board::Main, "guide");
+    add_card(&conn, &d.id, &guide, 1).unwrap();
+    let before = updated_at(&conn, &d.id);
+    assert!(matches!(
+        set_finish(&conn, &d.id, &guide, Finish::Foil, 1),
+        Err(Error::UnavailableFinish { finish: "foil", .. })
+    ));
+    assert!(matches!(
+        add_card(&conn, &d.id, &foil(Board::Main, "guide"), 1),
+        Err(Error::UnavailableFinish { .. })
+    ));
+    assert_eq!(updated_at(&conn, &d.id), before);
+
+    // A foil-only printing is foil without being told.
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-2xm"), 2).unwrap();
+    assert_eq!(finishes_of(&conn, &d.id)[1].2, Finish::Foil);
+}
+
+#[test]
+fn another_printing_keeps_the_finish_it_can() {
+    let conn = finishes_catalog();
+    let d = create_deck(&conn, "Burn", None).unwrap();
+    let bolt = Slot::new(Board::Main, "bolt-m10");
+    add_card(&conn, &d.id, &bolt, 3).unwrap();
+    set_finish(&conn, &d.id, &bolt, Finish::Foil, 1).unwrap();
+    let of = |id: &str, f, n| (Board::Main, id.to_string(), f, n);
+
+    set_printing(&conn, &d.id, &foil(Board::Main, "bolt-m10"), "bolt-2xm").unwrap();
+    assert_eq!(
+        finishes_of(&conn, &d.id),
+        [
+            of("bolt-2xm", Finish::Foil, 1),
+            of("bolt-m10", Finish::Nonfoil, 2)
+        ]
+    );
+    // Not made in nonfoil: these join the foil one.
+    set_printing(&conn, &d.id, &bolt, "bolt-2xm").unwrap();
+    assert_eq!(finishes_of(&conn, &d.id), [of("bolt-2xm", Finish::Foil, 3)]);
+}
+
+#[test]
+fn text_lists_carry_finishes_if_asked() {
+    let conn = finishes_catalog();
+    let text = "Deck\n2 Lightning Bolt (M10) 146\n1 Lightning Bolt (M10) 146 *F*\n\
+                1 Goblin Guide (ZEN) 126 *F*\n";
+    let (d, report) = import_text(&conn, None, text, None).unwrap();
+    assert_eq!(report.cards_added, 4);
+    let of = |id: &str, f, n| (Board::Main, id.to_string(), f, n);
+    let expected = [
+        // Not made in foil.
+        of("guide", Finish::Nonfoil, 1),
+        of("bolt-m10", Finish::Nonfoil, 2),
+        of("bolt-m10", Finish::Foil, 1),
+    ];
+    assert_eq!(finishes_of(&conn, &d.id), expected);
+
+    let marked = export_text(&conn, &d.id, Style::Arena, true).unwrap().text;
+    assert_eq!(marked.matches("*F*").count(), 1, "{marked}");
+    let (copy, _) = import_text(&conn, None, &marked, None).unwrap();
+    assert_eq!(finishes_of(&conn, &copy.id), expected);
+    // MTG Arena takes no marks.
+    let plain = export_text(&conn, &d.id, Style::Arena, false).unwrap().text;
+    assert!(!plain.contains('*'), "{plain}");
+
+    replace_from_text(&conn, &d.id, "3 Lightning Bolt (M10) 146").unwrap();
+    assert_eq!(
+        finishes_of(&conn, &d.id),
+        [of("bolt-m10", Finish::Nonfoil, 3)]
+    );
+}
+
+#[test]
+fn finishes_make_no_difference_to_legality() {
+    let conn = finishes_catalog();
+    let d = create_deck(&conn, "Burn", Some("modern")).unwrap();
+    let bolt = Slot::new(Board::Main, "bolt-m10");
+    add_card(&conn, &d.id, &bolt, 5).unwrap();
+    let together = check_legality(&conn, &d.id).unwrap();
+    set_finish(&conn, &d.id, &bolt, Finish::Foil, 2).unwrap();
+    assert_eq!(check_legality(&conn, &d.id).unwrap(), together);
+}
+
 #[test]
 fn owned_counts_for_deck_cards() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), 4).unwrap();
     crate::collection::add(&conn, &crate::collection::Slot::new("bolt-2xm"), 2).unwrap();
     crate::collection::add(&conn, &crate::collection::Slot::new("bolt-m10"), 1).unwrap();
     crate::collection::add(&conn, &crate::collection::Slot::new("cs"), 1).unwrap();
@@ -848,6 +1252,7 @@ fn owned_counts_for_deck_cards() {
 
 #[test]
 fn merge_slots_sums_repeated_lines() {
+    let conn = catalog();
     let entry = |line, board, quantity, card_id: &str| ResolvedEntry {
         entry: decklist::ParsedEntry {
             line,
@@ -863,25 +1268,22 @@ fn merge_slots_sums_repeated_lines() {
         name: String::new(),
         printing_matched: true,
     };
-    let merged = merge_slots(&[
-        entry(1, Board::Main, 2, "a"),
-        entry(2, Board::Main, 1, "b"),
-        entry(3, Board::Sideboard, 1, "a"),
-        entry(4, Board::Main, 2, "a"),
-        entry(5, Board::Main, 0, "c"),
-    ]);
-    let got: Vec<(Board, &str, u32)> = merged
+    let merged = merge_slots(
+        &conn,
+        &[
+            entry(1, Board::Main, 2, "a"),
+            entry(2, Board::Main, 1, "b"),
+            entry(3, Board::Sideboard, 1, "a"),
+            entry(4, Board::Main, 2, "a"),
+            entry(5, Board::Main, 0, "c"),
+        ],
+    )
+    .unwrap();
+    let got: Vec<(&str, &str, u32)> = merged
         .iter()
-        .map(|s| (s.board, s.card_id.as_str(), s.quantity))
+        .map(|s| (s.key.board.as_str(), s.key.card_id.as_str(), s.quantity))
         .collect();
-    assert_eq!(
-        got,
-        [
-            (Board::Main, "a", 4),
-            (Board::Main, "b", 1),
-            (Board::Sideboard, "a", 1)
-        ]
-    );
+    assert_eq!(got, [("main", "a", 4), ("main", "b", 1), ("side", "a", 1)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -958,8 +1360,8 @@ fn import_text_names_and_errors() {
 fn replace_from_text_keeps_the_deck() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", Some("modern")).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
-    add_card(&conn, &d.id, Board::Main, "elf", 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "elf"), 4).unwrap();
     let bolt_row = deck(&conn, &d.id).unwrap().unwrap().cards[0].id.clone();
 
     let report = replace_from_text(
@@ -998,13 +1400,13 @@ fn replace_from_text_keeps_the_deck() {
 fn export_round_trips() {
     let conn = catalog();
     let d = create_deck(&conn, "Krenko", None).unwrap();
-    add_card(&conn, &d.id, Board::Commander, "krenko", 1).unwrap();
-    add_card(&conn, &d.id, Board::Main, "mountain", 20).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-2xm", 4).unwrap();
-    add_card(&conn, &d.id, Board::Main, "guide", 2).unwrap();
-    add_card(&conn, &d.id, Board::Sideboard, "cs", 2).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Commander, "krenko"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "mountain"), 20).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-2xm"), 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "guide"), 2).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Sideboard, "cs"), 2).unwrap();
 
-    let arena = export_text(&conn, &d.id, Style::Arena).unwrap();
+    let arena = export_text(&conn, &d.id, Style::Arena, false).unwrap();
     assert!(arena.missing.is_empty());
     let text = &arena.text;
     assert!(text.contains("Krenko"), "{text}");
@@ -1019,11 +1421,11 @@ fn export_round_trips() {
     assert!(report.unresolved.is_empty() && report.inexact.is_empty());
     assert_eq!(slots(&conn, &copy.id), slots(&conn, &d.id));
 
-    let mtgo = export_text(&conn, &d.id, Style::Mtgo).unwrap();
+    let mtgo = export_text(&conn, &d.id, Style::Mtgo, false).unwrap();
     assert!(mtgo.text.contains("4 Lightning Bolt"), "{}", mtgo.text);
     assert!(!mtgo.text.contains("(2XM)"));
     assert!(matches!(
-        export_text(&conn, "nope", Style::Arena),
+        export_text(&conn, "nope", Style::Arena, false),
         Err(Error::NotFound(_))
     ));
 }
@@ -1032,9 +1434,9 @@ fn export_round_trips() {
 fn mtgo_commander_lists_get_their_commander_back() {
     let conn = catalog();
     let d = create_deck(&conn, "Krenko", Some("commander")).unwrap();
-    add_card(&conn, &d.id, Board::Commander, "krenko", 1).unwrap();
-    add_card(&conn, &d.id, Board::Main, "mountain", 20).unwrap();
-    let mtgo = export_text(&conn, &d.id, Style::Mtgo).unwrap().text;
+    add_card(&conn, &d.id, &Slot::new(Board::Commander, "krenko"), 1).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "mountain"), 20).unwrap();
+    let mtgo = export_text(&conn, &d.id, Style::Mtgo, false).unwrap().text;
 
     // MTGO puts the commander in the sideboard; a commander format moves it back.
     let (copy, _) = import_text(&conn, None, &mtgo, Some("commander")).unwrap();
@@ -1051,7 +1453,7 @@ fn mtgo_commander_lists_get_their_commander_back() {
 fn legality_without_format_is_empty() {
     let conn = catalog();
     let d = create_deck(&conn, "Pile", None).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 40).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 40).unwrap();
     assert_eq!(check_legality(&conn, &d.id).unwrap(), []);
 }
 
@@ -1059,7 +1461,7 @@ fn legality_without_format_is_empty() {
 fn legality_checks_the_deck_format() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", Some("modern")).unwrap();
-    add_card(&conn, &d.id, Board::Main, "bolt-m10", 4).unwrap();
+    add_card(&conn, &d.id, &Slot::new(Board::Main, "bolt-m10"), 4).unwrap();
     let issues = check_legality(&conn, &d.id).unwrap();
     // 4 cards: too few for Modern; the fixture marks nothing legal.
     assert!(
@@ -1111,9 +1513,9 @@ fn decks_real_db() {
     let mut decks = Vec::new();
     for (n, chunk) in ids.chunks(100).enumerate() {
         let d = create_deck(&conn, &format!("Deck {n}"), Some("commander")).unwrap();
-        add_card(&conn, &d.id, Board::Commander, &chunk[0], 1).unwrap();
+        add_card(&conn, &d.id, &Slot::new(Board::Commander, &chunk[0]), 1).unwrap();
         for id in &chunk[1..] {
-            add_card(&conn, &d.id, Board::Main, id, 1).unwrap();
+            add_card(&conn, &d.id, &Slot::new(Board::Main, id), 1).unwrap();
         }
         decks.push(d);
     }

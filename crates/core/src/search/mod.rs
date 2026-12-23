@@ -82,7 +82,30 @@ pub fn search(
     if query.trim().is_empty() || opts.limit == 0 {
         return Ok(SearchResults::default());
     }
-    let built = build_query(&parse(query)?, opts);
+    run(conn, &parse(query)?, opts)
+}
+
+/// Like [`search`], with each illustration once (as for `unique:art`, which
+/// wins over the query's own `unique:`).
+pub(crate) fn search_art(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<CardSummary>, Error> {
+    let by_art = ast::QueryOption::Unique(ast::Unique::Art);
+    let expr = Expr::And(vec![
+        parse(query)?,
+        Expr::Filter(ast::Filter::Option(by_art)),
+    ]);
+    let opts = SearchOptions {
+        limit,
+        ..Default::default()
+    };
+    Ok(run(conn, &expr, &opts)?.cards)
+}
+
+fn run(conn: &Connection, expr: &Expr, opts: &SearchOptions) -> Result<SearchResults, Error> {
+    let built = build_query(expr, opts);
     let mut stmt = conn.prepare(&built.sql)?;
     let mut cards = stmt
         .query_map(rusqlite::params_from_iter(built.params), summary_row)?

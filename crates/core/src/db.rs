@@ -23,6 +23,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(SCHEMA_V3),
     Migration::Sql(SCHEMA_V4),
     Migration::Sql(SCHEMA_V5),
+    Migration::Sql(SCHEMA_V6),
 ];
 
 /// Schema version of a fully migrated database.
@@ -249,6 +250,17 @@ const SCHEMA_V5: &str = r#"
 ALTER TABLE sets ADD COLUMN icon_svg_uri TEXT;
 "#;
 
+/// The tokens each printing goes with, and the emblems, dungeons and markers
+/// (see [`crate::decks::tokens`]): both ids are printings', and the token's may
+/// not be in `cards`. Empty until the cards are imported again.
+const SCHEMA_V6: &str = r#"
+CREATE TABLE card_tokens (
+    card_id  TEXT NOT NULL REFERENCES cards (id) ON DELETE CASCADE,
+    token_id TEXT NOT NULL,
+    PRIMARY KEY (card_id, token_id)
+) WITHOUT ROWID;
+"#;
+
 /// User data: decks and the collection. Lives in its own database file
 /// (see [`open_user`]), separate from the catalog, so rebuilding or deleting
 /// the catalog never touches it. Applied in order; the user database's own
@@ -260,6 +272,11 @@ const USER_MIGRATIONS: &[&str] = &[
     USER_SCHEMA_V4,
     USER_SCHEMA_V5,
     USER_SCHEMA_V6,
+    USER_SCHEMA_V7,
+    USER_SCHEMA_V8,
+    USER_SCHEMA_V9,
+    USER_SCHEMA_V10,
+    USER_SCHEMA_V11,
 ];
 
 /// Schema version of a fully migrated user database.
@@ -560,6 +577,63 @@ CREATE TABLE friend_group_cards (
 ) WITHOUT ROWID;
 
 UPDATE friends SET collection_epoch = NULL;
+"#;
+
+/// The user's profile ([`crate::profile`]). At most one row, there once
+/// something was picked; `avatar_card_id` and `banner_card_id` are Scryfall
+/// printing ids, whose art is used. Not synced yet.
+const USER_SCHEMA_V7: &str = r#"
+CREATE TABLE profile (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    avatar_card_id TEXT,
+    banner_card_id TEXT,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+"#;
+
+/// Those pictures belong to the account: cached with the rest of its profile
+/// (see [`USER_SCHEMA_V3`]). Picks made before weren't tied to one.
+const USER_SCHEMA_V8: &str = r#"
+DROP TABLE profile;
+ALTER TABLE social_profile ADD COLUMN avatar_card_id TEXT;
+ALTER TABLE social_profile ADD COLUMN banner_card_id TEXT;
+"#;
+
+/// A deck slot has a finish ([`crate::model::Finish`] key), which is part of
+/// what identifies it: foil and nonfoil copies of a printing are two slots.
+/// The slots there were have been nonfoil all along, as far as prices went.
+const USER_SCHEMA_V9: &str = r#"
+ALTER TABLE deck_cards ADD COLUMN finish TEXT NOT NULL DEFAULT 'nonfoil';
+DROP INDEX deck_cards_slot;
+CREATE UNIQUE INDEX deck_cards_slot ON deck_cards (deck_id, board, card_id, finish);
+
+ALTER TABLE sync_deck_cards RENAME TO old_sync_deck_cards;
+CREATE TABLE sync_deck_cards (
+    deck_id  TEXT NOT NULL,
+    board    TEXT NOT NULL,
+    card_id  TEXT NOT NULL,
+    finish   TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (deck_id, board, card_id, finish)
+) WITHOUT ROWID;
+INSERT INTO sync_deck_cards (deck_id, board, card_id, finish, quantity)
+SELECT deck_id, board, card_id, 'nonfoil', quantity FROM old_sync_deck_cards;
+DROP TABLE old_sync_deck_cards;
+"#;
+
+/// `banner_card_id` is the printing whose art is behind the deck's header;
+/// NULL for the one [`crate::decks::banner`] picks.
+const USER_SCHEMA_V10: &str = r#"
+ALTER TABLE decks ADD COLUMN banner_card_id TEXT;
+ALTER TABLE sync_decks ADD COLUMN banner_card_id TEXT;
+"#;
+
+/// `banner_position` is what part of that art shows, in thousandths of the way
+/// from its top to its bottom; NULL for the usual.
+const USER_SCHEMA_V11: &str = r#"
+ALTER TABLE decks ADD COLUMN banner_position INTEGER;
+ALTER TABLE sync_decks ADD COLUMN banner_position INTEGER;
 "#;
 
 /// Why [`open_user`] failed.
@@ -882,6 +956,33 @@ mod tests {
         let conn = open_user_in_memory().unwrap();
         for t in ["cards", "decks", "deck_cards", "collection_cards"] {
             conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn user_v9_keeps_the_cards_as_nonfoil() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &USER_MIGRATIONS[..8] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO user_meta (key, value) VALUES ('schema_version', '8');
+             INSERT INTO decks (id, name, created_at, updated_at) VALUES ('d', 'D', 1, 1);
+             INSERT INTO deck_cards (id, deck_id, board, card_id, oracle_id, quantity,
+                                     created_at, updated_at)
+             VALUES ('s', 'd', 'main', 'c', 'o', 4, 1, 1);
+             INSERT INTO sync_deck_cards (deck_id, board, card_id, quantity)
+             VALUES ('d', 'main', 'c', 3);",
+        )
+        .unwrap();
+        migrate_user(&mut conn).unwrap();
+        for (table, copies) in [("deck_cards", 4), ("sync_deck_cards", 3)] {
+            let row: (String, u32) = conn
+                .query_row(&format!("SELECT finish, quantity FROM {table}"), [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(row, ("nonfoil".to_string(), copies), "{table}");
         }
     }
 

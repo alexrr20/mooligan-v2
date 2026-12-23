@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
@@ -247,7 +247,7 @@ impl Render for SetsView {
             .child(
                 div()
                     .w(px(280.))
-                    .child(Input::new(&self.filter).small().cleanable(true)),
+                    .child(ui::text_box(&self.filter).cleanable(true)),
             );
         let body = match &self.state {
             State::Loading => message("Loading sets…", cx),

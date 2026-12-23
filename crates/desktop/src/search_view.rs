@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement,
@@ -179,7 +179,7 @@ impl SearchView {
 
     /// The search box.
     pub fn render_input(&self) -> impl IntoElement {
-        Input::new(&self.input).cleanable(true)
+        crate::ui::text_box(&self.input).cleanable(true)
     }
 
     /// A one-line summary of the last search (count and time, or that one is

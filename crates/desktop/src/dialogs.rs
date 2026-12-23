@@ -8,9 +8,9 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
@@ -200,12 +200,11 @@ impl ImportForm {
                 Some(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.name)))
+                        .child(div().flex_1().child(ui::text_box(&self.name)))
                         .child(
-                            Button::new("import-format")
+                            ui::dropdown("import-format")
                                 .outline()
                                 .label(ui::format_name(current))
-                                .dropdown_caret(true)
                                 .dropdown_menu(move |menu, _, _| {
                                     let this = this.clone();
                                     ui::format_menu(
@@ -586,7 +585,7 @@ fn window_subscribe<T: EventEmitter<FormEvent>>(
 /// Called with the entered name and format.
 type SubmitFn = dyn Fn(String, Option<&'static str>, &mut Window, &mut App);
 
-/// A name and (optionally) a format: new deck, rename, duplicate.
+/// A name and (optionally) a format: new deck, duplicate, rename a group.
 pub struct NameForm {
     name: Entity<InputState>,
     format: Option<&'static str>,
@@ -623,11 +622,9 @@ impl Render for NameForm {
                         .child("Format"),
                 )
                 .child(
-                    Button::new("name-form-format")
+                    ui::dropdown("name-form-format")
                         .outline()
-                        .small()
                         .label(ui::format_name(current))
-                        .dropdown_caret(true)
                         .dropdown_menu(move |menu, _, _| {
                             let this = this.clone();
                             ui::format_menu(menu, current, "No format", move |key, _, cx| {
@@ -641,7 +638,7 @@ impl Render for NameForm {
         });
         v_flex()
             .gap_3()
-            .child(Input::new(&self.name))
+            .child(ui::text_box(&self.name))
             .children(format)
             .child(
                 DialogFooter::new()
@@ -741,7 +738,7 @@ impl Render for GroupForm {
         let selected = Kind::ALL.iter().position(|k| *k == self.kind).unwrap_or(0);
         v_flex()
             .gap_3()
-            .child(Input::new(&self.name))
+            .child(ui::text_box(&self.name))
             .child(
                 v_flex()
                     .gap_2()

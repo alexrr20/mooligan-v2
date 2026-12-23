@@ -35,14 +35,14 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, ApiError>) -> (ErrorCode, Strin
 fn name(username: &str) -> ProfileUpdate {
     ProfileUpdate {
         username: Some(username.into()),
-        collection_visibility: None,
+        ..ProfileUpdate::default()
     }
 }
 
 fn share(client: &Client, visibility: Visibility) -> Profile {
     let update = ProfileUpdate {
-        username: None,
         collection_visibility: Some(visibility),
+        ..ProfileUpdate::default()
     };
     client.update_profile(&update).unwrap()
 }
@@ -209,8 +209,8 @@ fn usernames_are_normalized_unique_and_kept() {
         Some("annie")
     );
     let update = ProfileUpdate {
-        username: None,
         collection_visibility: Some(Visibility::Unknown),
+        ..ProfileUpdate::default()
     };
     assert_eq!(code(ann.update_profile(&update)), ErrorCode::Invalid);
     assert_eq!(
@@ -1016,6 +1016,50 @@ fn friends_deleting_their_accounts_at_once_is_no_deadlock() {
     }
     assert_eq!(server.number("SELECT count(*) FROM friendships"), 0);
     assert_eq!(server.number("SELECT count(*) FROM friend_requests"), 0);
+}
+
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn profile_pictures_are_set_changed_and_removed() {
+    const BOLT: &str = "11111111-1111-4111-8111-111111111111";
+    const SERRA: &str = "22222222-2222-4222-8222-222222222222";
+    let server = Server::start();
+    let (ann, _) = server.person("ann");
+    let (bob, _) = server.person("bob");
+    let avatar = |card_id: Option<&str>| ProfileUpdate {
+        avatar_card_id: Some(card_id.map(Into::into)),
+        ..ProfileUpdate::default()
+    };
+
+    let profile = ann.update_profile(&avatar(Some(BOLT))).unwrap();
+    assert_eq!(profile.avatar_card_id.as_deref(), Some(BOLT));
+    assert_eq!(profile.banner_card_id, None);
+    assert_eq!(profile.username.as_deref(), Some("ann"));
+    let banner = ProfileUpdate {
+        banner_card_id: Some(Some(SERRA.into())),
+        ..ProfileUpdate::default()
+    };
+    let profile = ann.update_profile(&banner).unwrap();
+    assert_eq!(profile.avatar_card_id.as_deref(), Some(BOLT));
+    assert_eq!(profile.banner_card_id.as_deref(), Some(SERRA));
+    assert_eq!(ann.social().unwrap().profile, profile);
+    assert_eq!(ann.export().unwrap().social.profile, profile);
+    assert_eq!(bob.social().unwrap().profile.avatar_card_id, None);
+
+    // Other changes leave them, and only card ids are taken.
+    assert_eq!(ann.update_profile(&name("ann")).unwrap(), profile);
+    for bad in ["", "bolt", &BOLT.replace('-', ""), &format!("{{{BOLT}}}")] {
+        assert_eq!(
+            code(ann.update_profile(&avatar(Some(bad)))),
+            ErrorCode::Invalid,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(ann.social().unwrap().profile, profile);
+
+    let profile = ann.update_profile(&avatar(None)).unwrap();
+    assert_eq!(profile.avatar_card_id, None);
+    assert_eq!(profile.banner_card_id.as_deref(), Some(SERRA));
 }
 
 #[test]

@@ -8,11 +8,11 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, label::Label, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    AnyElement, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ObjectFit, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
     TestSupportExt as _, Window, black, div, img, linear_color_stop, linear_gradient, px, white,
@@ -30,11 +30,11 @@ use mooligan_core::sync::Db as _;
 use crate::account_dialog::ago;
 use crate::app::Tab;
 use crate::catalog::{Catalog, guard};
-use crate::decks_view::{ART_ASPECT, art_key, cover, facts};
+use crate::decks_view::{art_key, small_tile};
 use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::sets_view::{SetSymbols, days_left};
-use crate::ui;
+use crate::ui::{self, muted, section};
 use crate::user_data::{Revision, UserData, run};
 
 /// Sets in the row at the top.
@@ -424,60 +424,18 @@ impl HomeView {
                     .into_any_element(),
             );
         }
-        let columns = tiles(width);
-        let tile = (width - TILE_GAP * (columns - 1) as f32) / columns as f32;
+        let columns = ui::columns(width, TILE_WIDTH, TILE_GAP).min(MAX_TILES);
+        let tile = px(ui::column_width(width, columns, TILE_GAP));
         let all = format!("All {}", ui::plural(decks.len() as u32, "deck", "decks"));
         // The latest first.
         let shown: Vec<DeckSummary> = decks.iter().take(columns).cloned().collect();
-        let theme = cx.theme();
-        let (border, background, radius, muted) = (
-            theme.border,
-            theme.background,
-            theme.radius_lg,
-            theme.muted_foreground,
-        );
         let tiles: Vec<AnyElement> = shown
             .iter()
             .map(|deck| {
                 let id = deck.deck.id.clone();
-                v_flex()
-                    .id(ElementId::Name(format!("home-deck-{id}").into()))
-                    .w(px(tile))
-                    .flex_none()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(border)
-                    .bg(background)
-                    .shadow_xs()
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(muted.opacity(0.6)))
+                small_tile("home-deck", deck, tile, &self.images, &self.decoded, cx)
                     .on_click(
                         cx.listener(move |_, _, _, cx| cx.emit(HomeEvent::OpenDeck(id.clone()))),
-                    )
-                    .child(div().w_full().h(px((tile - 2.) * ART_ASPECT)).child(cover(
-                        deck,
-                        &self.images,
-                        &self.decoded,
-                        cx,
-                    )))
-                    .child(
-                        v_flex()
-                            .px_3()
-                            .py_2()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(deck.deck.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(facts(deck)),
-                            ),
                     )
                     .test_support()
                     .into_any_element()
@@ -671,11 +629,6 @@ fn load_mine(user: &UserData) -> Result<Mine, String> {
     })
 }
 
-/// How many deck tiles fit in `width`.
-fn tiles(width: f32) -> usize {
-    (((width + TILE_GAP) / (TILE_WIDTH + TILE_GAP)) as usize).clamp(1, MAX_TILES)
-}
-
 fn render_story(i: usize, story: &Story, cx: &mut Context<HomeView>) -> AnyElement {
     let theme = cx.theme();
     let url = story.url.clone();
@@ -763,24 +716,6 @@ fn render_change(i: usize, change: &Change, cx: &mut Context<HomeView>) -> AnyEl
         .into_any_element()
 }
 
-/// A heading with something at its right end; add the content below it.
-fn section(title: &'static str, end: Option<AnyElement>) -> gpui_kit::Div {
-    v_flex().gap_2().child(
-        h_flex()
-            .h(px(28.))
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .children(end),
-    )
-}
-
 /// A button to another tab.
 fn link(
     id: &'static str,
@@ -802,16 +737,6 @@ fn new_deck_button(cx: &mut Context<HomeView>) -> Button {
         .icon(IconName::Plus)
         .label("New deck")
         .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::NewDeck)))
-}
-
-/// Each call must be on a line of its own: a label is identified by where it's
-/// made.
-#[track_caller]
-fn muted(text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    Label::new(text)
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .into_any_element()
 }
 
 impl Render for HomeView {
@@ -859,18 +784,5 @@ impl Render for HomeView {
                 .children(sets)
                 .child(columns),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deck_tiles_fit() {
-        assert_eq!(tiles(100.), 1);
-        assert_eq!(tiles(375.), 1);
-        assert_eq!(tiles(376.), 2);
-        assert_eq!(tiles(5000.), MAX_TILES);
     }
 }

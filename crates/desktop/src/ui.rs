@@ -1,4 +1,4 @@
-//! Small presentational pieces shared by the views: prices, card type groups, the format menu and toolbar bits.
+//! Small presentational pieces shared by the views: prices, card type symbols, the format menu and toolbar bits.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -8,14 +8,16 @@ use gpui_kit::base::{ElementExt as _, Spring, spring};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, label::Label, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, Bounds, ClipboardItem, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Refineable as _, Rgba, SharedString,
     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, TestSupportExt as _,
     Window, canvas, div, point, px, size, svg,
 };
 use mooligan_core::date::civil_from_days;
+use mooligan_core::decks::arrange::TypeGroup;
 use mooligan_core::groups::{GroupSummary, Kind};
 use mooligan_core::model::format;
 
@@ -35,6 +37,8 @@ pub fn svg_aspect(svg: &str) -> Option<f32> {
 }
 
 pub fn usd(amount: f64) -> String {
+    // The sum of no prices is -0.
+    let amount = amount + 0.;
     if amount >= 1000. {
         let whole = amount.round() as u64;
         let mut s = whole.to_string();
@@ -152,66 +156,19 @@ pub fn group_menu(
     menu.item(PopupMenuItem::new("New group…").on_click(move |_, window, cx| new_group(window, cx)))
 }
 
-/// Which group of the main deck a card goes in, from its type line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum TypeGroup {
-    Creatures,
-    Planeswalkers,
-    Instants,
-    Sorceries,
-    Artifacts,
-    Enchantments,
-    Battles,
-    Other,
-    Lands,
-}
-
-impl TypeGroup {
-    pub fn of(type_line: Option<&str>) -> TypeGroup {
-        // The front face decides (MDFCs with a land back count as spells).
-        let front = type_line
-            .unwrap_or("")
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .split('—')
-            .next()
-            .unwrap_or("");
-        let has = |t: &str| front.split_whitespace().any(|w| w == t);
-        if has("Creature") {
-            TypeGroup::Creatures
-        } else if has("Land") {
-            TypeGroup::Lands
-        } else if has("Planeswalker") {
-            TypeGroup::Planeswalkers
-        } else if has("Instant") {
-            TypeGroup::Instants
-        } else if has("Sorcery") {
-            TypeGroup::Sorceries
-        } else if has("Battle") {
-            TypeGroup::Battles
-        } else if has("Artifact") {
-            TypeGroup::Artifacts
-        } else if has("Enchantment") {
-            TypeGroup::Enchantments
-        } else {
-            TypeGroup::Other
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TypeGroup::Creatures => "Creatures",
-            TypeGroup::Planeswalkers => "Planeswalkers",
-            TypeGroup::Instants => "Instants",
-            TypeGroup::Sorceries => "Sorceries",
-            TypeGroup::Artifacts => "Artifacts",
-            TypeGroup::Enchantments => "Enchantments",
-            TypeGroup::Battles => "Battles",
-            TypeGroup::Other => "Other",
-            TypeGroup::Lands => "Lands",
-        }
-    }
+/// The type's symbol, an SVG in one color. There's none for the rest.
+pub fn type_symbol(kind: TypeGroup) -> Option<&'static [u8]> {
+    Some(match kind {
+        TypeGroup::Creatures => include_bytes!("../assets/types/creature.svg"),
+        TypeGroup::Planeswalkers => include_bytes!("../assets/types/planeswalker.svg"),
+        TypeGroup::Instants => include_bytes!("../assets/types/instant.svg"),
+        TypeGroup::Sorceries => include_bytes!("../assets/types/sorcery.svg"),
+        TypeGroup::Artifacts => include_bytes!("../assets/types/artifact.svg"),
+        TypeGroup::Enchantments => include_bytes!("../assets/types/enchantment.svg"),
+        TypeGroup::Battles => include_bytes!("../assets/types/battle.svg"),
+        TypeGroup::Lands => include_bytes!("../assets/types/land.svg"),
+        TypeGroup::Other => return None,
+    })
 }
 
 /// Copy `text` to the clipboard and say so.
@@ -229,6 +186,31 @@ pub fn notify_success(message: impl Into<SharedString>, window: &mut Window, cx:
 
 pub fn notify_error(message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(message.into()), cx);
+}
+
+/// Height of the toolbar controls: segmented controls and the buttons that
+/// open a menu, so the two line up wherever they sit side by side.
+pub const CONTROL_HEIGHT: Pixels = px(30.);
+
+/// A button that opens a menu, sized like a [`segmented`] control: same
+/// height, same label text. Add the label, icon and menu.
+pub fn dropdown(id: impl Into<gpui_kit::ElementId>) -> Button {
+    use gpui_kit::component::Sizable as _;
+    Button::new(id)
+        .xsmall()
+        .h(CONTROL_HEIGHT)
+        .px(px(10.))
+        .dropdown_caret(true)
+}
+
+/// A one-line text box, as tall as the other controls ([`CONTROL_HEIGHT`]).
+pub fn text_box(
+    state: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+) -> gpui_kit::component::input::Input {
+    use gpui_kit::component::Sizable as _;
+    gpui_kit::component::input::Input::new(state)
+        .small()
+        .h(CONTROL_HEIGHT)
 }
 
 /// Size of the icons in a segmented control. The bundled ones are drawn on a
@@ -273,9 +255,10 @@ pub fn segmented(
     segmented_at(
         id,
         &segments,
-        selected,
-        selected as f32,
+        Some(selected),
+        Some(selected as f32),
         px(12.),
+        Some(cx.theme().muted),
         on_select,
         cx,
     )
@@ -285,13 +268,14 @@ pub fn segmented(
 const HIGHLIGHT_SLIDE: Duration = Duration::from_millis(220);
 
 /// [`segmented`] whose highlight slides to a newly clicked label, with
-/// `padding` on either side of each button.
+/// `padding` on either side of each button and nothing behind the others. Without one `selected` there's no
+/// highlight, and it doesn't slide when it comes back.
 ///
 /// The slide renders the calling view again on each of its frames.
 pub fn segmented_sliding(
     id: &'static str,
     segments: &[Segment],
-    selected: usize,
+    selected: Option<usize>,
     padding: Pixels,
     on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     window: &mut Window,
@@ -303,18 +287,24 @@ pub fn segmented_sliding(
         .with_epsilon(0.002)
         // Shortcuts switch at once.
         .with_travel(!window.last_input_was_keyboard());
-    let highlight = spring((id, "highlight"), selected as f32, policy, window, cx);
-    segmented_at(id, segments, selected, highlight, padding, on_select, cx)
+    let highlight =
+        selected.map(|selected| spring((id, "highlight"), selected as f32, policy, window, cx));
+    segmented_at(
+        id, segments, selected, highlight, padding, None, on_select, cx,
+    )
 }
 
 /// A segmented control with its highlight at `highlight`, counted in labels:
-/// 1.5 is halfway between the second and the third.
+/// 1.5 is halfway between the second and the third. `None` hides it.
+/// `track` is the color behind all the labels, if any.
+#[allow(clippy::too_many_arguments)]
 fn segmented_at(
     id: &'static str,
     segments: &[Segment],
-    selected: usize,
-    highlight: f32,
+    selected: Option<usize>,
+    highlight: Option<f32>,
     padding: Pixels,
+    track: Option<Hsla>,
     on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> AnyElement {
@@ -329,7 +319,8 @@ fn segmented_at(
         })
         .collect();
     let muted = Rgba::from(theme.muted_foreground);
-    let fill = between_labels(segments.len(), highlight)
+    let fill = highlight
+        .and_then(|highlight| between_labels(segments.len(), highlight))
         .map(|(from, to, t)| mix(colors[from].fill, colors[to].fill, t))
         .unwrap_or_default();
     let mut style = Style::default();
@@ -344,16 +335,19 @@ fn segmented_at(
     let measured = Rc::new(RefCell::new(vec![Bounds::default(); segments.len()]));
     h_flex()
         .relative()
+        .h(CONTROL_HEIGHT)
         .p(px(2.))
         .gap(px(2.))
         .rounded(theme.radius)
-        .bg(theme.muted)
+        .when_some(track, |s, track| s.bg(track))
         .child({
             let measured = measured.clone();
             canvas(
                 |_, _, _| (),
                 move |_, _, window, cx| {
-                    if let Some(bounds) = highlight_bounds(&measured.borrow(), highlight) {
+                    if let Some(bounds) =
+                        highlight.and_then(|at| highlight_bounds(&measured.borrow(), at))
+                    {
                         style.paint(bounds, window, cx, |_, _| ());
                     }
                 },
@@ -364,16 +358,16 @@ fn segmented_at(
         .children(segments.iter().enumerate().map(|(i, segment)| {
             let on_select = on_select.clone();
             let measured = measured.clone();
-            let active = i == selected;
+            let active = selected == Some(i);
             // The ink comes and goes with the highlight: it's only readable
             // on top of it.
-            let covered = (1. - (highlight - i as f32).abs()).max(0.);
+            let covered = highlight.map_or(0., |at| (1. - (at - i as f32).abs()).max(0.));
             let color = mix(muted, colors[i].ink, covered);
             h_flex()
                 .id((id, i))
                 .gap(px(4.))
+                .h_full()
                 .px(padding)
-                .py(px(3.))
                 .rounded(theme.radius)
                 .text_xs()
                 .font_weight(if active {
@@ -447,6 +441,60 @@ pub fn section_title(title: impl Into<SharedString>, cx: &App) -> gpui_kit::Div 
         .child(title.into())
 }
 
+/// A page section's heading with something at its right end; add the content
+/// below it.
+pub fn section(title: &'static str, end: Option<AnyElement>) -> gpui_kit::Div {
+    v_flex().gap_2().child(
+        h_flex()
+            .h(px(28.))
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .children(end),
+    )
+}
+
+/// Each call must be on a line of its own: a label is identified by where it's
+/// made.
+#[track_caller]
+pub fn muted(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    Label::new(text)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .into_any_element()
+}
+
+/// How many tiles at least `tile` wide fit in `width`, one if none does.
+pub fn columns(width: f32, tile: f32, gap: f32) -> usize {
+    (((width + gap) / (tile + gap)) as usize).max(1)
+}
+
+/// How wide each of `columns` tiles is that fill `width`.
+pub fn column_width(width: f32, columns: usize, gap: f32) -> f32 {
+    (width - gap * (columns - 1) as f32) / columns as f32
+}
+
+/// The chevron before a page's title that leaves the page.
+pub fn back_button(id: impl Into<gpui_kit::ElementId>, tooltip: &'static str) -> Button {
+    use gpui_kit::component::button::ButtonVariants as _;
+    use gpui_kit::component::{Icon, IconName};
+    Button::new(id)
+        .ghost()
+        .w_8()
+        .px_0()
+        // The chevron lines up with what's below it, not the button's edge.
+        .ml(px(-8.))
+        // As a child: a button sizes its own icon, too small for a title.
+        .child(Icon::new(IconName::ChevronLeft).size_6())
+        .tooltip(tooltip)
+}
+
 /// A small button with an icon only.
 pub fn icon_button(
     id: impl Into<gpui_kit::ElementId>,
@@ -460,6 +508,22 @@ pub fn icon_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_costs_nothing() {
+        assert_eq!(usd([0.; 0].iter().sum()), "$0.00");
+        assert_eq!(usd(1.5), "$1.50");
+        assert_eq!(usd(1234.5), "$1,235");
+    }
+
+    #[test]
+    fn columns_fill_the_width() {
+        assert_eq!(columns(100., 180., 16.), 1);
+        assert_eq!(columns(375., 180., 16.), 1);
+        assert_eq!(columns(376., 180., 16.), 2);
+        assert_eq!(column_width(376., 2, 16.), 180.);
+        assert_eq!(column_width(300., 1, 16.), 300.);
+    }
 
     #[test]
     fn the_highlight_moves_between_labels() {

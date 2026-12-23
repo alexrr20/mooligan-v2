@@ -1,4 +1,5 @@
-//! The account button in the title bar and the dialog it opens: signing in
+//! The account button in the title bar, which leads to the profile, or to
+//! signing in while signed out; and the account dialog: signing in
 //! with an emailed code, and, once signed in, how syncing goes, the account's
 //! devices, exporting its data, signing out and deleting it.
 
@@ -8,16 +9,17 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, label::Label,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+    h_flex, label::Label, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, Hsla, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 use mooligan_core::ids::now_ms;
 use mooligan_core::sync::CollectionChoice;
@@ -36,19 +38,67 @@ const CLOCK: Duration = Duration::from_secs(20);
 // The button
 
 /// The title bar's account button, or nothing if there's no account and no
-/// server to get one from.
-pub fn button(account: &Entity<AccountSync>, cx: &App) -> Option<AnyElement> {
+/// server to get one from. Signed in it's the way to the profile
+/// (`show_profile`), `selected` while that shows; otherwise to signing in.
+pub fn button(
+    account: &Entity<AccountSync>,
+    selected: bool,
+    show_profile: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
     let state = account.read(cx);
     if !state.is_available() {
         return None;
     }
     let theme = cx.theme();
-    let (tooltip, dot): (SharedString, _) = match (state.link(), state.health()) {
+    let signed_in = state.link().is_some();
+    let (status, dot) = status(state, cx);
+    let (name, color) = if signed_in {
+        ("Profile", theme.foreground)
+    } else {
+        ("Account", theme.muted_foreground)
+    };
+    let account = account.clone();
+    let button = Button::new("account")
+        .ghost()
+        .small()
+        .selected(selected)
+        .icon(Icon::new(AssetIcon::CircleUser).text_color(color))
+        .accessibility_label(format!("{name}. {status}"))
+        .tooltip(status)
+        .on_click(move |_, window, cx| {
+            if signed_in {
+                show_profile(window, cx);
+            } else {
+                open(&account, window, cx);
+            }
+        });
+    Some(dotted(button, dot, px(1.), cx))
+}
+
+/// The profile's button for the dialog: syncing, devices, signing out.
+pub fn settings_button(account: &Entity<AccountSync>, cx: &App) -> AnyElement {
+    let (status, dot) = status(account.read(cx), cx);
+    let account = account.clone();
+    let button = Button::new("profile-account")
+        .outline()
+        .small()
+        .label("Account…")
+        .tooltip(status)
+        .on_click(move |_, window, cx| open(&account, window, cx));
+    // On the corner, clear of the label.
+    dotted(button, dot, px(-3.), cx)
+}
+
+/// How the account is doing, and the color of a dot to notice it by.
+fn status(state: &AccountSync, cx: &App) -> (SharedString, Option<Hsla>) {
+    let theme = cx.theme();
+    match (state.link(), state.health()) {
         (None, _) if state.expired().is_some() => (
             "Signed out by the server: sign in again to sync".into(),
             Some(theme.warning),
         ),
-        (None, _) => ("Account".into(), None),
+        (None, _) => ("Sign in".into(), None),
         (Some(_), _) if state.syncing().is_some() => ("Syncing…".into(), None),
         (Some(_), Health::Offline) => (
             "Offline. Your changes sync when you're back online.".into(),
@@ -58,39 +108,27 @@ pub fn button(account: &Entity<AccountSync>, cx: &App) -> Option<AnyElement> {
             (format!("Not syncing: {e}").into(), Some(theme.warning))
         }
         (Some(link), Health::Fine) => (synced(link).into(), None),
-    };
-    let color = if state.link().is_some() {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-    let account = account.clone();
-    Some(
-        div()
-            .relative()
-            .flex_none()
-            .child(
-                Button::new("account")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(AssetIcon::CircleUser).text_color(color))
-                    .accessibility_label(format!("Account. {tooltip}"))
-                    .tooltip(tooltip)
-                    .on_click(move |_, window, cx| open(&account, window, cx)),
-            )
-            .children(dot.map(|color| {
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .right(px(1.))
-                    .size(px(8.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.background)
-                    .bg(color)
-            }))
-            .into_any_element(),
-    )
+    }
+}
+
+/// `button` with the dot, `inset` from its top right corner.
+fn dotted(button: Button, dot: Option<Hsla>, inset: Pixels, cx: &App) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .child(button)
+        .children(dot.map(|color| {
+            div()
+                .absolute()
+                .top(inset)
+                .right(inset)
+                .size(px(8.))
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().background)
+                .bg(color)
+        }))
+        .into_any_element()
 }
 
 /// Open the account dialog.
@@ -594,7 +632,7 @@ impl AccountDialog {
         v_flex()
             .gap_3()
             .child(muted(intro, cx))
-            .child(Input::new(&self.email).disabled(self.busy()))
+            .child(ui::text_box(&self.email).disabled(self.busy()))
             .children(self.render_messages(cx))
             .child(
                 DialogFooter::new().child(cancel()).child(
@@ -617,7 +655,7 @@ impl AccountDialog {
                 format!("Enter the {CODE_LENGTH}-digit code we sent to {email}."),
                 cx,
             ))
-            .child(Input::new(&self.code).disabled(busy))
+            .child(ui::text_box(&self.code).disabled(busy))
             .children(self.render_messages(cx))
             .child(
                 h_flex()

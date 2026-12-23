@@ -2,11 +2,13 @@
 
 mod account_dialog;
 mod app;
+mod art_picker;
 mod card_detail;
 mod card_grid;
 mod catalog;
 mod collection_view;
 mod deck_editor;
+mod deck_name;
 mod decks_view;
 mod dialogs;
 mod filter_bar;
@@ -17,6 +19,7 @@ mod home_view;
 mod image_cache;
 mod mana;
 mod price_chart;
+mod profile_view;
 mod search_view;
 mod set_page;
 mod sets_view;

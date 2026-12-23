@@ -7,21 +7,26 @@
 //! ([`db::open_user`]), behind a mutex, and every core call is guarded so a
 //! panic becomes an error message.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task, Window};
+use mooligan_core::art::{self, Art};
 use mooligan_core::collection::{
     self, CollectionEntry, CollectionPage, ImportMode, ListOptions, Slot, Stats,
 };
 use mooligan_core::db;
 use mooligan_core::decklist::{Exported, ImportReport, Style};
-use mooligan_core::decks::{self, Deck, DeckList, DeckSummary, DeckUpdate};
+use mooligan_core::decks::price::{self, DeckPrice};
+use mooligan_core::decks::primer::{self, Primer};
+use mooligan_core::decks::tokens::{self, Token};
+use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckSummary, DeckUpdate};
 use mooligan_core::friends::{self, Owner, Snapshot};
 use mooligan_core::groups::{self, Added, Group, GroupSummary, ImportFrom, Kind, Memberships};
 use mooligan_core::legality::Issue;
-use mooligan_core::model::Board;
+use mooligan_core::model::{Board, Finish};
+use mooligan_core::settings;
 use mooligan_core::sync::Db;
 use rusqlite::Connection;
 
@@ -30,15 +35,30 @@ use crate::catalog::guard;
 #[derive(Clone)]
 pub struct UserData {
     conn: Arc<Mutex<Connection>>,
+    /// Settings to be written, see [`Self::queue_settings`].
+    settings: Arc<Mutex<BTreeMap<&'static str, String>>>,
 }
 
 /// Everything the deck editor shows about one deck.
 pub struct DeckPage {
     pub list: DeckList,
+    /// The art behind the header.
+    pub banner: Option<Art>,
     /// Empty when the deck is legal or has no format.
     pub issues: Vec<Issue>,
     /// Copies owned per Oracle id (any printing).
     pub owned: HashMap<String, u32>,
+    pub price: DeckPrice,
+    /// `None` if the catalog doesn't know them.
+    pub tokens: Option<Vec<Token>>,
+    pub primer: Primer,
+    /// A primer too long to save, as it was left.
+    pub primer_draft: Option<String>,
+}
+
+/// The setting with a deck's [`DeckPage::primer_draft`].
+fn draft_setting(deck: &str) -> String {
+    format!("primer_draft.{deck}")
 }
 
 /// One page of the collection plus its totals.
@@ -114,6 +134,7 @@ impl UserData {
         let conn = db::open_user(path, catalog).map_err(|e| e.to_string())?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            settings: Arc::default(),
         })
     }
 
@@ -122,11 +143,65 @@ impl UserData {
     pub fn from_connection(conn: Connection) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            settings: Arc::default(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Settings, see [`settings`].
+
+    /// What these are at one moment, those not written yet included.
+    pub fn settings<const N: usize>(&self, names: [&str; N]) -> Result<[Option<String>; N]> {
+        call!(self, |c| {
+            let queued = self.queued_settings().clone();
+            let mut values = [const { None }; N];
+            for (value, name) in values.iter_mut().zip(names) {
+                *value = match queued.get(name) {
+                    Some(value) => Some(value.clone()),
+                    None => settings::get(c, name)?,
+                };
+            }
+            Ok::<_, rusqlite::Error>(values)
+        })
+    }
+
+    /// Change settings, which [`Self::save_settings`] then writes. Doesn't
+    /// wait for the database, so this one can be called on the UI thread: the
+    /// order of the calls is the order of the changes, whenever they're saved.
+    pub fn queue_settings(&self, values: impl IntoIterator<Item = (&'static str, String)>) {
+        self.queued_settings().extend(values);
+    }
+
+    /// Write the settings that were queued by now. They stay queued if that
+    /// fails.
+    pub fn save_settings(&self) -> Result<()> {
+        call!(self, |c| {
+            // Under the database's lock, so that no older ones come after.
+            let queued = std::mem::take(&mut *self.queued_settings());
+            let write = || {
+                let tx = c.unchecked_transaction()?;
+                for (name, value) in &queued {
+                    settings::set(&tx, name, value)?;
+                }
+                tx.commit()
+            };
+            let written: rusqlite::Result<()> = write();
+            if written.is_err() {
+                let mut pending = self.queued_settings();
+                for (name, value) in queued {
+                    // Unless it was changed again meanwhile.
+                    pending.entry(name).or_insert(value);
+                }
+            }
+            written
+        })
+    }
+
+    fn queued_settings(&self) -> MutexGuard<'_, BTreeMap<&'static str, String>> {
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     // Decks.
@@ -160,7 +235,11 @@ impl UserData {
     }
 
     pub fn delete_deck(&self, id: &str) -> Result<()> {
-        call!(self, |c| decks::delete_deck(c, id))
+        call!(self, |c| {
+            decks::delete_deck(c, id)?;
+            settings::remove(c, &draft_setting(id))?;
+            Ok::<_, decks::Error>(())
+        })
     }
 
     /// The deck with its legality issues and owned counts, or `None` if it
@@ -172,10 +251,20 @@ impl UserData {
             };
             let issues = decks::check_legality(c, id)?;
             let owned = decks::owned_counts(c, id)?;
+            let price = price::price(c, &list, &owned)?;
+            let tokens = tokens::tokens(c, id)?;
+            let primer = Primer::new(&list.deck.description);
+            let primer_draft = settings::get(c, &draft_setting(id))?;
+            let banner = decks::banner(c, &list)?;
             Ok::<_, decks::Error>(Some(DeckPage {
                 list,
+                banner,
                 issues,
                 owned,
+                price,
+                tokens,
+                primer,
+                primer_draft,
             }))
         })
     }
@@ -184,49 +273,83 @@ impl UserData {
         call!(self, |c| decks::deck(c, id))
     }
 
-    pub fn add_to_deck(&self, deck: &str, board: Board, card_id: &str, delta: i32) -> Result<u32> {
-        call!(self, |c| decks::add_card(c, deck, board, card_id, delta))
+    pub fn add_to_deck(&self, deck: &str, slot: &decks::Slot, delta: i32) -> Result<u32> {
+        call!(self, |c| decks::add_card(c, deck, slot, delta))
     }
 
-    pub fn set_deck_quantity(
-        &self,
-        deck: &str,
-        board: Board,
-        card_id: &str,
-        quantity: u32,
-    ) -> Result<()> {
-        call!(self, |c| decks::set_quantity(
-            c, deck, board, card_id, quantity
-        ))
+    pub fn set_deck_quantity(&self, deck: &str, slot: &decks::Slot, quantity: u32) -> Result<()> {
+        call!(self, |c| decks::set_quantity(c, deck, slot, quantity))
     }
 
     pub fn move_card(
         &self,
         deck: &str,
-        card_id: &str,
-        from: Board,
+        slot: &decks::Slot,
         to: Board,
         quantity: u32,
     ) -> Result<()> {
-        call!(self, |c| decks::move_card(
-            c, deck, card_id, from, to, quantity
-        ))
+        call!(self, |c| decks::move_card(c, deck, slot, to, quantity))
     }
 
-    pub fn set_printing(
+    /// Turn `quantity` copies in a slot into another finish.
+    pub fn set_finish(
         &self,
         deck: &str,
-        board: Board,
-        card_id: &str,
-        new_card_id: &str,
+        slot: &decks::Slot,
+        finish: Finish,
+        quantity: u32,
     ) -> Result<()> {
-        call!(self, |c| decks::set_printing(
-            c,
-            deck,
-            board,
-            card_id,
-            new_card_id
-        ))
+        call!(self, |c| decks::set_finish(c, deck, slot, finish, quantity))
+    }
+
+    pub fn set_printing(&self, deck: &str, slot: &decks::Slot, new_card_id: &str) -> Result<()> {
+        call!(self, |c| decks::set_printing(c, deck, slot, new_card_id))
+    }
+
+    /// Save the primer, instead of any draft of it.
+    pub fn set_primer(&self, deck: &str, text: &str) -> Result<()> {
+        let update = DeckUpdate {
+            description: Some(text.to_string()),
+            ..Default::default()
+        };
+        call!(self, |c| {
+            decks::update_deck(c, deck, &update)?;
+            settings::remove(c, &draft_setting(deck))?;
+            Ok::<_, decks::Error>(())
+        })
+    }
+
+    /// Keep a primer that can't be saved, on this device, or forget it.
+    pub fn set_primer_draft(&self, deck: &str, text: Option<&str>) -> Result<()> {
+        let name = draft_setting(deck);
+        call!(self, |c| match text {
+            Some(text) => settings::set(c, &name, text),
+            None => settings::remove(c, &name),
+        })
+    }
+
+    /// Use the art of `card_id` as the deck's banner, or the usual again.
+    pub fn set_deck_banner(&self, deck: &str, card_id: Option<String>) -> Result<()> {
+        let update = DeckUpdate {
+            banner_card_id: Some(card_id),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, deck, &update).map(drop))
+    }
+
+    /// Change what part of the banner shows, or go back to the usual.
+    pub fn set_banner_position(&self, deck: &str, position: Option<i64>) -> Result<()> {
+        let update = DeckUpdate {
+            banner_position: Some(position),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, deck, &update).map(drop))
+    }
+
+    /// The printing to show for a card named in the primer of a deck with
+    /// these cards; see [`primer::find_card`].
+    pub fn primer_card(&self, cards: &[DeckCard], name: &str) -> Result<Option<String>> {
+        call!(self, |c| primer::find_card(c, cards, name))
     }
 
     pub fn import_deck(
@@ -242,8 +365,9 @@ impl UserData {
         call!(self, |c| decks::replace_from_text(c, id, text))
     }
 
-    pub fn export_deck(&self, id: &str, style: Style) -> Result<Exported> {
-        call!(self, |c| decks::export_text(c, id, style))
+    /// `finishes`: with the foil and etched cards marked.
+    pub fn export_deck(&self, id: &str, style: Style, finishes: bool) -> Result<Exported> {
+        call!(self, |c| decks::export_text(c, id, style, finishes))
     }
 
     // Collection.
@@ -349,6 +473,18 @@ impl UserData {
 
     pub fn export_group(&self, id: &str, style: Style) -> Result<Exported> {
         call!(self, |c| groups::export_text(c, id, style))
+    }
+
+    // Card art, for the profile's pictures.
+
+    /// `None` if the catalog doesn't have it.
+    pub fn art(&self, card_id: &str) -> Result<Option<Art>> {
+        call!(self, |c| art::get(c, card_id))
+    }
+
+    /// Art to pick from, see [`art::find`].
+    pub fn find_art(&self, query: &str, deck: Option<&str>, limit: usize) -> Result<Vec<Art>> {
+        call!(self, |c| art::find(c, query, deck, limit))
     }
 
     // Friends (local copies of what the server last said).

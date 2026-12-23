@@ -6,6 +6,7 @@
 //! [`catalog`]) and the user's data (decks, collection; see
 //! [`db::open_user`]), which attaches the catalog read-only.
 
+pub mod art;
 pub mod cards;
 pub mod catalog;
 pub mod collection;
@@ -24,4 +25,5 @@ pub mod news;
 pub mod prices;
 pub mod search;
 pub mod sets;
+pub mod settings;
 pub mod sync;

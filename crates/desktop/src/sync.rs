@@ -596,6 +596,14 @@ impl Backend {
                     };
                     Acted::Profile(server.update_profile(&update)?)
                 }
+                FriendAction::SetPicture(picture, card_id) => {
+                    let mut update = ProfileUpdate::default();
+                    match picture {
+                        Picture::Avatar => update.avatar_card_id = Some(card_id.clone()),
+                        Picture::Banner => update.banner_card_id = Some(card_id.clone()),
+                    }
+                    Acted::Profile(server.update_profile(&update)?)
+                }
                 FriendAction::SendRequest(name) => {
                     Acted::Request(server.send_friend_request(name)?)
                 }
@@ -621,7 +629,18 @@ impl Backend {
                 }
             })
         });
-        self.check_expired(&session, result)
+        let acted = self.check_expired(&session, result)?;
+        // A server from before pictures ignores them, without an error.
+        if let (FriendAction::SetPicture(picture, card_id), Acted::Profile(profile)) =
+            (action, &acted)
+            && picture.of(profile) != card_id.as_deref()
+        {
+            return Err(Failure::new(
+                FailureKind::Other,
+                "the account server is too old to keep profile pictures",
+            ));
+        }
+        Ok(acted)
     }
 }
 
@@ -634,13 +653,32 @@ pub enum Acted {
     Request(RequestOutcome),
 }
 
-/// Something the user does about friends. Ids are the other person's
-/// account id.
+/// The pictures of a profile: the art of a card each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    Avatar,
+    Banner,
+}
+
+impl Picture {
+    /// The printing `profile` uses for it.
+    pub fn of(self, profile: &Profile) -> Option<&str> {
+        match self {
+            Picture::Avatar => profile.avatar_card_id.as_deref(),
+            Picture::Banner => profile.banner_card_id.as_deref(),
+        }
+    }
+}
+
+/// Something the user does about friends or their own profile. Ids are the
+/// other person's account id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FriendAction {
     /// Already normalized.
     SetUsername(String),
     SetVisibility(Visibility),
+    /// To the art of this printing, or to none.
+    SetPicture(Picture, Option<String>),
     SendRequest(String),
     Accept(String),
     /// Decline theirs, or cancel yours.

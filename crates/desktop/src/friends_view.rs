@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
@@ -556,7 +556,7 @@ impl FriendsView {
                 .child(
                     div()
                         .flex_1()
-                        .child(Input::new(&self.username).disabled(busy)),
+                        .child(ui::text_box(&self.username).disabled(busy)),
                 )
                 .child(
                     Button::new("friends-save-username")
@@ -585,7 +585,7 @@ impl FriendsView {
             let busy = self.username_task.is_some();
             v_flex()
                 .gap_2()
-                .child(Input::new(&self.username).small().disabled(busy))
+                .child(ui::text_box(&self.username).disabled(busy))
                 .child(
                     h_flex()
                         .gap_2()
@@ -689,7 +689,7 @@ impl FriendsView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.add).small().disabled(busy)),
+                            .child(ui::text_box(&self.add).disabled(busy)),
                     )
                     .child(
                         Button::new("friends-add")

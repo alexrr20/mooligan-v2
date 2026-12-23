@@ -212,6 +212,12 @@ impl ImageStore {
             return ImageState::Ready(path);
         }
 
+        if !url.starts_with("https://") {
+            eprintln!("image {}: not an https url: {url}", key.file_name());
+            self.entries.insert(key.clone(), Entry::Failed);
+            return ImageState::Unavailable;
+        }
+
         self.seq += 1;
         let job = Job {
             key: key.clone(),
@@ -315,9 +321,6 @@ fn download_worker(queue: &Queue, tx: &mpsc::UnboundedSender<Done>, agent: &ureq
 }
 
 fn download(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err(format!("not an https url: {url}"));
-    }
     let response = agent
         .get(url)
         .header("Accept", "image/*")
@@ -344,6 +347,8 @@ fn download(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
 /// of the app (~1.3 MB each at "normal" size), which adds up quickly while
 /// searching. Pass this to `img(..).image_cache(..)`.
 pub struct LruImageCache {
+    /// What it's made for.
+    usual: usize,
     capacity: usize,
     /// Most recently used last.
     order: Vec<u64>,
@@ -361,10 +366,18 @@ impl LruImageCache {
         })
         .detach();
         Self {
+            usual: capacity,
             capacity,
             order: Vec::with_capacity(capacity),
             items: HashMap::with_capacity(capacity),
         }
+    }
+
+    /// Make room for at least `images`, until this is called again. A view
+    /// that draws more of them at once than are kept would decode them over
+    /// and over.
+    pub fn reserve(&mut self, images: usize) {
+        self.capacity = self.usual.max(images);
     }
 }
 
@@ -384,7 +397,7 @@ impl ImageCache for LruImageCache {
             return item.use_image(window);
         }
 
-        if self.order.len() >= self.capacity {
+        while self.order.len() >= self.capacity {
             let oldest = self.order.remove(0);
             if let Some(item) = self.items.remove(&oldest)
                 && let Some(Ok(image)) = item.get()

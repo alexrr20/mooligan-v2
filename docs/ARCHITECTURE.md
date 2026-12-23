@@ -62,7 +62,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 - Searchable fully offline with Scryfall's full search syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`. Some results still differ slightly from scryfall.com; see [SEARCH_PARITY.md](SEARCH_PARITY.md).
 - For people who don't know the syntax, the Search tab has filter controls (colors, type, mana value, set, …). The query text is their only state: `crates/core/src/search/filters.rs` reads the filters out of a query and edits single terms in it, so typing and clicking stay in step and any UI can reuse it.
 - Card images are fetched on demand from Scryfall's image CDN and cached on disk.
-- Mana and card symbols are Scryfall's SVGs, bundled in the desktop app (`crates/desktop/assets/mana`) so they show offline and without a delay.
+- Mana and card symbols are Scryfall's SVGs, bundled in the desktop app (`crates/desktop/assets/mana`) so they show offline and without a delay. Card type symbols are from the Mana font (`crates/desktop/assets/types`).
 - The set list (`/sets`, announced sets included) is imported along with the cards. `mooligan sets` refreshes it alone, at most one request a day, to pick up new announcements. The Sets tab lays it out as a timeline (`crates/core/src/sets.rs`): upcoming sets first, then by year, with tokens, promos and other companions under their parent set. Each set has a page with every printing in it, in collector number order.
 
 ### Price history (read-only, local)
@@ -82,17 +82,29 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 
 The desktop app opens on it (`crates/desktop/src/home_view.rs`): the latest big set and the next ones (`sets::featured`), the latest decks, the news, friend requests, the collection's totals, and the week's biggest price changes among cards in the collection and in decks (`prices::changes`, as recent as the last `mooligan prices`).
 
+### Profile
+
+The page of the signed-in account (`crates/desktop/src/profile_view.rs`): an avatar and a banner, its username, totals, decks, and the most valuable cards of the collection. It isn't a tab: the account button at the right of the title bar opens it, and the page has a button for the account dialog (syncing, devices, signing out). A profile belongs to an account, so signed out there's none, and the button leads to signing in.
+
+- Both pictures are the art of a card, picked in a dialog that searches with the full syntax and suggests the user's own cards first (`crates/core/src/art`). Only the printing's id is stored, so there are no uploads to keep or moderate, and the artist is credited where the art is shown, as Scryfall asks.
+- The server keeps them with the username (`Profile` in `crates/protocol`), so they are the same on every device. They are cached like the rest of [Social features](#social-features): the page shows offline, changing a picture needs a connection.
+- Only the account itself sees them. Showing friends each other's profile is still to do.
+
 ### User data (synced)
 
-Collections, groups of cards, decks, deck lists, game history, settings. (Friends' collections are cached in the same file but kept apart; see [Social features](#social-features).)
+Collections, groups of cards, decks, deck lists, game history, settings. (Friends' collections and the profile are cached in the same file but kept apart; see [Social features](#social-features).)
 
 User data lives in its own SQLite file (`user.sqlite`, next to the catalog by default), not in the catalog. Rebuilding or deleting the catalog never touches it, and sync only has to deal with this file. `db::open_user` opens it and attaches the catalog read-only as schema `catalog`. SQL names every table unqualified, so search and card lookups work on that connection too. The schema and its conventions are documented on `USER_SCHEMA_V1` in `crates/core/src/db.rs`.
 
-- **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe) and printing.
+- **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe), printing and finish, so foil and nonfoil copies of a card can be side by side. The finish counts for the price, not for legality. A deck's description is its **primer** (`decks/primer.rs`): Markdown in which `[[Card Name]]` links to the card. Its **banner**, the art behind the deck's header and on its tile, is picked like the [profile](#profile)'s and kept as a printing's id; without a pick it's the commander's art, or the main deck's most numerous card's (`decks::banner`). Dragging it moves the part of the art that shows, kept as a position until other art is picked.
+- **Deck views** (`decks/arrange.rs`; `crates/desktop/src/deck_editor`): a deck shows as a table, stacks or a grid. The main deck is grouped (type, mana value, color, rarity, set, or not), and every board sorted. How is a setting, the same for all decks.
+- **Prices** (`decks/price.rs`): the deck's total in USD without the maybeboard, and in the tooltip beside it the sideboard's part, the total without basic lands, with every card's cheapest playable printing, and of the copies that aren't in the collection.
+- **Tokens** (`decks/tokens.rs`): what the deck's cards make or use, from the related cards Scryfall lists for each printing. The import keeps those that are tokens, emblems, dungeons or markers in the catalog's `card_tokens`; catalogs from before that need another `mooligan import`.
 - **Collection** (`collection_cards`): one row per printing, finish, condition and language.
 - **Groups** (`card_groups`, `group_cards`): the user's own lists of cards, such as binders, a wishlist or cards to sell. A row in one is identified like a collection row and has its own quantity, and a card can be in several groups. A group's kind, picked when it's made, says what its cards are:
   - `owned`: copies in the collection. A group never holds more of them than the collection does; copies that leave the collection leave its groups (`groups::trim`, called by every collection write). A list imported into one takes copies from the collection and reports what it lacks, or adds new cards to both (`groups::import_text`).
   - `wanted`: cards to get. They are independent of the collection and don't count in its totals.
+- **Settings** (`crates/core/src/settings.rs`): small values by name in `user_meta`, such as how decks show their cards. Not synced: they are about this device.
 - **Text formats** (`crates/core/src/decklist`): Arena and MTGO deck lists, import and export, with names resolved against the catalog.
 - **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
 
@@ -110,7 +122,7 @@ Works in the core, CLI and desktop app; ready to deploy on Render ([DEPLOYING.md
 - **No queue.** The user database keeps a copy of the server's state as last seen, the *base* (`sync_*` tables). What has to be sent is the difference between it and the local tables, so writes need no bookkeeping.
 - **One round:** `POST /v1/sync` sends a batch of changes and a cursor. In one transaction the server applies the batch and returns every row changed since the cursor. Batches have an id and are applied at most once, so a lost answer is simply retried.
 - **Merging:** collection changes are differences that add up. Decks and groups, and the cards in them, are last write wins, by order of arrival. A deleted deck or group stays deleted. This only holds for a user's own data, not for trades (see below).
-- **Identity:** a slot is identified by what it is (printing, finish, condition, language; or deck, board, printing; in a group, the group too), because two offline devices can each create a row for it. Slot row ids never leave the device.
+- **Identity:** a slot is identified by what it is (printing, finish, condition, language; or deck, board, printing, finish; in a group, the group too), because two offline devices can each create a row for it. Slot row ids never leave the device.
 - **Accounts:** signing in is optional, and signed out the app makes no account requests. The first sign-in backs up the user database, keeps the decks and groups of both sides, and asks what to do if both have a collection. Signing out keeps all data.
 - **Several programs, one database:** the CLI and the desktop app can share the user database. A sync (all its rounds), signing in, signing out and deleting the account each hold an advisory lock on `<database>.sync-lock` from start to end; whoever finds it taken waits up to 15 seconds, then gives up with "another sync is running" (the desktop app tries again later, off the UI thread). Each round is also tied to the sign-in it began with and refused if that changed.
 - **Server:** no state outside Postgres, rate limits included, so instances can come and go. It knows nothing about cards. Every query is scoped by the user of the session. Accounts have storage limits, and emails a daily cap, as registration is open.
@@ -167,7 +179,7 @@ docs/
 5. **Friends.** Usernames, friend requests, blocking, collection visibility, read-only copies of friends' collections (core, CLI, desktop): *done*.
 6. **Trades.** Have and want lists, matching with friends, trade proposals.
 7. **iOS.** UniFFI bindings; SwiftUI app with search, decks, collection, friends, trades and a life counter.
-8. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, card scanning (Vision on iOS), Android.
+8. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, [card scanning](SCANNER_PLAN.md) (Mac experiments, then on-device recognition on iOS), Android.
 
 ## Legal
 
