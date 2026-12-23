@@ -118,7 +118,6 @@ pub struct DeckEditor {
     selected: Option<String>,
     pane: Pane,
     view: View,
-    save_view: Option<Task<()>>,
     /// The primer, while it's being written.
     draft: Option<Draft>,
     /// The name, while it's being changed.
@@ -184,7 +183,6 @@ impl DeckEditor {
             selected: None,
             pane: Pane::Cards,
             view: View::default(),
-            save_view: None,
             draft: None,
             renaming: None,
             moving_banner: None,
@@ -222,17 +220,20 @@ impl DeckEditor {
         }
         self.view = view;
         self.hovered = None;
+        view.queue(&self.user);
         let user = self.user.clone();
-        self.save_view = Some(run_in(
+        // Not stopped by leaving the deck.
+        run_in(
             window,
             cx,
-            move || view.save(&user),
+            move || user.save_settings(),
             |_, result, window, cx| {
                 if let Err(e) = result {
                     ui::notify_error(e, window, cx);
                 }
             },
-        ));
+        )
+        .detach();
         cx.notify();
     }
 
@@ -288,16 +289,19 @@ impl DeckEditor {
                 if !matches!(this.state, State::Loaded(_)) {
                     this.view = view;
                 }
-                if this.draft.as_ref().is_some_and(|d| d.saving) {
+                // What's saved is in what was loaded: saving starts another
+                // load, and drops the one before. What's still being saved may
+                // not be, nor get saved.
+                if this.draft.as_ref().is_some_and(|d| d.saved) {
                     this.draft = None;
                 }
-                if this.moving_banner.as_ref().is_some_and(|m| m.saving) {
+                if this.moving_banner.as_ref().is_some_and(|m| m.saved) {
                     this.moving_banner = None;
                 }
                 if let Some(edit) = this.renaming.clone() {
                     if let Ok(None) = result {
                         edit.update(cx, |edit, cx| edit.close(cx));
-                    } else if edit.read(cx).is_saving() {
+                    } else if edit.read(cx).is_saved() {
                         this.renaming = None;
                     }
                 }

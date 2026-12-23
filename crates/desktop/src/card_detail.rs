@@ -320,6 +320,7 @@ impl CardDetailView {
             .unwrap_or_else(|| page.card.id.clone());
         let card_id = page.card.id.clone();
         let slot = self.slot.clone();
+        let asked = slot.clone();
         self.owned_load = Some(run(
             cx,
             move || -> Result<Owned, String> {
@@ -364,11 +365,13 @@ impl CardDetailView {
                     slot,
                 })
             },
-            |this, result, cx| {
+            move |this, result, cx| {
                 match result {
                     Ok(owned) => {
-                        if let (Some(context), Some((_, Some(card)))) =
-                            (&mut this.slot, &owned.slot)
+                        // Not if it was changed meanwhile, to another finish.
+                        if this.slot == asked
+                            && let (Some(context), Some((_, Some(card)))) =
+                                (&mut this.slot, &owned.slot)
                             && context.slot.card_id == card.card_id
                         {
                             context.slot = card.slot();

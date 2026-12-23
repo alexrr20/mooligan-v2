@@ -42,8 +42,10 @@ pub(super) struct Reposition {
     travel: Rc<Cell<Pixels>>,
     /// Takes the keys.
     keys: FocusHandle,
-    /// Being written to the database: shown until the deck is loaded again.
-    pub(super) saving: bool,
+    /// Being written to the database.
+    saving: bool,
+    /// Written: shown until the deck is loaded again.
+    pub(super) saved: bool,
 }
 
 impl Reposition {
@@ -134,6 +136,7 @@ impl DeckEditor {
             travel: Rc::default(),
             keys,
             saving: false,
+            saved: false,
         });
         cx.notify();
     }
@@ -155,10 +158,12 @@ impl DeckEditor {
             Revision::decks_changed,
             move || user.set_banner_position(&deck, to),
             |this, result, window, cx| {
+                // Unless it was cancelled and begun again.
+                if let Some(moving) = this.moving_banner.as_mut().filter(|m| m.saving) {
+                    moving.saved = result.is_ok();
+                    moving.saving = moving.saved;
+                }
                 if let Err(e) = result {
-                    if let Some(moving) = &mut this.moving_banner {
-                        moving.saving = false;
-                    }
                     ui::notify_error(e, window, cx);
                     cx.notify();
                 }

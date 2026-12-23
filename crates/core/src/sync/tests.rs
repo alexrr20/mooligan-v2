@@ -128,6 +128,76 @@ fn deck_fields_merge_one_by_one_and_deletion_wins() {
 }
 
 #[test]
+fn a_banner_keeps_its_own_position() {
+    let banner = |card: Option<usize>, position| DeckUpdate {
+        banner_card_id: card.map(|i| Some(card_id(i))),
+        banner_position: position,
+        ..Default::default()
+    };
+    // One moves the art while the other picks another, whoever is first.
+    for order in [[0, 1, 0, 1], [1, 0, 1, 0]] {
+        let server = MemoryServer::default();
+        let devices = [signed_in(), signed_in()];
+        let deck = decks::create_deck(&devices[0], "Burn", None).unwrap().id;
+        decks::update_deck(&devices[0], &deck, &banner(Some(0), None)).unwrap();
+        for conn in &devices {
+            sync(conn, &server).unwrap();
+        }
+        decks::update_deck(&devices[0], &deck, &banner(None, Some(Some(500)))).unwrap();
+        decks::update_deck(&devices[1], &deck, &banner(Some(1), None)).unwrap();
+        for i in order {
+            sync(&devices[i], &server).unwrap();
+        }
+        // The last to arrive.
+        let want = match order[1] {
+            0 => (Some(card_id(0)), Some(500)),
+            _ => (Some(card_id(1)), None),
+        };
+        for conn in &devices {
+            let d = decks::deck(conn, &deck).unwrap().unwrap().deck;
+            assert_eq!((d.banner_card_id, d.banner_position), want);
+        }
+    }
+}
+
+#[test]
+fn an_edit_during_a_round_keeps_its_banners_position() {
+    let server = MemoryServer::default();
+    let (a, b) = (signed_in(), signed_in());
+    let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
+    sync(&a, &server).unwrap();
+    sync(&b, &server).unwrap();
+    let moved = DeckUpdate {
+        banner_card_id: Some(Some(card_id(0))),
+        banner_position: Some(Some(500)),
+        ..Default::default()
+    };
+    decks::update_deck(&a, &deck, &moved).unwrap();
+    sync(&a, &server).unwrap();
+
+    // Picked after the round began, so it's merged before it's sent.
+    let round = engine::begin(&b, &me(&b)).unwrap();
+    let page = server
+        .sync(&SyncRequest {
+            cursor: round.cursor,
+            epoch: round.epoch.clone(),
+            batch: None,
+        })
+        .unwrap();
+    let picked = DeckUpdate {
+        banner_card_id: Some(Some(card_id(1))),
+        ..Default::default()
+    };
+    decks::update_deck(&b, &deck, &picked).unwrap();
+    engine::finish(&b, &round, &[page]).unwrap().unwrap();
+    let d = decks::deck(&b, &deck).unwrap().unwrap().deck;
+    assert_eq!(
+        (d.banner_card_id, d.banner_position),
+        (Some(card_id(1)), None)
+    );
+}
+
+#[test]
 fn groups_follow_the_account_and_its_collection() {
     let server = MemoryServer::default();
     let (a, b) = (signed_in(), signed_in());

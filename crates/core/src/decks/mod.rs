@@ -87,7 +87,7 @@ pub struct DeckSummary {
     pub color_identity: u8,
     /// Art for a tile, the same as the deck's [`banner`]: the printing picked
     /// for it, else the first commander, else the main deck's most numerous
-    /// non-land card; `art_crop` URL.
+    /// non-land card, in any printing and finish; `art_crop` URL.
     pub cover_image: Option<String>,
 }
 
@@ -300,29 +300,28 @@ pub fn list_decks(conn: &Connection) -> Result<Vec<DeckSummary>, Error> {
     // rows for dozens of decks, aggregated below.
     let rows: Vec<TileRow> = conn
         .prepare_cached(
-            "SELECT dc.deck_id, dc.board, dc.quantity, dc.oracle_id,
-                    c.id IS NOT NULL, c.name, c.type_line, c.color_identity, i.art_crop
+            "SELECT dc.deck_id, dc.board, dc.quantity, dc.oracle_id, dc.card_id,
+                    c.id, c.name, c.type_line, c.color_identity
              FROM deck_cards dc
              JOIN decks d ON d.id = dc.deck_id AND d.deleted_at IS NULL
              LEFT JOIN cards c ON c.id = dc.card_id
-             LEFT JOIN card_images i ON i.card_id = dc.card_id
              WHERE dc.deleted_at IS NULL AND dc.board != 'maybe'",
         )?
         .query_map([], tile_row)?
         .collect::<Result<_, _>>()?;
 
-    let mut covers: Vec<Covers> = vec![Covers::default(); summaries.len()];
+    let mut covers: Vec<Covers> = summaries.iter().map(|_| Covers::default()).collect();
     for mut row in rows {
         let (Some(&i), Some(board)) = (index.get(&row.deck_id), Board::from_key(&row.board)) else {
             continue;
         };
-        if !row.in_catalog
+        if row.shown.is_none()
             && let Some(f) = fallback_facts(conn, &row.oracle_id)?
         {
+            row.shown = Some(f.summary.id);
             row.name = Some(f.summary.name);
             row.type_line = f.summary.type_line;
             row.color_identity = Some(f.color_identity);
-            row.art_crop = f.art_crop;
         }
         let s = &mut summaries[i];
         match board {
@@ -333,14 +332,21 @@ pub fn list_decks(conn: &Connection) -> Result<Vec<DeckSummary>, Error> {
         if matches!(board, Board::Main | Board::Commander | Board::Companion) {
             s.color_identity |= row.color_identity.unwrap_or(0);
         }
-        covers[i].consider(board, &row);
+        if let (Some(shown), Some(name)) = (row.shown, row.name) {
+            covers[i].consider(Copies {
+                board,
+                quantity: row.quantity,
+                oracle_id: &row.oracle_id,
+                card_id: &row.card_id,
+                shown: &shown,
+                name: &name,
+                type_line: row.type_line.as_deref(),
+            });
+        }
     }
     for (s, c) in summaries.iter_mut().zip(covers) {
-        let picked = match &s.deck.banner_card_id {
-            Some(id) => art::get(conn, id)?.map(|art| art.url),
-            None => None,
-        };
-        s.cover_image = picked.or_else(|| c.image());
+        let art = picked_or_usual(conn, &s.deck, || c.usual())?;
+        s.cover_image = art.map(|art| art.url);
     }
     Ok(summaries)
 }
@@ -943,13 +949,12 @@ struct CardFacts {
     cmc: f64,
     colors: u8,
     color_identity: u8,
-    art_crop: Option<String>,
     finishes: Vec<Finish>,
 }
 
 /// Columns read by [`facts_row`], over `cards c LEFT JOIN card_images i`.
 fn facts_columns() -> String {
-    format!("{SUMMARY_COLUMNS}, c.cmc, c.colors, c.color_identity, i.art_crop, c.finishes")
+    format!("{SUMMARY_COLUMNS}, c.cmc, c.colors, c.color_identity, c.finishes")
 }
 
 /// A row selecting [`facts_columns`] first; `None` when the `LEFT JOIN`
@@ -963,13 +968,12 @@ fn facts_row(r: &Row) -> rusqlite::Result<Option<CardFacts>> {
         cmc: r.get(15)?,
         colors: r.get(16)?,
         color_identity: r.get(17)?,
-        art_crop: r.get(18)?,
-        finishes: Finish::list(&r.get::<_, String>(19)?),
+        finishes: Finish::list(&r.get::<_, String>(18)?),
     }))
 }
 
 /// Number of columns [`facts_columns`] selects.
-const FACTS_LEN: usize = 20;
+const FACTS_LEN: usize = 19;
 
 /// Facts of an Oracle card's default printing, for slots whose printing
 /// has left the catalog. Rare, so one query per such slot is fine.
@@ -1077,11 +1081,12 @@ struct TileRow {
     board: String,
     quantity: u32,
     oracle_id: String,
-    in_catalog: bool,
+    card_id: String,
+    /// The printing the facts below are of, if the catalog has it.
+    shown: Option<String>,
     name: Option<String>,
     type_line: Option<String>,
     color_identity: Option<u8>,
-    art_crop: Option<String>,
 }
 
 fn tile_row(r: &Row) -> rusqlite::Result<TileRow> {
@@ -1090,53 +1095,81 @@ fn tile_row(r: &Row) -> rusqlite::Result<TileRow> {
         board: r.get(1)?,
         quantity: r.get(2)?,
         oracle_id: r.get(3)?,
-        in_catalog: r.get(4)?,
-        name: r.get(5)?,
-        type_line: r.get(6)?,
-        color_identity: r.get(7)?,
-        art_crop: r.get(8)?,
+        card_id: r.get(4)?,
+        shown: r.get(5)?,
+        name: r.get(6)?,
+        type_line: r.get(7)?,
+        color_identity: r.get(8)?,
     })
 }
 
-/// A cover candidate: its sort key (lowest wins) and `art_crop` URL.
-type Candidate<K> = Option<(K, Option<String>)>;
+/// A slot, as [`Covers`] needs it.
+struct Copies<'a> {
+    board: Board,
+    quantity: u32,
+    oracle_id: &'a str,
+    card_id: &'a str,
+    /// The printing whose art to use: the slot's, or another one if that has
+    /// left the catalog.
+    shown: &'a str,
+    name: &'a str,
+    type_line: Option<&'a str>,
+}
 
-/// Cover art candidates of one deck.
-#[derive(Clone, Default)]
+/// Finds the card whose art a deck shows if none was picked.
+#[derive(Default)]
 struct Covers {
-    /// The commander first by (folded) name.
-    commander: Candidate<String>,
-    /// The most numerous main-deck non-land, then first by name.
-    main: Candidate<(std::cmp::Reverse<u32>, String)>,
+    /// The commander first by (folded) name, then printing, and the printing
+    /// to show.
+    commander: Option<((String, String), String)>,
+    /// The main deck's non-lands, by Oracle id.
+    main: HashMap<String, CoverCard>,
+}
+
+#[derive(Default)]
+struct CoverCard {
+    /// Folded.
+    name: String,
+    /// In every printing and finish.
+    copies: u32,
+    /// By printing: its copies in every finish, and the printing to show.
+    printings: HashMap<String, (u32, String)>,
 }
 
 impl Covers {
-    fn consider(&mut self, board: Board, row: &TileRow) {
-        let Some(name) = &row.name else {
-            return;
-        };
-        let name = text::fold(name);
-        match board {
+    fn consider(&mut self, slot: Copies) {
+        let name = text::fold(slot.name);
+        match slot.board {
             Board::Commander => {
-                if self.commander.as_ref().is_none_or(|(n, _)| name < *n) {
-                    self.commander = Some((name, row.art_crop.clone()));
+                let key = (name, slot.card_id.to_string());
+                if self.commander.as_ref().is_none_or(|(k, _)| key < *k) {
+                    self.commander = Some((key, slot.shown.to_string()));
                 }
             }
-            Board::Main if !is_land(row.type_line.as_deref()) => {
-                let key = (std::cmp::Reverse(row.quantity), name);
-                if self.main.as_ref().is_none_or(|(k, _)| key < *k) {
-                    self.main = Some((key, row.art_crop.clone()));
-                }
+            Board::Main if !is_land(slot.type_line) => {
+                let card = self.main.entry(slot.oracle_id.to_string()).or_default();
+                card.name = name;
+                card.copies = card.copies.saturating_add(slot.quantity);
+                let (copies, shown) = card.printings.entry(slot.card_id.to_string()).or_default();
+                *copies = copies.saturating_add(slot.quantity);
+                *shown = slot.shown.to_string();
             }
             _ => {}
         }
     }
 
-    fn image(self) -> Option<String> {
-        match self.commander {
-            Some((_, art)) => art,
-            None => self.main.and_then(|(_, art)| art),
+    /// The printing to show: the commander, else the most numerous card, then
+    /// first by name, in the printing there's most of.
+    fn usual(self) -> Option<String> {
+        if let Some((_, shown)) = self.commander {
+            return Some(shown);
         }
+        let (_, card) = (self.main.into_iter()).min_by(|(a_id, a), (b_id, b)| {
+            (b.copies.cmp(&a.copies)).then_with(|| (&a.name, a_id).cmp(&(&b.name, b_id)))
+        })?;
+        let (_, (_, shown)) = (card.printings.into_iter())
+            .min_by(|(a_id, (a, _)), (b_id, (b, _))| b.cmp(a).then_with(|| a_id.cmp(b_id)))?;
+        Some(shown)
     }
 }
 
@@ -1145,26 +1178,38 @@ impl Covers {
 /// first commander's, else the main deck's most numerous non-land card's.
 /// `None` if there's no such card or art.
 pub fn banner(conn: &Connection, list: &DeckList) -> rusqlite::Result<Option<Art>> {
-    if let Some(picked) = &list.deck.banner_card_id
+    picked_or_usual(conn, &list.deck, || {
+        let mut covers = Covers::default();
+        for slot in &list.cards {
+            if let Some(card) = &slot.card {
+                covers.consider(Copies {
+                    board: slot.board,
+                    quantity: slot.quantity,
+                    oracle_id: &slot.oracle_id,
+                    card_id: &slot.card_id,
+                    shown: &card.id,
+                    name: &card.name,
+                    type_line: card.type_line.as_deref(),
+                });
+            }
+        }
+        covers.usual()
+    })
+}
+
+/// The art of the printing picked for a deck, else of the `usual` one.
+fn picked_or_usual(
+    conn: &Connection,
+    deck: &Deck,
+    usual: impl FnOnce() -> Option<String>,
+) -> rusqlite::Result<Option<Art>> {
+    if let Some(picked) = &deck.banner_card_id
         && let Some(art) = art::get(conn, picked)?
     {
         return Ok(Some(art));
     }
-    // By board, then by name.
-    let known = |board: Board| {
-        (list.cards.iter())
-            .filter(move |c| c.board == board)
-            .filter_map(|c| Some((c.quantity, c.card.as_ref()?)))
-    };
-    let card = known(Board::Commander).next().or_else(|| {
-        known(Board::Main)
-            .filter(|(_, card)| !is_land(card.type_line.as_deref()))
-            // The first of the most numerous: `max_by_key` takes the last.
-            .rev()
-            .max_by_key(|(quantity, _)| *quantity)
-    });
-    match card {
-        Some((_, card)) => art::get(conn, &card.id),
+    match usual() {
+        Some(id) => art::get(conn, &id),
         None => Ok(None),
     }
 }

@@ -359,7 +359,8 @@ pub struct DeckChange {
     )]
     pub banner_card_id: Option<Option<String>>,
     /// What part of that art shows, 0 (its top) to [`MAX_BANNER_POSITION`]
-    /// (its bottom). `Some(None)` (JSON `null`) goes back to the usual.
+    /// (its bottom). `Some(None)` (JSON `null`) goes back to the usual. Sent
+    /// whenever the banner is, and the banner with it: it's for that art only.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

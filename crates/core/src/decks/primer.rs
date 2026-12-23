@@ -100,7 +100,8 @@ pub fn find_card(
         })
     });
     if let Some(card) = in_deck {
-        return Ok(Some(card.card_id.clone()));
+        // Another one's, if the deck's has left the catalog.
+        return Ok(card.card.as_ref().map(|c| c.id.clone()));
     }
     // With a quantity, so names that start with a number stay names.
     let list = decklist::parse(&format!("1 {name}"));
@@ -164,5 +165,10 @@ mod tests {
         assert_eq!(find("Goblin Guide").as_deref(), Some("guide"));
         assert_eq!(find("No Such Card"), None);
         assert_eq!(find("Deck"), None);
+
+        // A printing that left the catalog can't be shown.
+        conn.execute("DELETE FROM cards WHERE id = ?1", [other])
+            .unwrap();
+        assert_eq!(find("Lightning Bolt"), Some(default));
     }
 }

@@ -964,6 +964,12 @@ fn a_banner_is_the_pick_or_the_usual() {
     assert_eq!(banner().as_deref(), Some("guide"));
     add(Board::Main, "bolt-m10", 1);
     assert_eq!(banner().as_deref(), Some("bolt-m10"));
+    // Copies count together whatever their finish and printing.
+    add(Board::Main, "guide", 2);
+    assert_eq!(banner().as_deref(), Some("guide"));
+    add_card(&conn, &id, &foil(Board::Main, "bolt-m10"), 1).unwrap();
+    add(Board::Main, "bolt-2xm", 3);
+    assert_eq!(banner().as_deref(), Some("bolt-m10"));
     add(Board::Commander, "krenko", 1);
     assert_eq!(banner().as_deref(), Some("krenko"));
 

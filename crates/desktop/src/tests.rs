@@ -22,6 +22,7 @@ use mooligan_core::model::{Board, Finish};
 use mooligan_core::news::{self, Feed};
 use mooligan_core::settings;
 use mooligan_core::sync::account::{self, CollectionChoice};
+use mooligan_core::sync::protocol::MAX_DECK_DESCRIPTION;
 use mooligan_core::sync::protocol::validate::normalize_username;
 use mooligan_core::sync::protocol::{
     Account, BlockedPerson, CollectionRow, Device, ErrorBody, ErrorCode, Export, Friend,
@@ -2074,6 +2075,149 @@ fn a_deck_has_a_primer(cx: &mut TestAppContext) {
     ui.click("primer-save");
     let after = ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.updated_at);
     assert_eq!(before, after);
+}
+
+/// Make every change to a deck fail, or work again.
+fn break_decks(ui: &Ui, broken: bool) {
+    ui.db(|c| {
+        c.execute_batch(match broken {
+            true => {
+                "CREATE TEMP TRIGGER broken BEFORE UPDATE ON main.decks
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            }
+            false => "DROP TRIGGER broken",
+        })
+        .unwrap()
+    });
+}
+
+impl Ui<'_> {
+    /// Click `id` while the decks are being loaded again.
+    fn click_during_a_reload(&mut self, id: &str) {
+        let id = SharedString::from(id.to_string());
+        self.window
+            .update(self.cx, |_, window, cx| {
+                window.click(id, cx);
+                user_data::Revision::decks_changed(cx);
+            })
+            .unwrap();
+        self.frame();
+    }
+}
+
+#[gpui_kit::test(iterations = 20)]
+fn a_primer_that_cant_be_saved_stays(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.click_id(("deck-pane", 2usize));
+    ui.click("primer-write");
+    ui.input("Win.");
+    break_decks(&ui, true);
+    ui.click_during_a_reload("primer-save");
+    assert!(ui.has("primer-save"));
+    assert_eq!(ui.notifications(), 1);
+    break_decks(&ui, false);
+    ui.click("primer-save");
+    assert!(!ui.has("primer-save"));
+    let saved = ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck);
+    assert_eq!(saved.description, "Win.");
+}
+
+#[gpui_kit::test(iterations = 20)]
+fn a_banner_that_cant_be_saved_stays(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.edit(with_art);
+    ui.frame();
+    ui.pick("deck-more", 4);
+    ui.press("down");
+    break_decks(&ui, true);
+    ui.click_during_a_reload("banner-save");
+    assert!(ui.has("banner-handle"));
+    break_decks(&ui, false);
+    ui.click("banner-save");
+    assert!(!ui.has("banner-handle"));
+    let saved = ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck);
+    assert!(saved.banner_position.is_some());
+}
+
+#[gpui_kit::test]
+fn a_primer_thats_too_long_is_kept_as_a_draft(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    let saved = |ui: &Ui| ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.description);
+    let draft = |ui: &Ui| ui.user.deck_page(&deck).unwrap().unwrap().primer_draft;
+    // As long as they get.
+    let full =
+        "Win now!\n".repeat(MAX_DECK_DESCRIPTION / 9 + 1)[..MAX_DECK_DESCRIPTION].to_string();
+    ui.edit(|c| {
+        let update = DeckUpdate {
+            description: Some(full.clone()),
+            ..DeckUpdate::default()
+        };
+        decks::update_deck(c, &deck, &update).unwrap();
+    });
+    ui.frame();
+    ui.click_id(("deck-pane", 2usize));
+    ui.click("primer-edit");
+    ui.input("ab");
+    ui.click("deck-back");
+    assert_eq!(saved(&ui), full);
+    let kept = draft(&ui).unwrap();
+    assert_eq!(kept.len(), MAX_DECK_DESCRIPTION + 2);
+
+    // It's still there to go on with, or to drop.
+    ui.open_deck(&deck);
+    ui.click_id(("deck-pane", 2usize));
+    ui.click("primer-edit");
+    ui.input("c");
+    ui.click("deck-back");
+    assert_eq!(draft(&ui).unwrap().len(), MAX_DECK_DESCRIPTION + 3);
+    ui.open_deck(&deck);
+    ui.click_id(("deck-pane", 2usize));
+    ui.click("primer-edit");
+    ui.click("primer-cancel");
+    ui.press("enter");
+    assert_eq!(draft(&ui), None);
+    assert_eq!(saved(&ui), full);
+
+    // Saving one that fits replaces it.
+    ui.user.set_primer_draft(&deck, Some("Short")).unwrap();
+    ui.edit(|_| ());
+    ui.frame();
+    ui.click("primer-edit");
+    ui.click("primer-save");
+    assert_eq!((saved(&ui).as_str(), draft(&ui)), ("Short", None));
+}
+
+#[gpui_kit::test(iterations = 20)]
+fn the_last_view_picked_is_kept(cx: &mut TestAppContext) {
+    let (mut ui, _, _) = with_deck(cx);
+    ui.window
+        .update(ui.cx, |_, window, cx| {
+            for layout in [1usize, 0, 2] {
+                window.click(("deck-layout", layout), cx);
+            }
+            window.click("deck-back", cx);
+        })
+        .unwrap();
+    ui.frame();
+    let saved = ui.db(|c| settings::get(c, "deck_layout").unwrap());
+    assert_eq!(saved.as_deref(), Some("grid"));
+}
+
+#[gpui_kit::test(iterations = 20)]
+fn a_finish_changed_during_a_reload_stays(cx: &mut TestAppContext) {
+    let (mut ui, _, _) = with_deck(cx);
+    ui.click(&format!("row-main-{}", card_id(0)));
+    ui.sees("In Burn: 2");
+    // The load begins before the click, and may end before what it writes.
+    ui.cx.update(user_data::Revision::decks_changed);
+    ui.window
+        .update(ui.cx, |_, window, cx| window.click("slot-finish", cx))
+        .unwrap();
+    ui.frame();
+    ui.sees("In Burn: 2");
+    ui.sees("Main deck · Foil");
+    ui.click("slot-add");
+    ui.sees("In Burn: 3");
 }
 
 #[gpui_kit::test]

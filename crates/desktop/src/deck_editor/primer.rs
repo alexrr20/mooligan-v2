@@ -29,8 +29,10 @@ pub(super) struct Draft {
     text: Entity<TextareaState>,
     /// What it was before.
     before: String,
-    /// Being written to the database: shown until the deck is loaded again.
-    pub(super) saving: bool,
+    /// Being written to the database.
+    saving: bool,
+    /// Written: shown until the deck is loaded again.
+    pub(super) saved: bool,
 }
 
 impl Draft {
@@ -51,9 +53,10 @@ impl DeckEditor {
             return;
         };
         let before = page.list.deck.description.clone();
+        let start = page.primer_draft.clone().unwrap_or(before.clone());
         let text = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx).placeholder(EXAMPLE);
-            state.set_value(before.clone(), window, cx);
+            state.set_value(start, window, cx);
             state
         });
         // For the count of characters.
@@ -63,6 +66,7 @@ impl DeckEditor {
             text,
             before,
             saving: false,
+            saved: false,
         });
         cx.notify();
     }
@@ -72,8 +76,7 @@ impl DeckEditor {
             return;
         };
         let Some(text) = draft.change(cx) else {
-            self.draft = None;
-            cx.notify();
+            self.close_draft(window, cx);
             return;
         };
         draft.saving = true;
@@ -84,10 +87,11 @@ impl DeckEditor {
             Revision::decks_changed,
             move || user.set_primer(&deck, &text),
             |this, result, window, cx| {
+                if let Some(draft) = this.draft.as_mut().filter(|d| d.saving) {
+                    draft.saved = result.is_ok();
+                    draft.saving = draft.saved;
+                }
                 if let Err(e) = result {
-                    if let Some(draft) = &mut this.draft {
-                        draft.saving = false;
-                    }
                     ui::notify_error(e, window, cx);
                     cx.notify();
                 }
@@ -96,11 +100,21 @@ impl DeckEditor {
         cx.notify();
     }
 
+    /// Stop writing without saving, and forget what was kept of it.
+    fn close_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft = None;
+        if let State::Loaded(page) = &self.state
+            && page.primer_draft.is_some()
+        {
+            self.write(window, cx, |user, deck| user.set_primer_draft(deck, None));
+        }
+        cx.notify();
+    }
+
     fn discard_primer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let changed = (self.draft.as_ref()).is_some_and(|draft| draft.change(cx).is_some());
         if !changed {
-            self.draft = None;
-            cx.notify();
+            self.close_draft(window, cx);
             return;
         }
         let this = cx.entity().downgrade();
@@ -110,22 +124,25 @@ impl DeckEditor {
             "Discard",
             window,
             cx,
-            move |_, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.draft = None;
-                    cx.notify();
-                });
+            move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.close_draft(window, cx));
             },
         );
     }
 
     /// Save what's being written when the deck is left. Right here: there may
-    /// be no later, if the app is quitting.
+    /// be no later, if the app is quitting. One that's too long would reach other
+    /// devices cut short, so it's only kept to go on with.
     pub(super) fn keep_draft(&mut self, cx: &mut App) {
         let Some(text) = self.draft.take().and_then(|draft| draft.change(cx)) else {
             return;
         };
-        match self.user.set_primer(&self.deck_id, &text) {
+        let saved = if text.chars().count() > MAX_DECK_DESCRIPTION {
+            self.user.set_primer_draft(&self.deck_id, Some(&text))
+        } else {
+            self.user.set_primer(&self.deck_id, &text)
+        };
+        match saved {
             Ok(()) => Revision::decks_changed(cx),
             Err(e) => eprintln!("can't save the primer: {e}"),
         }
@@ -140,11 +157,12 @@ impl DeckEditor {
         let Some(draft) = &self.draft else {
             // There's one in the middle of the page otherwise.
             let written = !page.list.deck.description.trim().is_empty();
+            let label = edit_label(page, "Edit");
             let edit = written.then(|| {
                 Button::new("primer-edit")
                     .ghost()
                     .small()
-                    .label("Edit")
+                    .label(label)
                     .on_click(cx.listener(|this, _, window, cx| this.edit_primer(window, cx)))
                     .into_any_element()
             });
@@ -219,7 +237,7 @@ impl DeckEditor {
                     .outline()
                     .small()
                     .icon(IconName::Plus)
-                    .label("Write a primer")
+                    .label(edit_label(page, "Write a primer"))
                     .on_click(cx.listener(|this, _, window, cx| this.edit_primer(window, cx))),
             )
             .into_any_element();
@@ -260,7 +278,10 @@ impl DeckEditor {
             move || {
                 let found = user.primer_card(&cards, &name)?;
                 let found = found.ok_or_else(|| format!("There's no card called “{name}”"))?;
-                let slot = cards.iter().find(|c| c.card_id == found);
+                // Or the one it stands in for, if that has left the catalog.
+                let slot = (cards.iter().find(|c| c.card_id == found)).or_else(|| {
+                    (cards.iter()).find(|c| c.card.as_ref().is_some_and(|c| c.id == found))
+                });
                 Ok((slot.map(|c| c.slot()), found))
             },
             |this, result: Result<_, String>, window, cx| match result {
@@ -269,5 +290,13 @@ impl DeckEditor {
             },
         )
         .detach();
+    }
+}
+
+/// For the button to edit the primer: `usual`, unless there's a draft.
+fn edit_label(page: &DeckPage, usual: &'static str) -> &'static str {
+    match page.primer_draft {
+        Some(_) => "Continue draft",
+        None => usual,
     }
 }

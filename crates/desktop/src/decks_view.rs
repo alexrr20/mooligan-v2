@@ -96,7 +96,7 @@ impl DecksView {
                         && !decks.iter().any(|d| d.deck.id == id)
                     {
                         edit.update(cx, |edit, cx| edit.close(cx));
-                    } else if edit.read(cx).is_saving() {
+                    } else if edit.read(cx).is_saved() {
                         this.renaming = None;
                     }
                 }

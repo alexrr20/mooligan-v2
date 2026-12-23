@@ -24,6 +24,14 @@ pub fn set(conn: &Connection, name: &str, value: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub fn remove(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM user_meta WHERE key = ?1",
+        [format!("{PREFIX}{name}")],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +44,8 @@ mod tests {
         set(&conn, "layout", "grid").unwrap();
         set(&conn, "layout", "list").unwrap();
         assert_eq!(get(&conn, "layout").unwrap().as_deref(), Some("list"));
+        remove(&conn, "layout").unwrap();
+        assert_eq!(get(&conn, "layout").unwrap(), None);
         // Not the schema's own.
         assert_eq!(get(&conn, "schema_version").unwrap(), None);
     }

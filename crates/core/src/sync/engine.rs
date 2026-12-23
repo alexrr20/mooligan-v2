@@ -12,7 +12,8 @@
 //!    - collection: `local = remote + (local - base)`, so edits made
 //!      anywhere add up;
 //!    - deck slots and fields: `local = remote` where `local == base`;
-//!      otherwise the local edit stays and is sent next;
+//!      otherwise the local edit stays and is sent next. A deck's banner and
+//!      its position are one field: a position is for its art;
 //!    - groups and their cards: as decks and theirs. Then groups of owned
 //!      cards lose the copies the merged collection doesn't have
 //!      ([`groups::trim`]), which is a local edit, sent next.
@@ -552,14 +553,17 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
                 let base_description: String = r.get(8)?;
                 let base_banner: Option<String> = r.get(10)?;
                 let base_position: Option<i64> = r.get(12)?;
+                // Together, or the server could put this position on art
+                // picked elsewhere, or the other way round.
+                let moved = !deleted && (&banner, position) != (&base_banner, base_position);
                 DeckChange {
                     id: r.get(0)?,
                     name: (!deleted && name != base_name).then_some(name),
                     format: (!deleted && format != base_format).then_some(format),
                     description: (!deleted && description != base_description)
                         .then_some(description),
-                    banner_card_id: (!deleted && banner != base_banner).then_some(banner),
-                    banner_position: (!deleted && position != base_position).then_some(position),
+                    banner_card_id: moved.then_some(banner),
+                    banner_position: moved.then_some(position),
                     deleted,
                     created_at: r.get(5)?,
                 }
@@ -1047,15 +1051,16 @@ fn merge_deck(
         }
     };
     let new_name = pick(&name, &base_name, &row.name, MAX_DECK_NAME);
-    let pick_key = |local: &Option<String>, base: &Option<String>, remote: &Option<String>| {
-        if local == base { remote } else { local }.clone()
-    };
-    let new_format = pick_key(&format, &base_format, &row.format);
-    let new_banner = pick_key(&banner, &base_banner, &row.banner_card_id);
-    let new_position = if position == base_position {
-        row.banner_position
+    let new_format = if format == base_format {
+        row.format.clone()
     } else {
-        position
+        format.clone()
+    };
+    // A position is for its art, so they go together.
+    let (new_banner, new_position) = if (&banner, position) == (&base_banner, base_position) {
+        (row.banner_card_id.clone(), row.banner_position)
+    } else {
+        (banner.clone(), position)
     };
     let new_description = pick(
         &description,

@@ -16,8 +16,10 @@ const LINE_HEIGHT: f32 = 1.618;
 
 enum Step {
     Typing,
-    /// Being written to the database: shown until the deck is loaded again.
+    /// Being written to the database.
     Saving(String),
+    /// Written: shown until the deck is loaded again.
+    Saved(String),
     /// Cancelled, or not saved.
     Closed,
 }
@@ -85,8 +87,8 @@ impl DeckNameEdit {
     }
 
     /// Whether loading the deck again shows the new name.
-    pub fn is_saving(&self) -> bool {
-        matches!(self.step, Step::Saving(_))
+    pub fn is_saved(&self) -> bool {
+        matches!(self.step, Step::Saved(_))
     }
 
     /// The new name, if it's another one. Writing the old one back could undo
@@ -100,7 +102,7 @@ impl DeckNameEdit {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.change(cx) else {
             // Enter comes before the blur it leads to.
-            if !self.is_saving() {
+            if !matches!(self.step, Step::Saving(_) | Step::Saved(_)) {
                 self.close(cx);
             }
             return;
@@ -112,8 +114,9 @@ impl DeckNameEdit {
             cx,
             Revision::decks_changed,
             move || user.rename_deck(&deck, &name),
-            |this, result, window, cx| {
-                if let Err(e) = result {
+            |this, result, window, cx| match result {
+                Ok(deck) => this.step = Step::Saved(deck.name),
+                Err(e) => {
                     ui::notify_error(e, window, cx);
                     this.close(cx);
                 }
@@ -148,7 +151,7 @@ impl Render for DeckNameEdit {
         let line = self.text_size * LINE_HEIGHT;
         let name = match &self.step {
             Step::Typing => None,
-            Step::Saving(name) => Some(name.clone()),
+            Step::Saving(name) | Step::Saved(name) => Some(name.clone()),
             Step::Closed => Some(self.before.clone()),
         };
         if let Some(name) = name {

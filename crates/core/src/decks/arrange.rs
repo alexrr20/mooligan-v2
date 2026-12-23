@@ -3,6 +3,7 @@
 //! [`super::DeckList::cards`].
 
 use std::cmp::{Ordering, Reverse};
+use std::collections::HashMap;
 
 use super::DeckCard;
 use crate::model::{Board, color, text};
@@ -210,8 +211,8 @@ pub enum GroupKey {
     Color(ColorGroup),
     /// How rare, and what it's called. The rarest first.
     Rarity(Reverse<usize>, String),
-    /// Release date, newest first, and name.
-    Set(Reverse<String>, String),
+    /// Release date, newest first, name and code.
+    Set(Reverse<String>, String, String),
     /// Those of a deck split by color or mana value, which say nothing about
     /// its lands.
     Lands,
@@ -220,7 +221,7 @@ pub enum GroupKey {
 }
 
 impl GroupKey {
-    fn of(card: &DeckCard, by: GroupBy) -> Option<GroupKey> {
+    fn of(card: &DeckCard, by: GroupBy, releases: &Releases) -> Option<GroupKey> {
         let kind = TypeGroup::of_card(card);
         if by == GroupBy::Nothing {
             return None;
@@ -241,8 +242,9 @@ impl GroupKey {
                 summary.rarity.clone(),
             ),
             GroupBy::Set => GroupKey::Set(
-                Reverse(summary.released_at.clone()),
+                Reverse(releases[summary.set_code.as_str()].to_string()),
                 summary.set_name.clone(),
+                summary.set_code.clone(),
             ),
             GroupBy::Type | GroupBy::Nothing => return None,
         })
@@ -254,7 +256,7 @@ impl GroupKey {
             GroupKey::ManaValue(n) => format!("Mana value {n}"),
             GroupKey::Color(color) => color.label().into(),
             GroupKey::Rarity(_, name) => text::capitalized(name),
-            GroupKey::Set(_, name) => name.clone(),
+            GroupKey::Set(_, name, _) => name.clone(),
             GroupKey::Lands => TypeGroup::Lands.label().into(),
             GroupKey::Unknown => "Unknown".into(),
         }
@@ -270,9 +272,25 @@ impl GroupKey {
     }
 }
 
+/// When the sets of some cards came out, by set code.
+type Releases<'a> = HashMap<&'a str, &'a str>;
+
+/// The date of each set's earliest card here: a set can go on getting cards,
+/// so its printings don't all have the same.
+fn releases(cards: &[DeckCard]) -> Releases<'_> {
+    let mut releases = Releases::new();
+    for card in cards.iter().filter_map(|c| c.card.as_ref()) {
+        let date = card.released_at.as_str();
+        let first = releases.entry(&card.set_code).or_insert(date);
+        *first = date.min(*first);
+    }
+    releases
+}
+
 /// The boards that have cards, in [`Board::ALL`] order. `cards` are in
 /// [`super::DeckList::cards`] order.
 pub fn arrange(cards: &[DeckCard], group: GroupBy, sort: Sort) -> Vec<Section> {
+    let releases = releases(cards);
     let mut sections = Vec::new();
     for board in Board::ALL {
         let mut order: Vec<(usize, Option<f64>)> = (cards.iter().enumerate())
@@ -293,7 +311,7 @@ pub fn arrange(cards: &[DeckCard], group: GroupBy, sort: Sort) -> Vec<Section> {
         };
         for (ix, _) in order {
             let card = &cards[ix];
-            let key = GroupKey::of(card, by);
+            let key = GroupKey::of(card, by, &releases);
             section.copies = section.copies.saturating_add(card.quantity);
             match section.groups.iter_mut().find(|g| g.key == key) {
                 Some(group) => {
@@ -510,6 +528,27 @@ mod tests {
         let sets = arranged(GroupBy::Set, name);
         assert_eq!(sets.last().unwrap().0, "side");
         assert_eq!(arranged(GroupBy::Nothing, name).len(), 2);
+    }
+
+    #[test]
+    fn a_set_is_one_group_whenever_its_cards_came_out() {
+        let conn = catalog();
+        conn.execute(
+            "UPDATE cards SET set_code = 'sld', set_name = 'Secret Lair' WHERE id IN ('guide', 'cs')",
+            [],
+        )
+        .unwrap();
+        let d = create_deck(&conn, "Sets", None).unwrap();
+        for id in ["guide", "cs", "elf"] {
+            add_card(&conn, &d.id, &Slot::new(Board::Main, id), 1).unwrap();
+        }
+        let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
+        let sections = arrange(&cards, GroupBy::Set, Sort::default());
+        let got: Vec<_> = (sections[0].groups.iter())
+            .map(|g| (g.key.as_ref().unwrap().label(), g.copies))
+            .collect();
+        // From 2009 and 2021, with one from 2018 in between.
+        assert_eq!(got, [("M19".into(), 1), ("Secret Lair".into(), 2)]);
     }
 
     #[test]

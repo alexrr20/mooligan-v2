@@ -103,26 +103,26 @@ impl View {
 
     /// The usual, but for what was picked.
     pub fn load(user: &UserData) -> View {
-        let setting = |name: &str| {
-            user.setting(name).unwrap_or_else(|e| {
-                eprintln!("can't read the setting {name}: {e}");
-                None
-            })
-        };
-        let layout =
-            setting(Self::LAYOUT).and_then(|key| Layout::ALL.into_iter().find(|l| l.key() == key));
+        let names = [Self::LAYOUT, Self::GROUP, Self::SORT];
+        let [layout, group, sort] = user.settings(names).unwrap_or_else(|e| {
+            eprintln!("can't read how decks are shown: {e}");
+            Default::default()
+        });
+        let layout = layout.and_then(|key| Layout::ALL.into_iter().find(|l| l.key() == key));
         View {
             layout: layout.unwrap_or_default(),
-            group: (setting(Self::GROUP).and_then(|key| GroupBy::from_key(&key)))
-                .unwrap_or_default(),
-            sort: (setting(Self::SORT).and_then(|key| Sort::from_key(&key))).unwrap_or_default(),
+            group: (group.and_then(|key| GroupBy::from_key(&key))).unwrap_or_default(),
+            sort: (sort.and_then(|key| Sort::from_key(&key))).unwrap_or_default(),
         }
     }
 
-    pub fn save(self, user: &UserData) -> Result<(), String> {
-        user.set_setting(Self::LAYOUT, self.layout.key())?;
-        user.set_setting(Self::GROUP, self.group.as_str())?;
-        user.set_setting(Self::SORT, &self.sort.to_key())
+    /// To be written by [`UserData::save_settings`].
+    pub fn queue(self, user: &UserData) {
+        user.queue_settings([
+            (Self::LAYOUT, self.layout.key().to_string()),
+            (Self::GROUP, self.group.as_str().to_string()),
+            (Self::SORT, self.sort.to_key()),
+        ]);
     }
 }
 

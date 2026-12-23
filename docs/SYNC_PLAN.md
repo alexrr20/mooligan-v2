@@ -53,7 +53,7 @@ Two offline devices can add the same card and create two different row ids for o
 |---|---|---|
 | Collection quantity | Differences add up, never below 0 | Laptop adds 2, desktop adds 1: total 3 |
 | Deck card quantity | Last write to reach the server wins, per slot | Both set 4 copies: 4, not 8 |
-| Deck name, format, description, banner, banner position | Last write to reach the server wins, per field | Rename on one, change format on the other: both kept |
+| Deck name, format, description, banner with its position | Last write to reach the server wins, per field (a banner and its position are one) | Rename on one, change format on the other: both kept |
 | Group name, quantity in a group | As for decks | |
 | Deleted deck or group | Delete wins over edits | |
 
