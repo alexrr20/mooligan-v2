@@ -4416,6 +4416,9 @@ fn a_collection_moves_through_csv_files(cx: &mut TestAppContext) {
     ui.click("collection-import");
     ui.choose_file("notes.csv", "just,some\nother,file\n");
     ui.sees("Can't read notes.csv");
+    // Replacing the cards with none would lose them.
+    ui.choose_file("empty.txt", "\n");
+    ui.sees("Can't read empty.txt: there are no cards in it");
     ui.choose_file(
         "moxfield.csv",
         "Count,Name,Edition,Condition,Language,Foil,Collector Number\n\

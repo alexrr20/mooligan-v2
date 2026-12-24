@@ -162,6 +162,9 @@ pub enum FileError {
     /// every line of it would be a card that doesn't exist.
     #[error("the first line has to name the columns, such as Quantity, Name and Set code")]
     NoHeader,
+    /// Replacing a deck or the collection with it would just empty them.
+    #[error("there are no cards in it")]
+    NoCards,
 }
 
 /// The text of a card list in a file, for [`parse`]. Files from Windows
@@ -171,6 +174,10 @@ pub fn read_file(path: &Path) -> Result<String, FileError> {
     let csv = (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("csv"));
     if csv && !csv::is_csv(&text) {
         return Err(FileError::NoHeader);
+    }
+    let list = parse(&text);
+    if list.entries.is_empty() && list.errors.is_empty() {
+        return Err(FileError::NoCards);
     }
     Ok(text)
 }

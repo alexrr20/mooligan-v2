@@ -464,14 +464,26 @@ fn missing(conn: &Connection, deck: &Deck, market: Marketplace, basics: bool) ->
     }
     print!("{}", shopping::text(&cards));
     let copies: u32 = cards.iter().map(|c| c.quantity).sum();
-    let total: f64 = (cards.iter())
-        .map(|c| f64::from(c.quantity) * c.price.unwrap_or(0.))
+    let unpriced: u32 = (cards.iter())
+        .filter(|c| c.price.is_none())
+        .map(|c| c.quantity)
         .sum();
-    eprintln!(
-        "{copies} copies, about {total:.2} {} on {} in the cheapest printings",
-        market.currency().as_str().to_uppercase(),
-        market.name()
-    );
+    if unpriced == copies {
+        eprintln!("{copies} copies, without a price on {}", market.name());
+    } else {
+        let total: f64 = (cards.iter())
+            .filter_map(|c| Some(c.price? * f64::from(c.quantity)))
+            .sum();
+        let but = match unpriced {
+            0 => String::new(),
+            n => format!(", not counting {n} without a price"),
+        };
+        eprintln!(
+            "{copies} copies, about {total:.2} {} on {} in the cheapest printings{but}",
+            market.currency().as_str().to_uppercase(),
+            market.name()
+        );
+    }
     match shopping::cart(market, &cards) {
         Cart::Filled(url) => eprintln!("{url}"),
         Cart::Paste(url) => eprintln!("paste the list on {url}"),

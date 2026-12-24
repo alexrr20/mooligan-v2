@@ -191,6 +191,43 @@ fn a_spreadsheet() {
 }
 
 #[test]
+fn an_unclosed_quote_only_loses_its_line() {
+    let read = |text: &str| {
+        let list = parse(text).unwrap();
+        let names: Vec<(usize, String)> = (list.entries.into_iter())
+            .map(|e| (e.line, e.name))
+            .collect();
+        let errors: Vec<(usize, String, String)> = (list.errors.into_iter())
+            .map(|e| (e.line, e.text, e.message))
+            .collect();
+        (names, errors)
+    };
+    let error = |line, text: &str| (line, text.to_string(), "a quote isn't closed".to_string());
+    assert_eq!(
+        read("Quantity,Name,Notes\n1,Opt,\n2,Shock,\"old\r\n3,Duress,\n4,\"Bolt, or so\n"),
+        (
+            vec![(2, "Opt".into()), (4, "Duress".into())],
+            vec![error(3, "Shock"), error(5, "Bolt, or so")]
+        )
+    );
+    // The last line, without a line break, and the header.
+    assert_eq!(
+        read("Quantity,Name\n1,Opt\n1,\"Shock"),
+        (vec![(2, "Opt".into())], vec![error(3, "Shock")])
+    );
+    assert_eq!(
+        read("Quantity,Name,\"Notes\n1,Opt,\n").0,
+        [(2, "Opt".into())]
+    );
+}
+
+#[test]
+fn delimiters_in_quotes_dont_count() {
+    let card = one("Name;\"Notes, \"\"mine\"\", or not, really\";Quantity\nOpt;a, b;2");
+    assert_eq!((card.name.as_str(), card.quantity), ("Opt", 2));
+}
+
+#[test]
 fn card_lists_are_not_csv() {
     for text in [
         "",

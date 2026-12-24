@@ -347,8 +347,13 @@ fn take_listed(
     let mut lines: Vec<&ResolvedEntry> = list.entries.iter().collect();
     lines.sort_by_key(|e| {
         let named = e.printing_matched && e.entry.names_printing();
-        let pile = e.entry.finish.is_some() || e.entry.condition.is_some();
-        std::cmp::Reverse((named && one_printing(e), named, pile))
+        let pile = [
+            e.entry.finish.is_some(),
+            e.entry.condition.is_some(),
+            e.entry.lang.is_some(),
+        ];
+        let said = pile.into_iter().filter(|says| *says).count();
+        std::cmp::Reverse((named && one_printing(e), named, said))
     });
     let mut short = Vec::new();
     for line in lines {

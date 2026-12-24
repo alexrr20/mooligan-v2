@@ -1304,6 +1304,10 @@ fn files_are_decoded() {
         Err(FileError::NoHeader)
     ));
     assert_eq!(read("d.txt", b"1 Opt\n").unwrap(), "1 Opt\n");
+    for (name, empty) in [("e.txt", " \n"), ("e.csv", "Name,Quantity\n")] {
+        let read = read(name, empty.as_bytes());
+        assert!(matches!(read, Err(FileError::NoCards)), "{name}");
+    }
     assert!(matches!(
         read_file(&dir.join("none")),
         Err(FileError::Io(_))

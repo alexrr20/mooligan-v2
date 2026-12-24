@@ -447,4 +447,21 @@ fn a_csv_takes_the_piles_it_names() {
     let there = cards(&conn, &binder.id, &ListOptions::default()).unwrap();
     assert_eq!(there.entries.len(), 1);
     assert_eq!(there.entries[0].condition, Condition::LightlyPlayed);
+
+    // A line that says less leaves the copies to those that say more, also
+    // when each says something.
+    for csv in [
+        "Quantity,Name,Foil,Condition\n2,Counterspell,,\n2,Counterspell,,NM\n",
+        "Quantity,Name,Condition,Language\n2,Counterspell,LP,\n2,Counterspell,LP,en\n",
+    ] {
+        let binder = create(&conn, "Another", Kind::Owned).unwrap();
+        let report = import_text(&conn, &binder.id, csv, ImportFrom::Collection).unwrap();
+        let first = report.short.iter().map(|s| s.line.entry.line).next();
+        let expected = if csv.contains("LP") {
+            (2, Some(2))
+        } else {
+            (4, None)
+        };
+        assert_eq!((report.cards_added, first), expected, "{csv}");
+    }
 }

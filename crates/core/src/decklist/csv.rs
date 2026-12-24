@@ -69,6 +69,8 @@ impl Column {
 struct Record {
     line: usize,
     cells: Vec<String>,
+    /// A quote in it is never closed, so where its last cell ends isn't known.
+    unclosed: bool,
 }
 
 /// The table's columns, and what else its header tells.
@@ -135,7 +137,9 @@ pub(super) fn parse(text: &str) -> Option<ParsedList> {
 
     let mut out = ParsedList::default();
     for record in &records {
-        let read = if binders_only && !in_binder(record) {
+        let read = if record.unclosed {
+            Err("a quote isn't closed".to_string())
+        } else if binders_only && !in_binder(record) {
             Err("not in a binder".to_string())
         } else {
             entry(&header, record)
@@ -298,7 +302,7 @@ fn language(cell: &str) -> Option<&'static str> {
 
 /// The delimiter, the text from the header on, and how many lines come before
 /// that. Excel's `sep=;` line, which Dragon Shield writes, names the delimiter;
-/// otherwise it's the one the first line has most of.
+/// otherwise it's the one the first line has most of outside quotes.
 fn layout(text: &str) -> (char, &str, usize) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = text.trim_start_matches(['\n', '\r']);
@@ -312,10 +316,18 @@ fn layout(text: &str) -> (char, &str, usize) {
         skipped += 1;
         return (delimiter, rest.strip_prefix('\n').unwrap_or(rest), skipped);
     }
+    // Every other part is in quotes; a doubled quote just splits one in two.
+    let count = |d| -> usize {
+        first
+            .split('"')
+            .step_by(2)
+            .map(|s| s.matches(d).count())
+            .sum()
+    };
     let delimiter = [',', ';', '\t']
         .into_iter()
         .rev()
-        .max_by_key(|d| first.matches(*d).count())
+        .max_by_key(|d| count(*d))
         .unwrap_or(',');
     (delimiter, body, skipped)
 }
@@ -327,12 +339,14 @@ fn first_record(text: &str) -> Record {
     records(line, delimiter, skipped).next().unwrap_or(Record {
         line: 1,
         cells: Vec::new(),
+        unclosed: false,
     })
 }
 
 /// The records of `text`, whose first line is number `skipped` + 1. Cells in
-/// quotes can have delimiters, line breaks and doubled quotes in them. Blank
-/// records are left out.
+/// quotes can have delimiters, line breaks and doubled quotes in them. One
+/// that's never closed ends with its line, so that it doesn't take the rest of
+/// the text with it. Blank records are left out.
 fn records(text: &str, delimiter: char, skipped: usize) -> impl Iterator<Item = Record> {
     let mut chars = text.chars().peekable();
     let mut line = skipped + 1;
@@ -342,19 +356,35 @@ fn records(text: &str, delimiter: char, skipped: usize) -> impl Iterator<Item = 
             let mut record = Record {
                 line,
                 cells: Vec::new(),
+                unclosed: false,
             };
             let mut cell = String::new();
             let mut quoted = false;
+            // What follows the last opening quote, and its line.
+            let mut opened = (chars.clone(), line);
             loop {
                 match chars.next() {
-                    None => break,
+                    None => {
+                        record.unclosed = quoted;
+                        break;
+                    }
                     Some('"') if quoted => match chars.next_if_eq(&'"') {
                         Some(quote) => cell.push(quote),
-                        None => quoted = false,
+                        None => {
+                            quoted = false;
+                            // One that closes on another line, in front of
+                            // more text, is the opening quote of a later cell.
+                            let ends = |c: &char| *c == delimiter || c.is_whitespace();
+                            if line != opened.1 && !chars.peek().is_none_or(ends) {
+                                record.unclosed = true;
+                                break;
+                            }
+                        }
                     },
                     Some('"') if cell.trim().is_empty() => {
                         cell.clear();
                         quoted = true;
+                        opened = (chars.clone(), line);
                     }
                     Some(c) if quoted => {
                         line += usize::from(c == '\n');
@@ -368,8 +398,13 @@ fn records(text: &str, delimiter: char, skipped: usize) -> impl Iterator<Item = 
                     Some(c) => cell.push(c),
                 }
             }
+            if record.unclosed {
+                cell.truncate(cell.find('\n').unwrap_or(cell.len()));
+                (chars, line) = opened;
+                line += usize::from(chars.any(|c| c == '\n'));
+            }
             record.cells.push(cell);
-            if record.cells.iter().any(|c| !c.trim().is_empty()) {
+            if record.unclosed || record.cells.iter().any(|c| !c.trim().is_empty()) {
                 return Some(record);
             }
         }
