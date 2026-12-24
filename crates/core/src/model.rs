@@ -53,17 +53,96 @@ pub struct Prices {
     pub usd: Option<f64>,
     pub usd_foil: Option<f64>,
     pub eur: Option<f64>,
+    pub eur_foil: Option<f64>,
     pub tix: Option<f64>,
 }
 
 impl Prices {
-    /// In USD, for a finish (foil and etched use `usd_foil`).
-    pub fn usd_in(&self, finish: Finish) -> Option<f64> {
+    /// On a marketplace, in its currency, for a finish (etched counts as foil).
+    pub fn on(&self, market: Marketplace, finish: Finish) -> Option<f64> {
+        let (nonfoil, foil) = match market {
+            Marketplace::TcgPlayer => (self.usd, self.usd_foil),
+            Marketplace::Cardmarket => (self.eur, self.eur_foil),
+        };
         match finish {
-            Finish::Nonfoil => self.usd,
-            Finish::Foil | Finish::Etched => self.usd_foil,
+            Finish::Nonfoil => nonfoil,
+            Finish::Foil | Finish::Etched => foil,
         }
     }
+}
+
+/// Where paper cards are sold. The one picked decides whose prices count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Marketplace {
+    #[default]
+    TcgPlayer,
+    Cardmarket,
+}
+
+impl Marketplace {
+    pub const ALL: [Marketplace; 2] = [Marketplace::TcgPlayer, Marketplace::Cardmarket];
+
+    /// Stored key; **never rename**.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Marketplace::TcgPlayer => "tcgplayer",
+            Marketplace::Cardmarket => "cardmarket",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Marketplace> {
+        Marketplace::ALL.into_iter().find(|m| m.as_str() == key)
+    }
+
+    /// As it writes itself.
+    pub fn name(self) -> &'static str {
+        match self {
+            Marketplace::TcgPlayer => "TCGplayer",
+            Marketplace::Cardmarket => "Cardmarket",
+        }
+    }
+
+    pub fn currency(self) -> Currency {
+        match self {
+            Marketplace::TcgPlayer => Currency::Usd,
+            Marketplace::Cardmarket => Currency::Eur,
+        }
+    }
+
+    /// The columns of `cards` with its prices: nonfoil, then foil.
+    pub(crate) fn columns(self) -> (&'static str, &'static str) {
+        match self {
+            Marketplace::TcgPlayer => ("usd", "usd_foil"),
+            Marketplace::Cardmarket => ("eur", "eur_foil"),
+        }
+    }
+
+    /// The page with what it has of the card called `name`.
+    pub fn search_url(self, name: &str) -> String {
+        // Neither writes the halves of a split card like Scryfall does.
+        let name = encode(&name.replace(" // ", " "));
+        match self {
+            Marketplace::TcgPlayer => format!(
+                "https://www.tcgplayer.com/search/magic/product?productLineName=magic&q={name}"
+            ),
+            Marketplace::Cardmarket => {
+                format!("https://www.cardmarket.com/en/Magic/Products/Search?searchString={name}")
+            }
+        }
+    }
+}
+
+/// `text` as a value in a URL's query.
+pub(crate) fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            b' ' => "+".into(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// A price currency, as Scryfall reports them.
@@ -280,9 +359,10 @@ pub mod text {
 
 /// Where a card sits in a deck. Stored as [`Board::as_str`] in
 /// `deck_cards.board`; **never rename the stored keys**.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Board {
     /// The deck itself (Arena's "Deck", MTGO's main list).
+    #[default]
     Main,
     Sideboard,
     /// The commander(s) / oathbreaker and signature spell of a
@@ -456,6 +536,40 @@ mod user_key_tests {
         }
         for c in Condition::ALL {
             assert_eq!(Condition::from_key(c.as_str()), Some(c));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marketplaces_search_by_name() {
+        assert_eq!(
+            Marketplace::TcgPlayer.search_url("Lim-Dûl's Vault"),
+            "https://www.tcgplayer.com/search/magic/product?productLineName=magic&q=Lim-D%C3%BBl%27s+Vault"
+        );
+        assert_eq!(
+            Marketplace::Cardmarket.search_url("Fire // Ice"),
+            "https://www.cardmarket.com/en/Magic/Products/Search?searchString=Fire+Ice"
+        );
+    }
+
+    #[test]
+    fn prices_go_by_marketplace_and_finish() {
+        let prices = Prices {
+            usd: Some(1.),
+            usd_foil: Some(2.),
+            eur: Some(3.),
+            eur_foil: Some(4.),
+            tix: Some(5.),
+        };
+        let on = |market| Finish::ALL.map(|finish| prices.on(market, finish));
+        assert_eq!(on(Marketplace::TcgPlayer), [Some(1.), Some(2.), Some(2.)]);
+        assert_eq!(on(Marketplace::Cardmarket), [Some(3.), Some(4.), Some(4.)]);
+        for market in Marketplace::ALL {
+            assert_eq!(Marketplace::from_key(market.as_str()), Some(market));
         }
     }
 }

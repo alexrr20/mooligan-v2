@@ -27,6 +27,7 @@ use mooligan_core::sync::account::{Conflict, Link};
 use mooligan_core::sync::protocol::{CODE_LENGTH, Device};
 
 use crate::dialogs;
+use crate::preferences;
 use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, Health, PendingSignIn};
 use crate::ui;
 use crate::user_data::run_in;
@@ -719,6 +720,7 @@ impl AccountDialog {
             ),
         ];
         let theme = cx.theme().clone();
+        let outline = preferences::outline(cx);
         v_flex()
             .gap_3()
             .child(muted(
@@ -739,7 +741,7 @@ impl AccountDialog {
                     .p_3()
                     .rounded(theme.radius)
                     .border_1()
-                    .border_color(if chosen { theme.primary } else { theme.border })
+                    .border_color(if chosen { outline } else { theme.border })
                     .child(
                         fine_print(text, cx)
                             .id(SharedString::from(text))

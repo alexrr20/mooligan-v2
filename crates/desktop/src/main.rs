@@ -18,11 +18,14 @@ mod friends_view;
 mod home_view;
 mod image_cache;
 mod mana;
+mod preferences;
 mod price_chart;
 mod profile_view;
 mod search_view;
 mod set_page;
 mod sets_view;
+mod settings_view;
+mod shopping_dialog;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -58,7 +61,8 @@ struct Args {
     /// to it until you sign in.
     #[arg(long, env = client::SERVER_ENV, value_name = "URL")]
     server: Option<String>,
-    /// Open this tab when the window opens.
+    /// Open this tab when the window opens, rather than the one picked in the
+    /// settings.
     #[arg(long, value_enum)]
     tab: Option<TabArg>,
     /// Open the deck with this id when the window opens.
@@ -84,6 +88,7 @@ enum TabArg {
     Collection,
     Friends,
     Sets,
+    Settings,
 }
 
 actions!(mooligan, [Quit]);
@@ -121,18 +126,18 @@ fn main() {
             TabArg::Collection => Tab::Collection,
             TabArg::Friends => Tab::Friends,
             TabArg::Sets => Tab::Sets,
+            TabArg::Settings => Tab::Settings,
         }),
         deck: args.deck,
-        import_deck: args
-            .import_deck
-            .as_deref()
-            .and_then(|p| match std::fs::read_to_string(p) {
+        import_deck: args.import_deck.as_deref().and_then(|p| {
+            match mooligan_core::decklist::read_file(p) {
                 Ok(text) => Some(text),
                 Err(e) => {
                     eprintln!("can't read {}: {e}", p.display());
                     None
                 }
-            }),
+            }
+        }),
     };
 
     // `Assets` bundles the icons the components draw (e.g. the search box's
@@ -150,7 +155,11 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu {
                 name: "Mooligan".into(),
-                items: vec![MenuItem::action("Quit Mooligan", Quit)],
+                items: vec![
+                    MenuItem::action("Settings…", app::ShowSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Mooligan", Quit),
+                ],
                 disabled: false,
             }]);
             cx.on_window_closed(|cx, _| {

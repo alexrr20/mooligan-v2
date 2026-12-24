@@ -24,6 +24,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(SCHEMA_V4),
     Migration::Sql(SCHEMA_V5),
     Migration::Sql(SCHEMA_V6),
+    Migration::Sql(SCHEMA_V7),
 ];
 
 /// Schema version of a fully migrated database.
@@ -259,6 +260,11 @@ CREATE TABLE card_tokens (
     token_id TEXT NOT NULL,
     PRIMARY KEY (card_id, token_id)
 ) WITHOUT ROWID;
+"#;
+
+/// Foil prices on Cardmarket. Unknown until the cards are imported again.
+const SCHEMA_V7: &str = r#"
+ALTER TABLE cards ADD COLUMN eur_foil REAL;
 "#;
 
 /// User data: decks and the collection. Lives in its own database file

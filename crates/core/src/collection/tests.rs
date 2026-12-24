@@ -2,6 +2,7 @@ use rusqlite::{Connection, params};
 
 use super::*;
 use crate::decks::tests::catalog;
+use crate::model::Marketplace::{Cardmarket, TcgPlayer};
 
 fn slot(card: &str, finish: Finish, condition: Condition, lang: Option<&str>) -> Slot {
     Slot {
@@ -214,7 +215,7 @@ fn printing_missing_from_catalog() {
     let e = &all(&conn)[0];
     assert_eq!(e.card, None);
     assert_eq!(e.oracle_id, "o-bolt");
-    assert_eq!(e.unit_usd(), None);
+    assert_eq!(e.unit_price(TcgPlayer), None);
     // Changeable with an explicit language, not without.
     assert!(matches!(
         add(&conn, &Slot::new("old"), 1),
@@ -331,6 +332,18 @@ fn list_sorts() {
         ["bolt-m10", "bolt-2xm", "guide", "cs", "elf", "mountain"],
         "8, 5, 3, 2, then unpriced by name"
     );
+    conn.execute("UPDATE cards SET eur_foil = 9 WHERE id = 'bolt-2xm'", [])
+        .unwrap();
+    let by_eur = ListOptions {
+        sort: Sort::Value,
+        market: Marketplace::Cardmarket,
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&list(&conn, &by_eur).unwrap()),
+        ["bolt-2xm", "bolt-m10", "cs", "guide", "elf", "mountain"],
+        "9, 6, then unpriced by name"
+    );
     assert_eq!(
         ids(&page(Sort::Set)),
         ["cs", "bolt-2xm", "elf", "guide", "bolt-m10", "mountain"],
@@ -342,8 +355,9 @@ fn list_sorts() {
 
     let e = &by_name.entries[2];
     assert_eq!(e.card.as_ref().unwrap().name, "Lightning Bolt");
-    assert_eq!(e.unit_usd(), Some(5.0), "foil price");
-    assert_eq!(by_name.entries[3].unit_usd(), Some(2.0));
+    assert_eq!(e.unit_price(TcgPlayer), Some(5.0), "foil price");
+    assert_eq!(by_name.entries[3].unit_price(TcgPlayer), Some(2.0));
+    assert_eq!(by_name.entries[3].unit_price(Cardmarket), Some(1.5));
 }
 
 #[test]
@@ -455,8 +469,13 @@ fn stats_totals() {
     assert_eq!(s.copies, 4 + 1 + 1 + 2 + 1 + 10 + 1);
     // 4×2 + 1×5 (foil) + 3 + 3×1; elf and mountain have no price.
     assert!((s.value_usd - 19.0).abs() < 1e-9, "{}", s.value_usd);
-    // Nonfoil EUR only: 4×1.5.
+    // 4×1.5; the foil's isn't known.
     assert!((s.value_eur - 6.0).abs() < 1e-9, "{}", s.value_eur);
+    conn.execute("UPDATE cards SET eur_foil = 4 WHERE id = 'bolt-2xm'", [])
+        .unwrap();
+    let s = stats(&conn).unwrap();
+    assert!((s.value(Cardmarket) - 10.0).abs() < 1e-9, "{}", s.value_eur);
+    assert_eq!(s.value(TcgPlayer), s.value_usd);
     // Deleted entries don't count.
     set_quantity(&conn, &Slot::new("mountain"), 0).unwrap();
     assert_eq!(stats(&conn).unwrap().copies, 10);
@@ -565,6 +584,14 @@ fn import_replaces() {
     );
     // Others soft-deleted, kept slot updated in place.
     assert_eq!(raw_rows(&conn).iter().filter(|r| r.5).count(), 6);
+
+    // A list without any cards isn't one to replace them with.
+    let before = summary(&conn);
+    for text in ["", "Name,Quantity\n", "4 No Such Card", "what"] {
+        let replaced = import_text(&conn, text, ImportMode::Replace);
+        assert!(matches!(replaced, Err(Error::NothingListed)), "{text}");
+    }
+    assert_eq!(summary(&conn), before);
 }
 
 #[test]
@@ -676,4 +703,55 @@ fn collection_real_db() {
         stats(&conn).unwrap();
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_csv_keeps_every_pile() {
+    use Condition::{Damaged, LightlyPlayed, NearMint};
+    let conn = catalog();
+    let piles = [
+        (slot("bolt-m10", Finish::Nonfoil, NearMint, None), 4),
+        (slot("bolt-m10", Finish::Nonfoil, LightlyPlayed, None), 2),
+        (slot("bolt-m10", Finish::Foil, NearMint, Some("ja")), 1),
+        (slot("krenko", Finish::Etched, Damaged, Some("zhs")), 3),
+    ];
+    // The etched one isn't checked against the catalog: it has no finishes.
+    for (slot, n) in &piles {
+        add(&conn, slot, *n).unwrap();
+    }
+    let before = summary(&conn);
+    let csv = export_text(&conn, Style::Csv).unwrap().text;
+    assert_eq!(
+        csv.lines().take(2).collect::<Vec<_>>(),
+        [
+            "Quantity,Name,Set code,Set name,Collector number,Foil,Condition,Language,Scryfall ID",
+            "3,\"Krenko, Mob Boss\",DDT,DDT,52,etched,Damaged,zhs,krenko",
+        ]
+    );
+
+    let fresh = catalog();
+    let report = import_text(&fresh, &csv, ImportMode::Add).unwrap();
+    assert_eq!(report.cards_added, 10);
+    assert_eq!((report.inexact.len(), report.unresolved.len()), (0, 0));
+    assert_eq!(summary(&fresh), before);
+    // Again, on top; and instead.
+    import_text(&fresh, &csv, ImportMode::Add).unwrap();
+    assert_eq!(stats(&fresh).unwrap().copies, 20);
+    import_text(&fresh, &csv, ImportMode::Replace).unwrap();
+    assert_eq!(summary(&fresh), before);
+
+    // The other formats still have one line for all of a finish.
+    let arena = export_text(&conn, Style::Arena).unwrap().text;
+    assert!(arena.contains("\n6 Lightning Bolt (M10) 146\n"), "{arena}");
+}
+
+#[test]
+fn a_named_language_is_the_same_pile_as_none() {
+    let conn = catalog();
+    let csv = "Quantity,Name,Language\n1,Counterspell,English\n2,Counterspell,\n";
+    import_text(&conn, csv, ImportMode::Add).unwrap();
+    assert_eq!(
+        summary(&conn),
+        [entry("cs", Finish::Nonfoil, Condition::NearMint, "en", 3)]
+    );
 }

@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod collection;
 pub mod date;
 pub mod db;
+pub mod deck_sites;
 pub mod decklist;
 pub mod decks;
 pub mod env;

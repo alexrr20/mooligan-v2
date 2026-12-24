@@ -6,13 +6,14 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use mooligan_core::decklist::{self, Style};
+use mooligan_core::decks::shopping::{self, Cart};
 use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot};
 use mooligan_core::legality::{self, Issue};
-use mooligan_core::model::{Board, Finish, format};
+use mooligan_core::model::{Board, Finish, Marketplace, format};
 use rusqlite::Connection;
 
 use crate::common::{
-    color_letters, date, parse_count, print_report, read_input, resolve_card, write_output,
+    color_letters, date, parse_count, print_report, read_list, resolve_card, write_output,
 };
 
 #[derive(Subcommand)]
@@ -31,24 +32,25 @@ pub enum DeckCommand {
         /// Deck id, unambiguous id prefix, or name.
         deck: String,
     },
-    /// Create a deck from an Arena/MTGO deck list (`-` reads stdin).
+    /// Create a deck from an Arena/MTGO deck list, a CSV, or a link to a deck
+    /// on Archidekt or Scryfall.
     Import {
-        /// Deck list file, or `-` for stdin.
+        /// Deck list file, `-` for stdin, or a link.
         file: String,
-        /// Deck name (default: the list's own name, else the file name).
+        /// Deck name (default: the deck's own name, else the file name).
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
         format: Option<String>,
     },
-    /// Write a deck as an Arena or MTGO deck list.
+    /// Write a deck as an Arena or MTGO deck list, or a CSV.
     Export {
         /// Deck id, unambiguous id prefix, or name.
         deck: String,
         #[arg(long, value_enum, default_value_t = StyleArg::Arena)]
         style: StyleArg,
         /// Mark foil (`*F*`) and etched (`*E*`) cards, for deck sites. MTG
-        /// Arena doesn't take these. Not in MTGO lists.
+        /// Arena doesn't take these. Not in MTGO lists; always in a CSV.
         #[arg(long)]
         finishes: bool,
         /// Output file (default: stdout).
@@ -88,6 +90,17 @@ pub enum DeckCommand {
         #[arg(long, value_enum, default_value_t = BoardArg::Main)]
         board: BoardArg,
     },
+    /// List the cards you don't have enough copies of, and a link to buy them.
+    Missing {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+        /// Where to buy.
+        #[arg(long, value_enum, default_value_t = MarketArg::Tcgplayer)]
+        market: MarketArg,
+        /// Basic lands too.
+        #[arg(long)]
+        basics: bool,
+    },
     /// List the tokens, emblems and other extras a deck's cards make or use.
     Tokens {
         /// Deck id, unambiguous id prefix, or name.
@@ -125,6 +138,32 @@ pub enum DeckCommand {
 pub enum StyleArg {
     Arena,
     Mtgo,
+    Csv,
+}
+
+impl From<StyleArg> for Style {
+    fn from(s: StyleArg) -> Style {
+        match s {
+            StyleArg::Arena => Style::Arena,
+            StyleArg::Mtgo => Style::Mtgo,
+            StyleArg::Csv => Style::Csv,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum MarketArg {
+    Tcgplayer,
+    Cardmarket,
+}
+
+impl From<MarketArg> for Marketplace {
+    fn from(m: MarketArg) -> Marketplace {
+        match m {
+            MarketArg::Tcgplayer => Marketplace::TcgPlayer,
+            MarketArg::Cardmarket => Marketplace::Cardmarket,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -159,9 +198,11 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
         }
         DeckCommand::Show { deck } => show(conn, &find_deck(conn, deck)?)?,
         DeckCommand::Import { file, name, format } => {
-            let text = read_input(file)?;
+            let list = read_list(file)?;
+            let text = list.text;
+            let format = format.as_deref().or(list.format);
             // The list's own name wins over the file name.
-            let name = name.clone().or_else(|| {
+            let name = name.clone().or(list.name).or_else(|| {
                 if decklist::parse(&text).name.is_some() || file == "-" {
                     None
                 } else {
@@ -170,9 +211,8 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
                         .map(|s| s.to_string_lossy().into_owned())
                 }
             });
-            let (deck, report) =
-                decks::import_text(conn, name.as_deref(), &text, format.as_deref())
-                    .with_context(|| format!("importing {file}"))?;
+            let (deck, report) = decks::import_text(conn, name.as_deref(), &text, format)
+                .with_context(|| format!("importing {file}"))?;
             print_report(&report);
             println!("created {} {}", deck.id, describe(&deck));
         }
@@ -183,11 +223,7 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
             output,
         } => {
             let deck = find_deck(conn, deck)?;
-            let style = match style {
-                StyleArg::Arena => Style::Arena,
-                StyleArg::Mtgo => Style::Mtgo,
-            };
-            let exported = decks::export_text(conn, &deck.id, style, *finishes)?;
+            let exported = decks::export_text(conn, &deck.id, (*style).into(), *finishes)?;
             for id in &exported.missing {
                 eprintln!("warning: card {id} is no longer in the catalog; left out");
             }
@@ -231,6 +267,11 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
             let deck = find_deck(conn, deck)?;
             remove(conn, &deck, card, (!all).then_some(*count), (*board).into())?;
         }
+        DeckCommand::Missing {
+            deck,
+            market,
+            basics,
+        } => missing(conn, &find_deck(conn, deck)?, (*market).into(), *basics)?,
         DeckCommand::Tokens { deck } => tokens(conn, &find_deck(conn, deck)?)?,
         DeckCommand::Check { deck, format } => {
             let deck = find_deck(conn, deck)?;
@@ -407,6 +448,45 @@ fn show(conn: &Connection, deck: &Deck) -> Result<()> {
         println!();
         let issues = check(conn, &list, format)?;
         print_issues(format, &issues);
+    }
+    Ok(())
+}
+
+/// The list on stdout, to pipe or paste; the rest on stderr.
+fn missing(conn: &Connection, deck: &Deck, market: Marketplace, basics: bool) -> Result<()> {
+    let list = load(conn, deck)?;
+    let owned = decks::owned_counts(conn, &deck.id)?;
+    let mut cards = shopping::missing(conn, &list, &owned, market)?;
+    cards.retain(|c| basics || !c.basic_land);
+    if cards.is_empty() {
+        eprintln!("your collection has every card of {}", deck.name);
+        return Ok(());
+    }
+    print!("{}", shopping::text(&cards));
+    let copies: u32 = cards.iter().map(|c| c.quantity).sum();
+    let unpriced: u32 = (cards.iter())
+        .filter(|c| c.price.is_none())
+        .map(|c| c.quantity)
+        .sum();
+    if unpriced == copies {
+        eprintln!("{copies} copies, without a price on {}", market.name());
+    } else {
+        let total: f64 = (cards.iter())
+            .filter_map(|c| Some(c.price? * f64::from(c.quantity)))
+            .sum();
+        let but = match unpriced {
+            0 => String::new(),
+            n => format!(", not counting {n} without a price"),
+        };
+        eprintln!(
+            "{copies} copies, about {total:.2} {} on {} in the cheapest printings{but}",
+            market.currency().as_str().to_uppercase(),
+            market.name()
+        );
+    }
+    match shopping::cart(market, &cards) {
+        Cart::Filled(url) => eprintln!("{url}"),
+        Cart::Paste(url) => eprintln!("paste the list on {url}"),
     }
     Ok(())
 }

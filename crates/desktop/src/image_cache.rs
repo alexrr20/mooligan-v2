@@ -124,6 +124,8 @@ struct Queue {
 
 struct Done {
     key: ImageKey,
+    /// The job's.
+    seq: u64,
     result: Result<PathBuf, String>,
 }
 
@@ -133,6 +135,8 @@ pub struct ImageStore {
     queue: Arc<Queue>,
     started: Instant,
     seq: u64,
+    /// Downloads up to this one are from before the images were cleared.
+    cleared: u64,
     _receive: Task<()>,
 }
 
@@ -191,6 +195,7 @@ impl ImageStore {
             queue,
             started: Instant::now(),
             seq: 0,
+            cleared: 0,
             _receive: receive,
         }
     }
@@ -249,7 +254,41 @@ impl ImageStore {
         ImageState::Loading
     }
 
+    /// How to find out what the images take on the disk, in bytes; takes a
+    /// moment.
+    pub fn size(&self) -> impl FnOnce() -> u64 + Send + use<> {
+        let dir = self.dir.clone();
+        move || dir_size(&dir)
+    }
+
+    /// Forget all images; they're downloaded again when they're asked for.
+    /// Returns what deletes the files, which takes a moment.
+    pub fn clear(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl FnOnce() -> io::Result<()> + Send + use<> {
+        // Moved out of the way first, so that none is found while it's being
+        // deleted.
+        let old = self.dir.with_extension("old");
+        let moved = move_into(&self.dir, &old).and_then(|()| fs::create_dir_all(&self.dir));
+        if moved.is_ok() {
+            self.cleared = self.seq;
+            self.entries.retain(|_, e| matches!(e, Entry::Pending));
+            cx.notify();
+        }
+        move || {
+            moved?;
+            fs::remove_dir_all(&old)
+        }
+    }
+
     fn finish(&mut self, done: Done, cx: &mut Context<Self>) {
+        if done.seq <= self.cleared {
+            // Its file may be gone. Views ask for it again if they need it.
+            self.entries.remove(&done.key);
+            cx.notify();
+            return;
+        }
         let entry = match done.result {
             Ok(path) => Entry::Ready(path.into()),
             Err(e) => {
@@ -260,6 +299,24 @@ impl ImageStore {
         self.entries.insert(done.key, entry);
         cx.notify();
     }
+}
+
+/// Move the directory `dir` into `old`, next to what an earlier clearing that
+/// was cut short left there.
+fn move_into(dir: &Path, old: &Path) -> io::Result<()> {
+    fs::create_dir_all(old)?;
+    let free = (0..).map(|i| old.join(i.to_string())).find(|p| !p.exists());
+    fs::rename(dir, free.expect("a free name"))
+}
+
+/// The size of the files in `dir`, in bytes.
+fn dir_size(dir: &Path) -> u64 {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .filter_map(|file| file.metadata().ok())
+        .filter(|file| file.is_file())
+        .map(|file| file.len())
+        .sum()
 }
 
 fn image_dir() -> PathBuf {
@@ -311,6 +368,7 @@ fn download_worker(queue: &Queue, tx: &mpsc::UnboundedSender<Done>, agent: &ureq
         if tx
             .unbounded_send(Done {
                 key: job.key,
+                seq: job.seq,
                 result,
             })
             .is_err()
@@ -413,5 +471,30 @@ impl ImageCache for LruImageCache {
         self.items.insert(key, item);
         self.order.push(key);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Never on the real directory: it's the user's.
+    #[test]
+    fn a_directory_is_measured_and_moved_away() {
+        let root = std::env::temp_dir().join(format!("mooligan-images-{}", std::process::id()));
+        let (dir, old) = (root.join("images"), root.join("images.old"));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(dir_size(&dir), 0);
+        // Twice, as if the first time was cut short before the deleting.
+        for i in 0..2 {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("a.jpg"), [0; 10]).unwrap();
+            fs::write(dir.join("b.jpg"), [0; 5]).unwrap();
+            assert_eq!(dir_size(&dir), 15);
+            move_into(&dir, &old).unwrap();
+            assert!(!dir.exists());
+            assert_eq!(dir_size(&old.join(i.to_string())), 15);
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

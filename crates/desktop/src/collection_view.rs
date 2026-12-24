@@ -34,6 +34,7 @@ use crate::dialogs::{self, ImportTarget};
 use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
+use crate::preferences::{self, Preferences};
 use crate::ui;
 use crate::user_data::{CollectionView as Data, Groups, Revision, UserData, run, run_in, write_in};
 
@@ -141,6 +142,7 @@ impl CollectionView {
         let mut subscriptions = vec![
             cx.subscribe_in(&filter, window, Self::on_filter_event),
             cx.observe(&images, |_, _, cx| cx.notify()),
+            preferences::on_marketplace(cx, |this: &mut Self, cx| this.reload(cx)),
         ];
         let revision = match &source {
             Source::Own => {
@@ -287,6 +289,7 @@ impl CollectionView {
         let opts = ListOptions {
             query: self.filter.read(cx).value().to_string(),
             sort: self.sort,
+            market: Preferences::current(cx).marketplace,
             limit: PAGE_SIZE,
             offset: self.offset,
         };
@@ -554,14 +557,32 @@ impl CollectionView {
                     let format = match style {
                         Style::Arena => "Arena",
                         Style::Mtgo => "MTGO",
+                        Style::Csv => "CSV",
                     };
                     let what = format!("{what} ({format} format)");
                     ui::copy_to_clipboard(exported.text, &what, window, cx);
+                    dialogs::notify_missing(&exported.missing, window, cx);
                 }
                 Err(e) => ui::notify_error(e, window, cx),
             },
         )
         .detach();
+    }
+
+    /// Save what's shown as a CSV file.
+    fn save_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let user = self.user.clone();
+        let group = self.shown().cloned();
+        let name = (group.as_ref()).map_or_else(|| "Collection".into(), |g| g.name.clone());
+        dialogs::save_csv(
+            &name,
+            move || match &group {
+                Some(group) => user.export_group(&group.id, Style::Csv),
+                None => user.export_collection(Style::Csv),
+            },
+            window,
+            cx,
+        );
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -573,7 +594,7 @@ impl CollectionView {
                     "{} · {} · {}",
                     ui::plural(s.cards, "card", "cards"),
                     ui::plural(s.copies, "copy", "copies"),
-                    ui::usd(s.value_usd)
+                    ui::price(s.value(Preferences::current(cx).marketplace), cx)
                 )
             }
             _ => String::new(),
@@ -601,8 +622,15 @@ impl CollectionView {
                         let _ = this.update(cx, |this, cx| this.export(style, window, cx));
                     })
                 };
-                menu.item(item("Copy as Arena list", Style::Arena))
-                    .item(item("Copy as MTGO list", Style::Mtgo))
+                let csv = this.clone();
+                menu.item(
+                    PopupMenuItem::new("Save as CSV…").on_click(move |_, window, cx| {
+                        let _ = csv.update(cx, |this, cx| this.save_csv(window, cx));
+                    }),
+                )
+                .separator()
+                .item(item("Copy as Arena list", Style::Arena))
+                .item(item("Copy as MTGO list", Style::Mtgo))
             });
         let this = cx.entity().downgrade();
         let menu = Button::new("collection-group-menu")
@@ -999,7 +1027,7 @@ impl CollectionView {
             ),
             None => ("Unknown printing".to_string(), entry.card_id.clone(), None),
         };
-        let unit = entry.unit_usd();
+        let unit = entry.unit_price(Preferences::current(cx).marketplace);
         let selected = self.selected.as_deref() == Some(entry.card_id.as_str());
         let open_id = entry.card_id.clone();
         let (dec, inc) = (entry.clone(), entry.clone());
@@ -1160,14 +1188,12 @@ impl CollectionView {
                     .flex_none()
                     .items_end()
                     .child(div().text_sm().child(unit.map_or("—".to_string(), |u| {
-                        ui::usd(u * f64::from(entry.quantity))
+                        ui::price(u * f64::from(entry.quantity), cx)
                     })))
                     .when(entry.quantity > 1, |s| {
-                        s.child(
-                            div().text_xs().text_color(theme.muted_foreground).child(
-                                unit.map_or(String::new(), |u| format!("{} each", ui::usd(u))),
-                            ),
-                        )
+                        s.child(div().text_xs().text_color(theme.muted_foreground).child(
+                            unit.map_or(String::new(), |u| format!("{} each", ui::price(u, cx))),
+                        ))
                     }),
             )
             .test_support()

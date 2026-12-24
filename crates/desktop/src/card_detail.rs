@@ -34,7 +34,7 @@ use mooligan_core::decks::{self, DeckCard, DeckSummary};
 use mooligan_core::friends::Owner;
 use mooligan_core::groups::{GroupSummary, Kind};
 use mooligan_core::model::format::{self, Status};
-use mooligan_core::model::{Board, CardSummary, Condition, Currency, Finish};
+use mooligan_core::model::{Board, CardSummary, Condition, Currency, Finish, Marketplace};
 use mooligan_core::prices::{PricePoint, PriceSeries};
 
 use crate::card_grid::CARD_ASPECT;
@@ -43,8 +43,9 @@ use crate::dialogs;
 use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
+use crate::preferences::{self, Preferences};
 use crate::price_chart::{self, ChartBounds, PriceChart};
-use crate::ui;
+use crate::ui::{self, money};
 use crate::user_data::{Revision, UserData, run, write_in};
 
 pub const PANEL_WIDTH: f32 = 440.;
@@ -112,7 +113,7 @@ pub struct CardDetailView {
     /// Which face's image is shown, for cards whose faces have their own.
     face: usize,
     /// The price series picked in the chart. Kept across cards; when a card
-    /// lacks it the chart shows that card's first series instead.
+    /// lacks it the chart shows the marketplace's first series instead.
     price_series: Option<(Currency, Finish)>,
     /// How far back the chart goes. Kept across cards.
     price_period: PricePeriod,
@@ -149,6 +150,14 @@ impl CardDetailView {
         }
         let friends_revision = friends.as_ref().map_or(0, |f| f.read(cx).revision());
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        // The chart goes back to the marketplace's prices.
+        preferences::on_marketplace(cx, |this: &mut Self, cx| {
+            this.price_series = None;
+            this.price_hover = None;
+            this.list.remeasure_items(0..1);
+            cx.notify();
+        })
+        .detach();
         if user.is_some() {
             cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
                 let current = *revision.read(cx);
@@ -1151,14 +1160,16 @@ impl CardDetailView {
     }
 
     /// The series the chart shows for `page`: the picked one if this
-    /// printing has it, else its first.
-    fn shown_series<'a>(&self, page: &'a CardPage) -> Option<&'a PriceSeries> {
+    /// printing has it, else the marketplace's first, else any.
+    fn shown_series<'a>(&self, page: &'a CardPage, cx: &App) -> Option<&'a PriceSeries> {
+        let currency = Preferences::current(cx).marketplace.currency();
         self.price_series
             .and_then(|(c, f)| {
                 page.prices
                     .iter()
                     .find(|s| s.currency == c && s.finish == f)
             })
+            .or_else(|| page.prices.iter().find(|s| s.currency == currency))
             .or_else(|| page.prices.first())
     }
 
@@ -1181,7 +1192,7 @@ impl CardDetailView {
         let hover = self
             .chart_bounds
             .get()
-            .zip(self.shown_series(page))
+            .zip(self.shown_series(page, cx))
             .and_then(|(bounds, s)| {
                 price_chart::nearest(self.period_points(s), bounds, event.position.x)
             });
@@ -1193,7 +1204,7 @@ impl CardDetailView {
 
     fn render_prices(&self, page: &CardPage, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let Some(series) = self.shown_series(page) else {
+        let Some(series) = self.shown_series(page, cx) else {
             let title = section_title("Price history", cx);
             return v_flex()
                 .gap_1()
@@ -1529,15 +1540,41 @@ fn render_face(
 
 fn render_printing_info(card: &CardDetail, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let prices = [
-        card.prices.usd.map(|p| format!("${p:.2}")),
-        card.prices.usd_foil.map(|p| format!("${p:.2} foil")),
-        card.prices.eur.map(|p| format!("€{p:.2}")),
-        card.prices.tix.map(|p| format!("{p:.2} tix")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+    // The marketplace's prices, then the others.
+    let market = Preferences::current(cx).marketplace;
+    let prices_on = |market: Marketplace| {
+        let money = move |p| ui::money(market.currency(), p);
+        let nonfoil = card.prices.on(market, Finish::Nonfoil).map(money);
+        let foil = card.prices.on(market, Finish::Foil).map(money);
+        nonfoil.into_iter().chain(foil.map(|p| format!("{p} foil")))
+    };
+    let mine: Vec<String> = prices_on(market).collect();
+    let others: Vec<String> = (Marketplace::ALL.into_iter())
+        .filter(|m| *m != market)
+        .flat_map(prices_on)
+        .chain(card.prices.tix.map(|p| ui::money(Currency::Tix, p)))
+        .collect();
+    let mine = match mine.is_empty() {
+        true if others.is_empty() => "No price data".to_string(),
+        true => format!("No price on {}", market.name()),
+        false => mine.join(" · "),
+    };
+    // What's only online isn't sold there.
+    let shop = (!card.digital).then(|| {
+        // They list a card with two sides by its front.
+        let name = faces_with_images(card)
+            .first()
+            .map_or(&card.name, |front| &front.name);
+        let url = market.search_url(name);
+        h_flex().child(
+            Button::new("card-marketplace")
+                .outline()
+                .small()
+                .label(format!("Find on {}", market.name()))
+                .icon(IconName::ExternalLink)
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+        )
+    });
 
     v_flex()
         .gap_1()
@@ -1560,13 +1597,13 @@ fn render_printing_info(card: &CardDetail, cx: &App) -> AnyElement {
                 .text_color(theme.muted_foreground)
                 .child(format!("Released {}", card.released_at)),
         )
-        .child(if prices.is_empty() {
+        .child(Label::new(mine))
+        .children((!others.is_empty()).then(|| {
             div()
                 .text_color(theme.muted_foreground)
-                .child("No price data")
-        } else {
-            div().child(prices.join(" · "))
-        })
+                .child(others.join(" · "))
+        }))
+        .children(shop.map(|shop| shop.pt_1()))
         .into_any_element()
 }
 
@@ -1613,14 +1650,6 @@ fn series_label(currency: Currency, finish: Finish) -> &'static str {
         (Currency::Tix, Finish::Nonfoil) => "TIX",
         (Currency::Tix, Finish::Foil) => "TIX foil",
         (Currency::Tix, Finish::Etched) => "TIX etched",
-    }
-}
-
-fn money(currency: Currency, amount: f64) -> String {
-    match currency {
-        Currency::Usd => ui::usd(amount),
-        Currency::Eur => format!("€{amount:.2}"),
-        Currency::Tix => format!("{amount:.2} tix"),
     }
 }
 

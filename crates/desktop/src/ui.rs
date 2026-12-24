@@ -19,7 +19,9 @@ use gpui_kit::{
 use mooligan_core::date::civil_from_days;
 use mooligan_core::decks::arrange::TypeGroup;
 use mooligan_core::groups::{GroupSummary, Kind};
-use mooligan_core::model::format;
+use mooligan_core::model::{Currency, format};
+
+use crate::preferences::Preferences;
 
 /// Width over height of an SVG's `viewBox`.
 pub fn svg_aspect(svg: &str) -> Option<f32> {
@@ -36,20 +38,34 @@ pub fn svg_aspect(svg: &str) -> Option<f32> {
     (width > 0. && height > 0.).then_some(width / height)
 }
 
-pub fn usd(amount: f64) -> String {
+/// An amount on the marketplace picked in the settings.
+pub fn price(amount: f64, cx: &App) -> String {
+    money(Preferences::current(cx).marketplace.currency(), amount)
+}
+
+pub fn money(currency: Currency, amount: f64) -> String {
     // The sum of no prices is -0.
     let amount = amount + 0.;
-    if amount >= 1000. {
-        let whole = amount.round() as u64;
-        let mut s = whole.to_string();
-        let mut i = s.len();
-        while i > 3 {
-            i -= 3;
-            s.insert(i, ',');
-        }
-        format!("${s}")
+    let number = if amount >= 1000. {
+        count(amount.round() as u64)
     } else {
-        format!("${amount:.2}")
+        format!("{amount:.2}")
+    };
+    match currency {
+        Currency::Usd => format!("${number}"),
+        Currency::Eur => format!("€{number}"),
+        Currency::Tix => format!("{number} tix"),
+    }
+}
+
+/// A size on the disk, e.g. `129 MB`.
+pub fn bytes(bytes: u64) -> String {
+    let mb = bytes as f64 / 1e6;
+    match mb {
+        _ if bytes == 0 => "Empty".into(),
+        ..0.95 => "Less than 1 MB".into(),
+        ..999.5 => format!("{mb:.0} MB"),
+        _ => format!("{:.1} GB", mb / 1e3),
     }
 }
 
@@ -223,11 +239,9 @@ pub struct Segment {
     pub label: &'static str,
     /// An SVG drawn in the label's color, before it.
     pub icon: Option<&'static [u8]>,
-    /// Colors while selected, in place of the theme's.
-    pub colors: Option<SegmentColors>,
 }
 
-/// The colors of a selected [`Segment`].
+/// The colors of a selected [`Segment`], or of a button.
 #[derive(Clone, Copy)]
 pub struct SegmentColors {
     /// The highlight behind the label.
@@ -246,12 +260,13 @@ pub fn segmented(
 ) -> AnyElement {
     let segments: Vec<Segment> = labels
         .iter()
-        .map(|label| Segment {
-            label,
-            icon: None,
-            colors: None,
-        })
+        .map(|label| Segment { label, icon: None })
         .collect();
+    let theme = cx.theme();
+    let colors = SegmentColors {
+        fill: theme.background.into(),
+        ink: theme.foreground.into(),
+    };
     segmented_at(
         id,
         &segments,
@@ -259,6 +274,7 @@ pub fn segmented(
         Some(selected as f32),
         px(12.),
         Some(cx.theme().muted),
+        colors,
         on_select,
         cx,
     )
@@ -268,8 +284,9 @@ pub fn segmented(
 const HIGHLIGHT_SLIDE: Duration = Duration::from_millis(220);
 
 /// [`segmented`] whose highlight slides to a newly clicked label, with
-/// `padding` on either side of each button and nothing behind the others. Without one `selected` there's no
-/// highlight, and it doesn't slide when it comes back.
+/// `padding` on either side of each button and nothing behind the others. The
+/// highlight is in the accent color. Without one `selected` there's none, and
+/// it doesn't slide when it comes back.
 ///
 /// The slide renders the calling view again on each of its frames.
 pub fn segmented_sliding(
@@ -289,8 +306,13 @@ pub fn segmented_sliding(
         .with_travel(!window.last_input_was_keyboard());
     let highlight =
         selected.map(|selected| spring((id, "highlight"), selected as f32, policy, window, cx));
+    let theme = cx.theme();
+    let colors = SegmentColors {
+        fill: theme.primary.into(),
+        ink: theme.primary_foreground.into(),
+    };
     segmented_at(
-        id, segments, selected, highlight, padding, None, on_select, cx,
+        id, segments, selected, highlight, padding, None, colors, on_select, cx,
     )
 }
 
@@ -305,29 +327,17 @@ fn segmented_at(
     highlight: Option<f32>,
     padding: Pixels,
     track: Option<Hsla>,
+    colors: SegmentColors,
     on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let colors: Vec<SegmentColors> = segments
-        .iter()
-        .map(|segment| {
-            segment.colors.unwrap_or(SegmentColors {
-                fill: theme.background.into(),
-                ink: theme.foreground.into(),
-            })
-        })
-        .collect();
     let muted = Rgba::from(theme.muted_foreground);
-    let fill = highlight
-        .and_then(|highlight| between_labels(segments.len(), highlight))
-        .map(|(from, to, t)| mix(colors[from].fill, colors[to].fill, t))
-        .unwrap_or_default();
     let mut style = Style::default();
     style.refine(
         &StyleRefinement::default()
             .rounded(theme.radius)
-            .bg(fill)
+            .bg(colors.fill)
             .shadow_xs(),
     );
     // Every label is measured before anything is painted, so the highlight
@@ -362,7 +372,7 @@ fn segmented_at(
             // The ink comes and goes with the highlight: it's only readable
             // on top of it.
             let covered = highlight.map_or(0., |at| (1. - (at - i as f32).abs()).max(0.));
-            let color = mix(muted, colors[i].ink, covered);
+            let color = mix(muted, colors.ink, covered);
             h_flex()
                 .id((id, i))
                 .gap(px(4.))
@@ -404,7 +414,7 @@ fn between_labels(count: usize, position: f32) -> Option<(usize, usize, f32)> {
 }
 
 /// The color `t` of the way from `a` to `b`.
-fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let between = |a: f32, b: f32| a + (b - a) * t;
     Rgba {
         r: between(a.r, b.r),
@@ -511,9 +521,20 @@ mod tests {
 
     #[test]
     fn nothing_costs_nothing() {
+        let usd = |amount| money(Currency::Usd, amount);
         assert_eq!(usd([0.; 0].iter().sum()), "$0.00");
         assert_eq!(usd(1.5), "$1.50");
         assert_eq!(usd(1234.5), "$1,235");
+        assert_eq!(money(Currency::Eur, 1234.5), "€1,235");
+        assert_eq!(money(Currency::Tix, 0.02), "0.02 tix");
+    }
+
+    #[test]
+    fn sizes_are_rounded() {
+        assert_eq!(bytes(0), "Empty");
+        assert_eq!(bytes(12_000), "Less than 1 MB");
+        assert_eq!(bytes(129_400_000), "129 MB");
+        assert_eq!(bytes(999_700_000), "1.0 GB");
     }
 
     #[test]

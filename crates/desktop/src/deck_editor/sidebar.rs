@@ -17,6 +17,7 @@ use mooligan_core::model::{Board, CardSummary};
 
 use super::{DeckEditor, MAX_RESULTS, Results, SIDEBAR_WIDTH};
 use crate::mana;
+use crate::preferences;
 use crate::ui;
 use crate::user_data::DeckPage;
 
@@ -294,6 +295,7 @@ impl DeckEditor {
 /// `None` without any.
 fn mana_curve(cards: &[DeckCard], cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
+    let bar = preferences::outline(cx);
     let mut buckets = [0u32; CURVE_BUCKETS];
     for c in cards
         .iter()
@@ -329,7 +331,7 @@ fn mana_curve(cards: &[DeckCard], cx: &App) -> Option<AnyElement> {
                     .rounded_t(px(3.))
                     .bg(match copies {
                         0 => theme.muted,
-                        _ => theme.primary.opacity(0.75),
+                        _ => bar.opacity(0.75),
                     }),
             )
             .child(small(value))

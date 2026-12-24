@@ -11,7 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
+
+use crate::date;
 
 mod derive;
 mod download;
@@ -83,6 +85,35 @@ pub struct ImportStats {
     /// [`crate::model::format::ALL`]. The distinct keys are stored in the
     /// `catalog.unknown_formats` meta row.
     pub unknown_formats: usize,
+}
+
+/// How old a catalog is and what it has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Info {
+    /// When the cards were imported, in days since 1970-01-01.
+    pub imported_day: Option<i32>,
+    /// The day the price history was last extended to, likewise.
+    pub prices_day: Option<i32>,
+    /// Whether any card has a foil price on Cardmarket. None does after an
+    /// upgrade, until the cards are imported again.
+    pub eur_foils: bool,
+}
+
+pub fn info(conn: &Connection) -> rusqlite::Result<Info> {
+    let meta = |key: &str| -> rusqlite::Result<Option<String>> {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+    };
+    let imported_at = meta("catalog.imported_at")?.and_then(|s| s.parse::<i64>().ok());
+    Ok(Info {
+        imported_day: imported_at.and_then(|s| i32::try_from(s.div_euclid(86_400)).ok()),
+        prices_day: meta("prices.source_date")?.and_then(|day| date::parse_ymd(&day)),
+        eur_foils: conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cards WHERE eur_foil IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?,
+    })
 }
 
 /// Download the latest bulk file of `kind` into `dest_dir`, returning its path.

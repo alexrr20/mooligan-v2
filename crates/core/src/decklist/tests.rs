@@ -803,7 +803,7 @@ fn entry(board: Board, card_id: &str, oracle_id: &str, quantity: u32) -> ExportE
         card_id: card_id.into(),
         oracle_id: oracle_id.into(),
         quantity,
-        finish: None,
+        ..ExportEntry::default()
     }
 }
 
@@ -1134,6 +1134,7 @@ fn real_db_lists() {
                 oracle_id: e.oracle_id.clone(),
                 quantity: e.entry.quantity,
                 finish: e.entry.finish,
+                ..ExportEntry::default()
             })
             .collect();
         for style in [Style::Arena, Style::Mtgo] {
@@ -1208,4 +1209,108 @@ fn real_db_bench() {
         assert_eq!(r.unresolved, []);
     }
     eprintln!("resolve 100 lines: {times:?}");
+}
+
+// ------------------------------------------------------------------ csv
+
+#[test]
+fn csv_lines_pick_their_printing() {
+    let conn = catalog();
+    conn.execute(
+        "UPDATE cards SET set_name = 'Double Masters' WHERE set_code = '2xm'",
+        [],
+    )
+    .unwrap();
+    let list = parse(
+        "Quantity,Name,Edition,Number,Scryfall ID\n\
+         1,whatever,,,bolt-2xm-b\n\
+         1,Lightning Bolt,M10,146,gone\n\
+         1,Lightning Bolt,Double Masters,,\n\
+         1,Lightning Bolt,double masters,380,\n\
+         1,Lightning Bolt,Double Masters,999,\n\
+         1,Lightning Bolt,Unheard Of,,\n\
+         1,Lightning Bolt,,,gone\n\
+         1,Nothing,,,gone\n",
+    );
+    let r = resolve(&conn, &list).unwrap();
+    let picked: Vec<(&str, bool)> = (r.entries.iter())
+        .map(|e| (e.card_id.as_str(), e.printing_matched))
+        .collect();
+    let default = crate::search::default_printing(&conn, "o-bolt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        picked,
+        [
+            ("bolt-2xm-b", true),
+            ("bolt-m10", true),
+            ("bolt-2xm", true),
+            ("bolt-2xm-b", true),
+            ("bolt-2xm", false),
+            (default.as_str(), false),
+            (default.as_str(), false),
+        ]
+    );
+    assert_eq!(r.entries[0].name, "Lightning Bolt");
+    assert_eq!(r.unresolved.len(), 1);
+}
+
+#[test]
+fn csv_export_format() {
+    let conn = catalog();
+    let deck = [
+        entry(Main, "bolt-m10", "o-bolt", 4),
+        entry(Main, "bolt-m10", "o-bolt", 1),
+        entry(Main, "gone", "o-gone", 1),
+        ExportEntry {
+            finish: Some(Finish::Etched),
+            ..entry(Sideboard, "fireice", "o-fireice", 2)
+        },
+    ];
+    let out = export(&conn, Some("Burn"), &deck, Style::Csv).unwrap();
+    assert_eq!(out.missing, ["gone"]);
+    assert_eq!(
+        out.text,
+        "Quantity,Name,Set code,Set name,Collector number,Foil,Board,Scryfall ID\n\
+         5,Lightning Bolt,M10,m10,146,normal,Main deck,bolt-m10\n\
+         2,Fire // Ice,MH2,mh2,290,etched,Sideboard,fireice\n"
+    );
+    let back = parse(&out.text);
+    let boards: Vec<(Board, u32)> = back.entries.iter().map(|e| (e.board, e.quantity)).collect();
+    assert_eq!(boards, [(Main, 5), (Sideboard, 2)]);
+}
+
+#[test]
+fn files_are_decoded() {
+    let dir = std::env::temp_dir().join(format!("mooligan-lists-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let read = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        read_file(&path)
+    };
+    let text = "Name,Quantity\nLim-Dûl's Vault,1\n";
+    assert_eq!(read("a.csv", text.as_bytes()).unwrap(), text);
+    let latin1: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    assert_eq!(read("b.CSV", &latin1).unwrap(), text);
+    let units = text.encode_utf16();
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(units.flat_map(u16::to_le_bytes))
+        .collect();
+    assert_eq!(read("c.csv", &utf16).unwrap(), text);
+    assert!(matches!(
+        read("d.csv", b"1,Opt\n"),
+        Err(FileError::NoHeader)
+    ));
+    assert_eq!(read("d.txt", b"1 Opt\n").unwrap(), "1 Opt\n");
+    for (name, empty) in [("e.txt", " \n"), ("e.csv", "Name,Quantity\n")] {
+        let read = read(name, empty.as_bytes());
+        assert!(matches!(read, Err(FileError::NoCards)), "{name}");
+    }
+    assert!(matches!(
+        read_file(&dir.join("none")),
+        Err(FileError::Io(_))
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

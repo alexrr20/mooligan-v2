@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
 use crate::decklist::{self, ExportEntry, Exported, ImportReport, Resolved, Style};
-use crate::model::{Board, CardSummary, Condition, Finish};
+use crate::model::{Board, CardSummary, Condition, Finish, Marketplace};
 use crate::search;
 use crate::{groups, ids};
 
@@ -38,6 +38,10 @@ pub enum Error {
     },
     #[error("collection entry not found: {0}")]
     NotFound(String),
+    /// Replacing cards with a list that has none that are in the catalog,
+    /// which would just remove them all.
+    #[error("none of the list's cards were found, so nothing was replaced")]
+    NothingListed,
     /// [`ListOptions::query`] is invalid.
     #[error(transparent)]
     Search(#[from] crate::search::Error),
@@ -93,10 +97,9 @@ impl CollectionEntry {
         }
     }
 
-    /// Price of one copy in USD for its finish (foil/etched use
-    /// `usd_foil`), if known.
-    pub fn unit_usd(&self) -> Option<f64> {
-        self.card.as_ref()?.prices.usd_in(self.finish)
+    /// Price of one copy in its finish, if known.
+    pub fn unit_price(&self, market: Marketplace) -> Option<f64> {
+        self.card.as_ref()?.prices.on(market, self.finish)
     }
 }
 
@@ -202,7 +205,7 @@ pub enum Sort {
     Name,
     /// Most recently changed first.
     Updated,
-    /// Most valuable (quantity × unit price, USD) first.
+    /// Most valuable (quantity × unit price) first.
     Value,
     /// By set release date (newest first), then collector number.
     Set,
@@ -214,6 +217,8 @@ pub struct ListOptions {
     /// blank lists everything.
     pub query: String,
     pub sort: Sort,
+    /// Whose prices [`Sort::Value`] goes by.
+    pub market: Marketplace,
     pub limit: usize,
     pub offset: usize,
 }
@@ -223,6 +228,7 @@ impl Default for ListOptions {
         ListOptions {
             query: String::new(),
             sort: Sort::Name,
+            market: Marketplace::default(),
             limit: 200,
             offset: 0,
         }
@@ -318,7 +324,7 @@ pub(crate) fn list_from(
         "SELECT {SUMMARY_COLUMNS}, {ENTRY_COLUMNS} FROM {table} {ENTRY_JOINS}
          WHERE {where_clause}
          ORDER BY {} LIMIT ?{} OFFSET ?{n}",
-        order_by(opts.sort),
+        order_by(opts.sort, opts.market),
         n - 1
     );
     let entries = conn
@@ -341,9 +347,17 @@ pub struct Stats {
     pub value_eur: f64,
 }
 
-/// Collection totals. USD values use each entry's finish
-/// ([`CollectionEntry::unit_usd`]); the catalog only has a nonfoil EUR
-/// price, so `value_eur` counts nonfoil entries only.
+impl Stats {
+    pub fn value(&self, market: Marketplace) -> f64 {
+        match market {
+            Marketplace::TcgPlayer => self.value_usd,
+            Marketplace::Cardmarket => self.value_eur,
+        }
+    }
+}
+
+/// Collection totals. Values use each entry's finish
+/// ([`CollectionEntry::unit_price`]).
 pub fn stats(conn: &Connection) -> Result<Stats, Error> {
     stats_from(conn, &Source::own())
 }
@@ -354,11 +368,12 @@ pub(crate) fn stats_from(conn: &Connection, source: &Source) -> Result<Stats, Er
         .prepare_cached(&format!(
             "SELECT count(DISTINCT cc.oracle_id), count(DISTINCT cc.card_id),
                     coalesce(sum(cc.quantity), 0),
-                    coalesce(sum(cc.quantity * {UNIT_USD}), 0.0),
-                    coalesce(sum(CASE WHEN cc.finish = 'nonfoil'
-                                      THEN cc.quantity * c.eur END), 0.0)
+                    coalesce(sum(cc.quantity * {}), 0.0),
+                    coalesce(sum(cc.quantity * {}), 0.0)
              FROM {} LEFT JOIN cards c ON c.id = cc.card_id
              WHERE {}",
+            unit_price(Marketplace::TcgPlayer),
+            unit_price(Marketplace::Cardmarket),
             source.table,
             (source.scope)(1)
         ))?
@@ -451,12 +466,17 @@ pub enum ImportMode {
 /// Import a card list ([`crate::decklist`] syntax; boards are ignored,
 /// `*F*`/`*E*` set the finish). All or nothing.
 ///
-/// Copies are near mint, in the printing's language. In
+/// Copies are near mint, in the printing's language, unless the list (a CSV)
+/// says otherwise. In
 /// [`ImportMode::Replace`], slots the list keeps are updated in place and
-/// every other entry is soft-deleted.
+/// every other entry is soft-deleted. There, a list without a card that's in
+/// the catalog is an error.
 pub fn import_text(conn: &Connection, text: &str, mode: ImportMode) -> Result<ImportReport, Error> {
     let list = decklist::parse(text);
     let resolved = decklist::resolve(conn, &list)?;
+    if mode == ImportMode::Replace && resolved.entries.is_empty() {
+        return Err(Error::NothingListed);
+    }
 
     let tx = conn.unchecked_transaction()?;
     let slots = listed_slots(&tx, &resolved)?;
@@ -500,34 +520,40 @@ pub fn import_text(conn: &Connection, text: &str, mode: ImportMode) -> Result<Im
 }
 
 /// What a list adds when its copies are new: near mint, in the printing's
-/// language. One slot per printing and finish, quantities summed, in list
-/// order.
+/// language, unless it says otherwise. One slot per pile, quantities summed, in
+/// list order.
 pub(crate) fn listed_slots(
     conn: &Connection,
     list: &Resolved,
 ) -> Result<Vec<(SlotKey, u32)>, Error> {
     let mut slots: Vec<(SlotKey, u32)> = Vec::new();
-    let mut index: HashMap<(&str, Finish), usize> = HashMap::new();
+    let mut index: HashMap<SlotKey, usize> = HashMap::new();
     for e in list.entries.iter().filter(|e| e.entry.quantity > 0) {
-        let finish = e.entry.finish.unwrap_or_default();
-        match index.get(&(e.card_id.as_str(), finish)) {
+        let slot = Slot {
+            card_id: e.card_id.clone(),
+            finish: e.entry.finish.unwrap_or_default(),
+            condition: e.entry.condition.unwrap_or_default(),
+            lang: e.entry.lang.clone(),
+        };
+        // Resolved first: a list may name the printing's own language on one
+        // line and none on another.
+        let key = resolve_slot(conn, &slot)?;
+        match index.get(&key) {
             Some(&i) => slots[i].1 = slots[i].1.saturating_add(e.entry.quantity),
             None => {
-                let mut slot = Slot::new(e.card_id.clone());
-                slot.finish = finish;
-                index.insert((&e.card_id, finish), slots.len());
-                slots.push((resolve_slot(conn, &slot)?, e.entry.quantity));
+                index.insert(key.clone(), slots.len());
+                slots.push((key, e.entry.quantity));
             }
         }
     }
     Ok(slots)
 }
 
-/// The whole collection as a card list, one line per printing and finish,
-/// sorted by name.
+/// The whole collection as a card list, sorted by name.
 ///
-/// Conditions and languages of the same printing and finish are summed
-/// into one line (the text formats can't express them).
+/// [`Style::Csv`] has a line per entry. The other formats can't express
+/// conditions and languages: those of the same printing and finish are summed
+/// into one line.
 pub fn export_text(conn: &Connection, style: Style) -> Result<Exported, Error> {
     export_from(conn, &Source::own(), style)
 }
@@ -539,31 +565,28 @@ pub(crate) fn export_from(
     style: Style,
 ) -> Result<Exported, Error> {
     let sql = format!(
-        "SELECT cc.card_id, min(cc.oracle_id), cc.finish, sum(cc.quantity)
+        "SELECT cc.card_id, cc.oracle_id, cc.finish, cc.quantity, cc.condition, cc.lang
          FROM {} LEFT JOIN cards c ON c.id = cc.card_id
          WHERE {}
-         GROUP BY cc.card_id, cc.finish
          ORDER BY {NAME_ORDER}, cc.card_id, {}",
         source.table,
         (source.scope)(1),
-        finish_rank()
+        slot_order()
     );
-    let rows: Vec<(String, String, String, u32)> = conn
+    let entries: Vec<ExportEntry> = conn
         .prepare_cached(&sql)?
         .query_map(params_from_iter(&source.params), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok(ExportEntry {
+                board: Board::Main,
+                card_id: r.get(0)?,
+                oracle_id: r.get(1)?,
+                finish: Finish::from_key(&r.get::<_, String>(2)?),
+                quantity: r.get(3)?,
+                condition: Condition::from_key(&r.get::<_, String>(4)?),
+                lang: r.get(5)?,
+            })
         })?
         .collect::<Result<_, _>>()?;
-    let entries: Vec<ExportEntry> = rows
-        .into_iter()
-        .map(|(card_id, oracle_id, finish, quantity)| ExportEntry {
-            board: Board::Main,
-            card_id,
-            oracle_id,
-            quantity,
-            finish: Finish::from_key(&finish),
-        })
-        .collect();
     Ok(decklist::export(conn, None, &entries, style)?)
 }
 
@@ -572,7 +595,7 @@ pub(crate) fn export_from(
 
 /// A slot as stored: keys as strings, language resolved, plus the card's
 /// Oracle id.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SlotKey {
     pub card_id: String,
     pub oracle_id: String,
@@ -754,8 +777,13 @@ const ENTRY_COLUMNS: &str =
 const ENTRY_JOINS: &str = "LEFT JOIN cards c ON c.id = cc.card_id
 LEFT JOIN card_images i ON i.card_id = cc.card_id";
 
-/// Unit USD price of an entry's finish (NULL when unknown).
-const UNIT_USD: &str = "(CASE WHEN cc.finish = 'nonfoil' THEN c.usd ELSE c.usd_foil END)";
+/// Unit price of an entry's finish (NULL when unknown), as in [`Prices::on`].
+///
+/// [`Prices::on`]: crate::model::Prices::on
+fn unit_price(market: Marketplace) -> String {
+    let (nonfoil, foil) = market.columns();
+    format!("(CASE WHEN cc.finish = 'nonfoil' THEN c.{nonfoil} ELSE c.{foil} END)")
+}
 
 /// By card name; entries missing from the catalog last.
 const NAME_ORDER: &str = "c.name_folded IS NULL, c.name_folded, c.name";
@@ -804,15 +832,18 @@ pub(crate) fn known_keys() -> String {
     )
 }
 
-fn order_by(sort: Sort) -> String {
+fn order_by(sort: Sort, market: Marketplace) -> String {
     let slot = slot_order();
     match sort {
         Sort::Name => format!("{NAME_ORDER}, {PRINTING_ORDER}, {slot}"),
         Sort::Updated => "cc.updated_at DESC, cc.id DESC".to_string(),
-        Sort::Value => format!(
-            "(cc.quantity * {UNIT_USD}) IS NULL, cc.quantity * {UNIT_USD} DESC, \
-             {NAME_ORDER}, {PRINTING_ORDER}, {slot}"
-        ),
+        Sort::Value => {
+            let unit = unit_price(market);
+            format!(
+                "(cc.quantity * {unit}) IS NULL, cc.quantity * {unit} DESC, \
+                 {NAME_ORDER}, {PRINTING_ORDER}, {slot}"
+            )
+        }
         Sort::Set => format!("{PRINTING_ORDER}, {NAME_ORDER}, {slot}"),
     }
 }
@@ -824,17 +855,17 @@ fn entry_row(r: &Row) -> rusqlite::Result<CollectionEntry> {
         Some(_) => Some(summary_row(r)?),
         None => None,
     };
-    let finish: String = r.get(18)?;
-    let condition: String = r.get(19)?;
+    let finish: String = r.get(19)?;
+    let condition: String = r.get(20)?;
     Ok(CollectionEntry {
-        id: r.get(15)?,
-        card_id: r.get(16)?,
-        oracle_id: r.get(17)?,
+        id: r.get(16)?,
+        card_id: r.get(17)?,
+        oracle_id: r.get(18)?,
         finish: Finish::from_key(&finish).unwrap_or_default(),
         condition: Condition::from_key(&condition).unwrap_or_default(),
-        lang: r.get(20)?,
-        quantity: r.get(21)?,
+        lang: r.get(21)?,
+        quantity: r.get(22)?,
         card,
-        updated_at: r.get(22)?,
+        updated_at: r.get(23)?,
     })
 }

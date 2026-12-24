@@ -88,7 +88,7 @@ SELECT c.id, c.oracle_id, c.name, c.layout, c.mana_cost, c.cmc, c.type_line,
        c.oracle_text, c.power, c.toughness, c.loyalty, c.defense,
        c.colors, c.color_identity, c.keywords,
        c.set_code, c.set_name, c.collector_number, c.rarity, c.released_at,
-       c.artist, c.digital, c.usd, c.usd_foil, c.eur, c.tix,
+       c.artist, c.digital, c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix,
        c.legal_formats, c.banned_formats, c.restricted_formats,
        i.small, i.normal, i.large, i.art_crop
 FROM cards c
@@ -107,7 +107,7 @@ ORDER BY face_index";
 pub(crate) const SUMMARY_COLUMNS: &str = "\
 c.id, c.oracle_id, c.name, c.mana_cost, c.type_line, c.set_code, \
 c.collector_number, c.rarity, c.set_name, c.released_at, \
-c.usd, c.usd_foil, c.eur, c.tix, i.normal";
+c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix, i.normal";
 
 /// A row selecting [`SUMMARY_COLUMNS`] first.
 pub(crate) fn summary_row(r: &Row) -> rusqlite::Result<CardSummary> {
@@ -126,9 +126,10 @@ pub(crate) fn summary_row(r: &Row) -> rusqlite::Result<CardSummary> {
             usd: r.get(10)?,
             usd_foil: r.get(11)?,
             eur: r.get(12)?,
-            tix: r.get(13)?,
+            eur_foil: r.get(13)?,
+            tix: r.get(14)?,
         },
-        image_normal: r.get(14)?,
+        image_normal: r.get(15)?,
     })
 }
 
@@ -175,9 +176,9 @@ pub fn printings(conn: &Connection, oracle_id: &str) -> Result<Vec<CardSummary>,
 /// keywords JSON returned alongside (decoded by the caller, whose error type
 /// can carry a JSON error).
 fn card_row(r: &Row) -> rusqlite::Result<(CardDetail, String)> {
-    let legal: u32 = r.get(26)?;
-    let banned: u32 = r.get(27)?;
-    let restricted: u32 = r.get(28)?;
+    let legal: u32 = r.get(27)?;
+    let banned: u32 = r.get(28)?;
+    let restricted: u32 = r.get(29)?;
     let legalities = format::ALL
         .iter()
         .enumerate()
@@ -210,14 +211,15 @@ fn card_row(r: &Row) -> rusqlite::Result<(CardDetail, String)> {
             usd: r.get(22)?,
             usd_foil: r.get(23)?,
             eur: r.get(24)?,
-            tix: r.get(25)?,
+            eur_foil: r.get(25)?,
+            tix: r.get(26)?,
         },
         legalities,
         images: ImageUris {
-            small: r.get(29)?,
-            normal: r.get(30)?,
-            large: r.get(31)?,
-            art_crop: r.get(32)?,
+            small: r.get(30)?,
+            normal: r.get(31)?,
+            large: r.get(32)?,
+            art_crop: r.get(33)?,
         },
         faces: Vec::new(),
     };

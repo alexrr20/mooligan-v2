@@ -5,13 +5,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use mooligan_core::collection::{self, CollectionEntry, ListOptions, Slot};
-use mooligan_core::decklist::Style;
 use mooligan_core::groups::{self, Group, GroupSummary, ImportFrom, Kind};
 use rusqlite::Connection;
 
 use crate::collection::{SlotArgs, SortArg, list_options, matching, print_entry};
 use crate::common::{
-    CardRef, is_scryfall_id, parse_count, print_report, read_input, resolve_card, write_output,
+    CardRef, is_scryfall_id, parse_count, print_report, read_list, resolve_card, write_output,
 };
 use crate::deck::{StyleArg, prefix_len};
 
@@ -62,12 +61,12 @@ pub enum GroupCommand {
         #[arg(long)]
         from: Option<String>,
     },
-    /// Put a card list in a group (Arena/MTGO/plain `4 Name` lines; `-` reads
-    /// stdin). From your collection, that's the copies you have.
+    /// Put a card list in a group: Arena/MTGO/plain `4 Name` lines, or a CSV
+    /// with a header. From your collection, that's the copies you have.
     Import {
         /// Group id, unambiguous id prefix, or name.
         group: String,
-        /// Card list file, or `-` for stdin.
+        /// Card list file, `-` for stdin, or a link to a deck.
         file: String,
         /// The cards are new: add them to your collection too.
         #[arg(long)]
@@ -181,7 +180,7 @@ pub fn run(conn: &Connection, cmd: &GroupCommand) -> Result<()> {
             } else {
                 ImportFrom::Collection
             };
-            let report = groups::import_text(conn, &group.id, &read_input(file)?, from)
+            let report = groups::import_text(conn, &group.id, &read_list(file)?.text, from)
                 .with_context(|| format!("importing {file}"))?;
             print_report(&report);
         }
@@ -201,11 +200,7 @@ pub fn run(conn: &Connection, cmd: &GroupCommand) -> Result<()> {
             output,
         } => {
             let group = find_group(conn, group)?;
-            let style = match style {
-                StyleArg::Arena => Style::Arena,
-                StyleArg::Mtgo => Style::Mtgo,
-            };
-            let exported = groups::export_text(conn, &group.id, style)?;
+            let exported = groups::export_text(conn, &group.id, (*style).into())?;
             for id in &exported.missing {
                 eprintln!("warning: card {id} is no longer in the catalog; left out");
             }

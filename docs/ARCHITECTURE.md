@@ -76,11 +76,11 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 
 - Source: the RSS or Atom feeds of MTGGoldfish, MTG Salvation, Star City Games and MTG Arena Zone (`crates/core/src/news`). Wizards has no feed, so the app links to its news page. EDHREC has one, but its terms rule out automated requests. The terms of the four sites are still to be reviewed before a public release.
 - Only titles, links and dates are kept, in a JSON file in the cache directory, so the last headlines show offline. A site that can't be reached keeps the stories it had.
-- The desktop app asks for news when its Home tab is looked at, at most once an hour, without an account and without sending anything about the user.
+- The desktop app asks for news when its Home tab is looked at, at most once an hour, without an account and without sending anything about the user. Turned off in the [settings](#settings-page), no site is asked.
 
 ### Home tab
 
-The desktop app opens on it (`crates/desktop/src/home_view.rs`): the latest big set and the next ones (`sets::featured`), the latest decks, the news, friend requests, the collection's totals, and the week's biggest price changes among cards in the collection and in decks (`prices::changes`, as recent as the last `mooligan prices`).
+The desktop app opens on it, unless another tab is picked in the settings (`crates/desktop/src/home_view.rs`): the latest big set and the next ones (`sets::featured`), the latest decks, the news, friend requests, the collection's totals, and the week's biggest price changes among cards in the collection and in decks (`prices::changes`, as recent as the last `mooligan prices`).
 
 ### Profile
 
@@ -90,6 +90,15 @@ The page of the signed-in account (`crates/desktop/src/profile_view.rs`): an ava
 - The server keeps them with the username (`Profile` in `crates/protocol`), so they are the same on every device. They are cached like the rest of [Social features](#social-features): the page shows offline, changing a picture needs a connection.
 - Only the account itself sees them. Showing friends each other's profile is still to do.
 
+### Settings page
+
+Opened with the gear in the title bar or cmd-, (`crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, and how much room the downloaded card images take, with a button to clear them. Everything takes effect at once.
+
+- What's picked is a GPUI global, `Preferences` (`crates/desktop/src/preferences.rs`), which views read when they render and observe if they have to load something again. It's kept as [settings](#user-data-synced), so it's per device.
+- The **accent** is one of six colors, or none, laid over the theme's own colors. The selected tab, buttons, checkboxes and charts have it. Lines and outlines get a darker shade where the color is too close to the background to be seen (3:1).
+- The **marketplace** (`model::Marketplace`) is whose prices the app shows, sums, sorts and filters by: TCGplayer in USD or Cardmarket in EUR. Nothing is converted: a card without a price there has none. The card panel shows the other's prices too, and links to the card on the marketplace. The CLI uses TCGplayer's.
+- Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be imported again before the app opens it.
+
 ### User data (synced)
 
 Collections, groups of cards, decks, deck lists, game history, settings. (Friends' collections and the profile are cached in the same file but kept apart; see [Social features](#social-features).)
@@ -98,14 +107,17 @@ User data lives in its own SQLite file (`user.sqlite`, next to the catalog by de
 
 - **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe), printing and finish, so foil and nonfoil copies of a card can be side by side. The finish counts for the price, not for legality. A deck's description is its **primer** (`decks/primer.rs`): Markdown in which `[[Card Name]]` links to the card. Its **banner**, the art behind the deck's header and on its tile, is picked like the [profile](#profile)'s and kept as a printing's id; without a pick it's the commander's art, or the main deck's most numerous card's (`decks::banner`). Dragging it moves the part of the art that shows, kept as a position until other art is picked.
 - **Deck views** (`decks/arrange.rs`; `crates/desktop/src/deck_editor`): a deck shows as a table, stacks or a grid. The main deck is grouped (type, mana value, color, rarity, set, or not), and every board sorted. How is a setting, the same for all decks.
-- **Prices** (`decks/price.rs`): the deck's total in USD without the maybeboard, and in the tooltip beside it the sideboard's part, the total without basic lands, with every card's cheapest playable printing, and of the copies that aren't in the collection.
+- **Prices** (`decks/price.rs`): the deck's total on the picked marketplace without the maybeboard, and in the tooltip beside it the sideboard's part, the total without basic lands, with every card's cheapest playable printing, and of the copies that aren't in the collection.
 - **Tokens** (`decks/tokens.rs`): what the deck's cards make or use, from the related cards Scryfall lists for each printing. The import keeps those that are tokens, emblems, dungeons or markers in the catalog's `card_tokens`; catalogs from before that need another `mooligan import`.
 - **Collection** (`collection_cards`): one row per printing, finish, condition and language.
 - **Groups** (`card_groups`, `group_cards`): the user's own lists of cards, such as binders, a wishlist or cards to sell. A row in one is identified like a collection row and has its own quantity, and a card can be in several groups. A group's kind, picked when it's made, says what its cards are:
   - `owned`: copies in the collection. A group never holds more of them than the collection does; copies that leave the collection leave its groups (`groups::trim`, called by every collection write). A list imported into one takes copies from the collection and reports what it lacks, or adds new cards to both (`groups::import_text`).
   - `wanted`: cards to get. They are independent of the collection and don't count in its totals.
-- **Settings** (`crates/core/src/settings.rs`): small values by name in `user_meta`, such as how decks show their cards. Not synced: they are about this device.
-- **Text formats** (`crates/core/src/decklist`): Arena and MTGO deck lists, import and export, with names resolved against the catalog.
+- **Settings** (`crates/core/src/settings.rs`): small values by name in `user_meta`, such as how decks show their cards and what's picked on the [settings page](#settings-page). Not synced: they are about this device.
+- **Text formats** (`crates/core/src/decklist`): Arena and MTGO lists and CSV, import and export, with names resolved against the catalog. Which one a list is in is told from the list.
+  - CSV columns are found by their header (`decklist/csv.rs`), so files from Moxfield, Archidekt, ManaBox, Deckbox, Dragon Shield, Delver Lens, TCGplayer and MTGO work without picking one. A Scryfall id wins over the set and number, and those over the name. Condition and language go to the collection. The export has every one of these columns, so importing it again gives the same piles.
+- **Deck links** (`crates/core/src/deck_sites`): a deck can be imported from its page on Archidekt or Scryfall. Both answer without a key, but neither documents it for this use, and Archidekt's terms rule out automated requests although its team has called reading the API open; review them before a public release. Moxfield, TappedOut, Deckstats and MTGGoldfish refuse programs, so the app doesn't try and says to export the deck there instead.
+- **Shopping** (`decks/shopping.rs`): the copies a deck needs that aren't in the collection, in any printing. TCGplayer opens with the list filled in, from the link. Cardmarket has nothing like it, so the list is copied to paste into a wants list. The maybeboard is left out, and basic lands are unless asked for.
 - **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
 
 Rules that sync relies on:
@@ -174,12 +186,14 @@ docs/
 
 1. **Core + CLI.** *Done.* Import Scryfall bulk data into SQLite. Search parser and query engine.
 2. **GPUI shell.** Search box, results grid, card detail view, image cache. *Done.*
-3. **Decks and collection.** Data model, groups (binders, wishlists), format legality, import/export in Arena and MTGO text formats. *Done (core, CLI, desktop).*
+3. **Decks and collection.** Data model, groups (binders, wishlists), format legality, import/export as Arena, MTGO and CSV lists, import from deck links, shopping lists. *Done (core, CLI, desktop).*
 4. **Accounts and sync.** Optional sign-in, sync server, CLI and desktop support, account deletion and export, recovery from backups: *done*. Deploying on Render: to do (see [DEPLOYING.md](DEPLOYING.md)).
 5. **Friends.** Usernames, friend requests, blocking, collection visibility, read-only copies of friends' collections (core, CLI, desktop): *done*.
 6. **Trades.** Have and want lists, matching with friends, trade proposals.
 7. **iOS.** UniFFI bindings; SwiftUI app with search, decks, collection, friends, trades and a life counter.
 8. **Extras.** Prices (price history: *done*, from MTGJSON), game tracking, [card scanning](SCANNER_PLAN.md) (Mac experiments, then on-device recognition on iOS), Android.
+
+Planned follow-up to step 3 — [Discover decks](DECK_DISCOVERY_PLAN.md) matches a collection or bulk box against decklists offline and estimates the cost of missing copies.
 
 ## Legal
 

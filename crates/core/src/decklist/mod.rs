@@ -1,4 +1,4 @@
-//! Plain-text deck lists: parsing, resolving names against the catalog, and
+//! Card lists as text: parsing, resolving names against the catalog, and
 //! exporting, in the formats people paste between apps.
 //!
 //! **Arena** (MTG Arena's import/export; Moxfield, Archidekt and others
@@ -34,18 +34,28 @@
 //! quantity (1), TappedOut's `*CMDR*`, Archidekt's `[Category]` (a board
 //! when it names one) and `^Tag^` suffixes. A blank line right after a
 //! `Commander`/`Companion` block returns to the main deck.
+//!
+//! **CSV**: a table with a header, as collection apps export them. These also
+//! say the condition and language of the copies, and often the Scryfall id.
+//! [`parse`] tells them from the rest by the header; see the `csv` module for
+//! the columns it knows.
 
+mod csv;
 mod exporter;
 mod parser;
 mod resolver;
 #[cfg(test)]
 mod tests;
 
+use std::path::Path;
+
 use rusqlite::Connection;
 
-use crate::model::{Board, Finish};
+use crate::model::{Board, Condition, Finish};
 
+use exporter::List;
 pub use parser::MAX_QUANTITY;
+pub(crate) use parser::header_board;
 
 /// MTG Arena set codes that differ from Scryfall's, as (Arena, Scryfall),
 /// lowercase. Arena calls Dominaria `DAR`; Alchemy's yearly codes (`Y22`,
@@ -69,6 +79,12 @@ fn arena_set_code(code: &str) -> &str {
         .map_or(code, |(arena, _)| arena)
 }
 
+/// What card lists call a card of this layout: a split card by its whole name,
+/// others with more than one part by the front one.
+pub(crate) fn listed_name(layout: &str, name: &str) -> String {
+    exporter::arena_name(layout, name)
+}
+
 /// Which text format to export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -78,10 +94,13 @@ pub enum Style {
     /// Names only, main deck, blank line, sideboard; `A/B` for split cards.
     /// Commander and companion go in the sideboard, like MTGO does.
     Mtgo,
+    /// A table for spreadsheets and other collection apps, with everything
+    /// that's known of the copies. The headers are ones ManaBox knows.
+    Csv,
 }
 
 /// One card line of a parsed list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedEntry {
     /// 1-based line number in the input.
     pub line: usize,
@@ -91,9 +110,24 @@ pub struct ParsedEntry {
     pub name: String,
     /// Lowercase, as written in `(SET)`.
     pub set_code: Option<String>,
+    /// CSV only. A file may give both, one, or what could be either in both.
+    pub set_name: Option<String>,
     pub collector_number: Option<String>,
+    /// CSV only: the printing's id, lowercase.
+    pub scryfall_id: Option<String>,
     /// From a `*F*` (foil) or `*E*` (etched) marker; `None` when absent.
     pub finish: Option<Finish>,
+    /// CSV only.
+    pub condition: Option<Condition>,
+    /// CSV only: a Scryfall language code.
+    pub lang: Option<String>,
+}
+
+impl ParsedEntry {
+    /// Whether it names a printing or a set, and not just a card.
+    pub fn names_printing(&self) -> bool {
+        self.set_code.is_some() || self.set_name.is_some() || self.scryfall_id.is_some()
+    }
 }
 
 /// A line [`parse`] couldn't read.
@@ -117,7 +151,51 @@ pub struct ParsedList {
 /// Parse a deck list in any of the supported formats. Never fails: lines it
 /// can't read go to [`ParsedList::errors`].
 pub fn parse(text: &str) -> ParsedList {
-    parser::parse(text)
+    csv::parse(text).unwrap_or_else(|| parser::parse(text))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FileError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// A CSV file whose header has no names of cards. Read as anything else,
+    /// every line of it would be a card that doesn't exist.
+    #[error("the first line has to name the columns, such as Quantity, Name and Set code")]
+    NoHeader,
+    /// Replacing a deck or the collection with it would just empty them.
+    #[error("there are no cards in it")]
+    NoCards,
+}
+
+/// The text of a card list in a file, for [`parse`]. Files from Windows
+/// programs may not be in UTF-8.
+pub fn read_file(path: &Path) -> Result<String, FileError> {
+    let text = decode(&std::fs::read(path)?);
+    let csv = (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    if csv && !csv::is_csv(&text) {
+        return Err(FileError::NoHeader);
+    }
+    let list = parse(&text);
+    if list.entries.is_empty() && list.errors.is_empty() {
+        return Err(FileError::NoCards);
+    }
+    Ok(text)
+}
+
+/// UTF-8, UTF-16 if it's marked as such, or else Latin-1.
+fn decode(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (units, _) = bytes.as_chunks::<2>();
+        String::from_utf16_lossy(&units.iter().map(|u| unit(*u)).collect::<Vec<_>>())
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => bytes.iter().copied().map(char::from).collect(),
+        },
+    }
 }
 
 /// A parsed line matched to a printing in the catalog.
@@ -130,7 +208,7 @@ pub struct ResolvedEntry {
     pub oracle_id: String,
     /// The card's canonical name in the catalog.
     pub name: String,
-    /// `false` when the line named a printing (`(SET) 123`) that isn't in
+    /// `false` when the line named a printing (`(SET) 123`, or a Scryfall id) that isn't in
     /// the catalog and the card's default printing was used instead. (When
     /// only the number is unknown, the set's preferred printing is used,
     /// still `false`.)
@@ -149,8 +227,9 @@ pub struct Resolved {
 /// Names match case-, accent- and punctuation-insensitively
 /// ([`crate::model::text::fold`]), on the full name (`Fire // Ice`,
 /// `Fire/Ice`) or the front face (`Delver of Secrets`, `Bonecrusher Giant`).
-/// With `(SET) number` the printing is that one when it exists; with only
-/// `(SET)`, the preferred printing in that set; otherwise the card's default
+/// A Scryfall id in the catalog is that printing, whatever else the line
+/// says. With `(SET) number` the printing is that one when it exists; with only
+/// `(SET)` (or the set's name), the preferred printing in that set; otherwise the card's default
 /// printing ([`crate::search::default_printing`]). Tokens and other extras
 /// only match when nothing else does.
 ///
@@ -164,7 +243,7 @@ pub fn resolve(conn: &Connection, list: &ParsedList) -> rusqlite::Result<Resolve
 }
 
 /// A line to export.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportEntry {
     pub board: Board,
     /// Scryfall printing id.
@@ -174,8 +253,12 @@ pub struct ExportEntry {
     pub oracle_id: String,
     pub quantity: u32,
     /// Written as `*F*` / `*E*` in [`Style::Arena`]; `None` or nonfoil
-    /// writes nothing.
+    /// writes nothing. [`Style::Csv`] always says it.
     pub finish: Option<Finish>,
+    /// Only written in [`Style::Csv`].
+    pub condition: Option<Condition>,
+    /// A Scryfall language code. Only written in [`Style::Csv`].
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -187,18 +270,26 @@ pub struct Exported {
 }
 
 /// Write `entries` as a deck list in `style`, boards in the order the
-/// format expects, cards within a board in the given order (callers sort).
-/// `name` adds an Arena `About`/`Name` header (ignored for MTGO).
+/// format expects (in the given order in a CSV), cards within a board in the
+/// given order (callers sort).
+/// `name` adds an Arena `About`/`Name` header (ignored for the others).
 /// Lines that come out identical are merged (MTGO lists two printings of a
 /// card as one line); entries with quantity 0 are skipped.
-/// [`Board::Maybe`] is only written in Arena style (as `Maybeboard`).
+/// [`Board::Maybe`] isn't written in MTGO style.
+///
+/// In [`Style::Csv`] the columns for the condition, language and board are left
+/// out if no entry has one (or one other than the main deck).
 pub fn export(
     conn: &Connection,
     name: Option<&str>,
     entries: &[ExportEntry],
     style: Style,
 ) -> rusqlite::Result<Exported> {
-    exporter::export(conn, name, entries, style)
+    match style {
+        Style::Arena => exporter::list(conn, name, entries, List::Arena),
+        Style::Mtgo => exporter::list(conn, name, entries, List::Mtgo),
+        Style::Csv => exporter::table(conn, entries),
+    }
 }
 
 /// A line of a list that asked for more copies than there were to take.

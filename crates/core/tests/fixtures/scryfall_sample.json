@@ -90,7 +90,7 @@
     "set_name": "Innistrad",
     "collector_number": "51",
     "edhrec_rank": 4000,
-    "prices": {"usd": "0.31", "usd_foil": "2.50", "eur": null, "tix": null}
+    "prices": {"usd": "0.31", "usd_foil": "2.50", "eur": null, "eur_foil": "1.75", "tix": null}
   },
   {
     "object": "card",

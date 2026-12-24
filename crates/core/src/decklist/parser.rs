@@ -138,6 +138,14 @@ fn header(text: &str) -> Option<Header> {
     header_word(t)
 }
 
+/// The board a category such as `Commander{top}` or `Sideboard,Ramp` names.
+pub(crate) fn header_board(category: &str) -> Option<Board> {
+    match header_word(category.split(['{', ',', ';']).next()?)? {
+        Header::Board(board) => Some(board),
+        Header::About => None,
+    }
+}
+
 fn header_word(word: &str) -> Option<Header> {
     let w = word.trim().to_lowercase();
     let w: String = w.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -223,6 +231,7 @@ fn card_line(text: &str, board: Board) -> Result<Option<ParsedEntry>, String> {
         set_code,
         collector_number,
         finish: card.finish,
+        ..ParsedEntry::default()
     }))
 }
 
@@ -301,9 +310,7 @@ impl CardText {
                 _ => {}
             },
             Marker::Category(c) => {
-                // `Commander{top}`, `Sideboard,Ramp`.
-                let first = c.split(['{', ',']).next().unwrap_or("");
-                if let Some(Header::Board(b)) = header_word(first) {
+                if let Some(b) = header_board(c) {
                     self.board = b;
                 }
             }
@@ -371,7 +378,7 @@ fn split_printing(text: &str) -> (&str, Option<String>, Option<String>) {
 
 /// Set codes are short and alphanumeric, with at least one letter (`m10`,
 /// `2xm`, `plst`; MTGO's `CON_`). All-digit `(20)` is a count, not a set.
-fn is_set_code(code: &str) -> bool {
+pub(super) fn is_set_code(code: &str) -> bool {
     (1..=8).contains(&code.len())
         && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && code.bytes().any(|b| b.is_ascii_alphabetic())

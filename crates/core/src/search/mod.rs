@@ -22,6 +22,8 @@ mod parse_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use parser::language;
+
 use rusqlite::Connection;
 
 pub use ast::Expr;

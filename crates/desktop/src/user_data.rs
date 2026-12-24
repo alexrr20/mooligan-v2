@@ -20,12 +20,13 @@ use mooligan_core::db;
 use mooligan_core::decklist::{Exported, ImportReport, Style};
 use mooligan_core::decks::price::{self, DeckPrice};
 use mooligan_core::decks::primer::{self, Primer};
+use mooligan_core::decks::shopping::{self, Missing};
 use mooligan_core::decks::tokens::{self, Token};
 use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckSummary, DeckUpdate};
 use mooligan_core::friends::{self, Owner, Snapshot};
 use mooligan_core::groups::{self, Added, Group, GroupSummary, ImportFrom, Kind, Memberships};
 use mooligan_core::legality::Issue;
-use mooligan_core::model::{Board, Finish};
+use mooligan_core::model::{Board, Finish, Marketplace};
 use mooligan_core::settings;
 use mooligan_core::sync::Db;
 use rusqlite::Connection;
@@ -243,15 +244,15 @@ impl UserData {
     }
 
     /// The deck with its legality issues and owned counts, or `None` if it
-    /// was deleted.
-    pub fn deck_page(&self, id: &str) -> Result<Option<DeckPage>> {
+    /// was deleted. `market`: whose prices.
+    pub fn deck_page(&self, id: &str, market: Marketplace) -> Result<Option<DeckPage>> {
         call!(self, |c| {
             let Some(list) = decks::deck(c, id)? else {
                 return Ok(None);
             };
             let issues = decks::check_legality(c, id)?;
             let owned = decks::owned_counts(c, id)?;
-            let price = price::price(c, &list, &owned)?;
+            let price = price::price(c, &list, &owned, market)?;
             let tokens = tokens::tokens(c, id)?;
             let primer = Primer::new(&list.deck.description);
             let primer_draft = settings::get(c, &draft_setting(id))?;
@@ -368,6 +369,16 @@ impl UserData {
     /// `finishes`: with the foil and etched cards marked.
     pub fn export_deck(&self, id: &str, style: Style, finishes: bool) -> Result<Exported> {
         call!(self, |c| decks::export_text(c, id, style, finishes))
+    }
+
+    /// The copies of a deck's cards that aren't in the collection. `market`:
+    /// whose prices.
+    pub fn missing_cards(&self, id: &str, market: Marketplace) -> Result<Vec<Missing>> {
+        call!(self, |c| {
+            let list = decks::deck(c, id)?.ok_or_else(|| decks::Error::NotFound(id.into()))?;
+            let owned = decks::owned_counts(c, id)?;
+            Ok::<_, decks::Error>(shopping::missing(c, &list, &owned, market)?)
+        })
     }
 
     // Collection.

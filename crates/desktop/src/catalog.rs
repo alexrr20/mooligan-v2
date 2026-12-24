@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use mooligan_core::cards::{self, CardDetail};
+use mooligan_core::catalog::{self, Info};
 use mooligan_core::db;
 use mooligan_core::model::CardSummary;
 use mooligan_core::prices::{self, PriceSeries};
@@ -138,6 +139,11 @@ impl Catalog {
             printings,
             prices,
         }))
+    }
+
+    pub fn info(&self) -> Result<Info, String> {
+        let conn = self.lock();
+        guard(|| catalog::info(&conn)).map_err(|e| e.to_string())
     }
 
     /// Every set, newest first.
