@@ -19,13 +19,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use mooligan_core::model::{color, format};
+use mooligan_core::model::{Currency, Marketplace, color, format};
 use mooligan_core::search::ast::{Direction, OrderKey, Rarity};
 use mooligan_core::search::filters::{Amount, Bound, CARD_TYPES, ColorMode, Colors, Filters, Sort};
 use mooligan_core::sets::CardSet;
 
 use crate::catalog::Catalog;
 use crate::mana;
+use crate::preferences::{self, Preferences};
 use crate::search_view::SearchView;
 use crate::ui;
 use crate::user_data::run;
@@ -89,6 +90,7 @@ const fn sort(key: OrderKey, direction: Option<Direction>) -> Option<Sort> {
     Some(Sort { key, direction })
 }
 
+/// The prices are the marketplace's, see [`sorts`].
 const SORTS: [(Option<Sort>, &str); 10] = [
     (None, "Name"),
     (sort(OrderKey::Released, None), "Newest"),
@@ -107,6 +109,20 @@ const SORTS: [(Option<Sort>, &str); 10] = [
     (sort(OrderKey::Rarity, None), "Rarity"),
     (sort(OrderKey::Set, None), "Set and number"),
 ];
+
+/// [`SORTS`] by the prices of `market`.
+fn sorts(market: Marketplace) -> [(Option<Sort>, &'static str); 10] {
+    SORTS.map(|(sort, label)| {
+        let sort = sort.map(|sort| match (sort.key, market) {
+            (OrderKey::Usd, Marketplace::Cardmarket) => Sort {
+                key: OrderKey::Eur,
+                ..sort
+            },
+            _ => sort,
+        });
+        (sort, label)
+    })
+}
 
 pub struct FilterBar {
     search: Entity<SearchView>,
@@ -582,13 +598,17 @@ impl FilterBar {
     }
 
     fn render_price(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.filters.usd;
-        let label = current.map(price_label).unwrap_or_default();
+        let market = Preferences::current(cx).marketplace;
+        let filter = self.filters.price(market);
+        let label = filter.map_or_else(String::new, |(currency, a)| price_label(currency, a));
+        // One in the other currency isn't any of these.
+        let currency = market.currency();
+        let current = filter.filter(|(c, _)| *c == currency).map(|(_, a)| a);
         let this = cx.entity().downgrade();
         trigger(
             "filter-price",
             value_label("Price", &label),
-            current.is_some(),
+            filter.is_some(),
             cx,
         )
         .dropdown_menu(move |mut menu, _, _| {
@@ -604,12 +624,15 @@ impl FilterBar {
                 last = Some(bound);
                 let this = this.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(choice.map_or("Any price".into(), price_label))
-                        .checked(choice == current)
-                        .on_click(move |_, window, cx| {
-                            let _ = this
-                                .update(cx, |this, cx| this.edit(|f| f.usd = choice, window, cx));
-                        }),
+                    PopupMenuItem::new(
+                        choice.map_or("Any price".into(), |a| price_label(currency, a)),
+                    )
+                    .checked(choice == current && choice.is_some() == filter.is_some())
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.edit(|f| f.set_price(market, choice), window, cx)
+                        });
+                    }),
                 );
             }
             menu
@@ -619,14 +642,15 @@ impl FilterBar {
 
     fn render_sort(&self, cx: &mut Context<Self>) -> AnyElement {
         let current = self.filters.sort;
-        let label = SORTS
+        let sorts = sorts(Preferences::current(cx).marketplace);
+        let label = sorts
             .iter()
             .find(|(s, _)| *s == current)
             .map_or("Custom", |(_, l)| l);
         let this = cx.entity().downgrade();
         trigger("filter-sort", format!("Sort: {label}"), false, cx)
             .dropdown_menu(move |mut menu, _, _| {
-                for (sort, label) in SORTS {
+                for (sort, label) in sorts {
                     let this = this.clone();
                     menu = menu.item(PopupMenuItem::new(label).checked(sort == current).on_click(
                         move |_, window, cx| {
@@ -803,7 +827,7 @@ impl Render for FilterBar {
 fn trigger(id: &'static str, label: String, active: bool, cx: &App) -> Button {
     ui::dropdown(SharedString::from(format!("{id}-button")))
         .outline()
-        .when(active, |b| b.border_color(cx.theme().primary))
+        .when(active, |b| b.border_color(preferences::outline(cx)))
         .label(label)
 }
 
@@ -852,12 +876,10 @@ fn amount_label(amount: Amount, value: &str) -> String {
     }
 }
 
-fn price_label(amount: Amount) -> String {
-    let value = if amount.value.fract() == 0. {
-        format!("${}", amount.value)
-    } else {
-        ui::usd(amount.value)
-    };
+fn price_label(currency: Currency, amount: Amount) -> String {
+    let value = ui::money(currency, amount.value);
+    // Whole amounts are shorter without cents.
+    let value = value.replace(".00", "");
     amount_label(amount, &value)
 }
 

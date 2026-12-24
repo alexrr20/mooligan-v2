@@ -76,6 +76,7 @@ struct CardRow {
     usd: Option<f64>,
     usd_foil: Option<f64>,
     eur: Option<f64>,
+    eur_foil: Option<f64>,
     tix: Option<f64>,
     edhrec_rank: Option<i64>,
 }
@@ -85,7 +86,7 @@ fn card(conn: &Connection, id_suffix: u8) -> CardRow {
         "SELECT oracle_id, name, name_folded, lang, layout, mana_cost, cmc, type_line,
                 oracle_text, power, toughness, defense, colors, color_identity, keywords,
                 legal_formats, banned_formats, restricted_formats, set_code,
-                digital, usd, usd_foil, eur, tix, edhrec_rank
+                digital, usd, usd_foil, eur, tix, edhrec_rank, eur_foil
          FROM cards WHERE id = ?1",
         [card_id(id_suffix)],
         |r| {
@@ -115,6 +116,7 @@ fn card(conn: &Connection, id_suffix: u8) -> CardRow {
                 eur: r.get(22)?,
                 tix: r.get(23)?,
                 edhrec_rank: r.get(24)?,
+                eur_foil: r.get(25)?,
             })
         },
     )
@@ -225,6 +227,7 @@ fn normal_card() {
         (c.usd, c.usd_foil, c.eur, c.tix),
         (Some(630.0), None, Some(387.57), Some(0.02))
     );
+    assert_eq!(c.eur_foil, None);
     assert_eq!(c.edhrec_rank, Some(5));
     // png and border_crop are not stored.
     assert_eq!(
@@ -264,6 +267,7 @@ fn transform_dfc() {
         (c.usd, c.usd_foil, c.eur, c.tix),
         (Some(0.31), Some(2.5), None, None)
     );
+    assert_eq!(c.eur_foil, Some(1.75));
     assert_eq!(c.legal, formats(&["modern"]));
     // No top-level image_uris: card_images holds the front face's.
     assert_eq!(
@@ -458,6 +462,26 @@ fn meta_rows() {
         meta(&conn, "catalog.unknown_formats"),
         s("arena_cube,spellslinger")
     );
+}
+
+#[test]
+fn what_a_catalog_has() {
+    let conn = imported();
+    let has = info(&conn).unwrap();
+    assert!(has.imported_day.unwrap() > 19_000);
+    assert_eq!(has.prices_day, None);
+    assert!(has.eur_foils);
+
+    conn.execute_batch(
+        "UPDATE cards SET eur_foil = NULL;
+         INSERT INTO meta (key, value) VALUES ('prices.source_date', '1970-01-03');",
+    )
+    .unwrap();
+    let has = info(&conn).unwrap();
+    assert_eq!((has.prices_day, has.eur_foils), (Some(2), false));
+
+    let empty = crate::db::open_in_memory().unwrap();
+    assert_eq!(info(&empty).unwrap(), Info::default());
 }
 
 #[test]

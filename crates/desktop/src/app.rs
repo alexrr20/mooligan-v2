@@ -1,15 +1,20 @@
 //! The main window's root view and router: a custom title bar with the
 //! Home / Search / Decks / Collection / Friends / Sets switcher, the search box
-//! on the Search tab, and the account button, which opens the profile; the
+//! on the Search tab, the button for the settings, and the account button,
+//! which opens the profile; the
 //! current tab's view below; and the card detail panel on the right when a card
 //! is open (on any tab).
 
-use gpui_kit::component::{ActiveTheme as _, Theme, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
-    Subscription, TitlebarOptions, Window, WindowOptions, div, point, px, rgb,
+    Subscription, TitlebarOptions, Window, WindowOptions, div, point, px,
 };
 use mooligan_core::news::Feed;
 use mooligan_core::sets::CardSet;
@@ -26,10 +31,12 @@ use crate::friends::Friends;
 use crate::friends_view::{FriendsEvent, FriendsView};
 use crate::home_view::{HomeEvent, HomeView};
 use crate::image_cache::LruImageCache;
+use crate::preferences::{self, Preferences};
 use crate::profile_view::{ProfileEvent, ProfileView};
 use crate::search_view::{SearchEvent, SearchView};
 use crate::set_page::{SetPage, SetPageEvent};
 use crate::sets_view::{SetsEvent, SetsView};
+use crate::settings_view::SettingsView;
 use crate::sync::{self, AccountSync};
 use crate::ui;
 use crate::user_data::UserData;
@@ -44,7 +51,7 @@ const TITLE_BAR_HEIGHT: f32 = 44.;
 /// fit (checked by a test).
 pub(crate) const TITLE_BAR_SIDE: f32 = 450.;
 /// The narrowest window that leaves room for the search box beside the tabs.
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 1055.;
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 1090.;
 /// The search box's widest; it narrows with the window.
 const SEARCH_WIDTH: f32 = 480.;
 /// Width kept for the search summary, so the search box doesn't resize as the
@@ -71,13 +78,13 @@ pub fn window_options() -> WindowOptions {
 }
 
 /// The window's title bar: `start` (the tab switcher, or the app name),
-/// and, on the right, `search` (the search summary and box) and `account` (the
-/// account button). It drags the window, zooms it on double click, and draws
+/// and, on the right, `search` (the search summary and box) and the `buttons`
+/// for the settings and the account. It drags the window, zooms it on double click, and draws
 /// the window buttons on Windows and Linux.
 fn title_bar(
     start: Option<AnyElement>,
     search: Option<(AnyElement, AnyElement)>,
-    account: Option<AnyElement>,
+    buttons: Vec<AnyElement>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -119,7 +126,7 @@ fn title_bar(
                             .child(input),
                     )
                 })
-                .children(account),
+                .children(buttons),
         )
 }
 
@@ -128,7 +135,8 @@ fn title_bar(
 pub struct Startup {
     pub query: Option<String>,
     pub card: Option<String>,
-    /// Without one: Search if there's a query, otherwise Home.
+    /// Without one: Search if there's a query, otherwise what's picked in the
+    /// settings.
     pub tab: Option<Tab>,
     pub deck: Option<String>,
     /// A deck list to import through the import dialog (dev flag).
@@ -146,11 +154,13 @@ pub enum Tab {
     Sets,
     /// Not in the switcher: the account button opens it.
     Profile,
+    /// Likewise, with a button of its own.
+    Settings,
 }
 
 impl Tab {
     /// Those in the switcher.
-    const SWITCHER: [Tab; 6] = [
+    pub const SWITCHER: [Tab; 6] = [
         Tab::Home,
         Tab::Search,
         Tab::Decks,
@@ -159,43 +169,52 @@ impl Tab {
         Tab::Sets,
     ];
 
-    /// The tab's button in the switcher.
-    fn segment(self) -> ui::Segment {
-        let (label, icon): (_, &'static [u8]) = match self {
-            Tab::Home => ("Home", include_bytes!("../assets/icons/home.svg")),
-            Tab::Search => ("Search", include_bytes!("../assets/icons/search.svg")),
-            Tab::Decks => ("Decks", include_bytes!("../assets/icons/decks.svg")),
-            Tab::Collection => (
-                "Collection",
-                include_bytes!("../assets/icons/collection.svg"),
-            ),
-            Tab::Friends => ("Friends", include_bytes!("../assets/icons/friends.svg")),
-            Tab::Sets => ("Sets", include_bytes!("../assets/icons/sets.svg")),
-            Tab::Profile => ("Profile", include_bytes!("../assets/icons/profile.svg")),
-        };
-        ui::Segment {
-            label,
-            icon: Some(icon),
-            colors: Some(self.colors()),
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::Search => "Search",
+            Tab::Decks => "Decks",
+            Tab::Collection => "Collection",
+            Tab::Friends => "Friends",
+            Tab::Sets => "Sets",
+            Tab::Profile => "Profile",
+            Tab::Settings => "Settings",
         }
     }
 
-    /// The tab's colors while selected, each pair from one of the stickers in
-    /// Allo's specimen, but for Home's yellow and Profile's turquoise. They
-    /// bring their own background, so they suit light and dark themes alike.
-    pub fn colors(self) -> ui::SegmentColors {
-        let (fill, ink) = match self {
-            Tab::Home => (0xffe14a, 0x5a3e00),
-            Tab::Search => (0x00a6ff, 0x020a77),
-            Tab::Decks => (0xff9f2e, 0x732600),
-            Tab::Collection => (0x12ffa2, 0x025a37),
-            Tab::Friends => (0xff5585, 0x690019),
-            Tab::Sets => (0xd3cbff, 0x5d10ba),
-            Tab::Profile => (0x5ce9ec, 0x00444f),
+    /// What the setting for the first tab says.
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Home => "home",
+            Tab::Search => "search",
+            Tab::Decks => "decks",
+            Tab::Collection => "collection",
+            Tab::Friends => "friends",
+            Tab::Sets => "sets",
+            Tab::Profile => "profile",
+            Tab::Settings => "settings",
+        }
+    }
+
+    /// One of those in the switcher.
+    pub fn from_key(key: &str) -> Option<Tab> {
+        Tab::SWITCHER.into_iter().find(|tab| tab.key() == key)
+    }
+
+    /// The tab's button in the switcher.
+    fn segment(self) -> ui::Segment {
+        let icon: Option<&'static [u8]> = match self {
+            Tab::Home => Some(include_bytes!("../assets/icons/home.svg")),
+            Tab::Search => Some(include_bytes!("../assets/icons/search.svg")),
+            Tab::Decks => Some(include_bytes!("../assets/icons/decks.svg")),
+            Tab::Collection => Some(include_bytes!("../assets/icons/collection.svg")),
+            Tab::Friends => Some(include_bytes!("../assets/icons/friends.svg")),
+            Tab::Sets => Some(include_bytes!("../assets/icons/sets.svg")),
+            Tab::Profile | Tab::Settings => None,
         };
-        ui::SegmentColors {
-            fill: rgb(fill),
-            ink: rgb(ink),
+        ui::Segment {
+            label: self.label(),
+            icon,
         }
     }
 }
@@ -223,6 +242,7 @@ struct UserViews {
     friends: Entity<Friends>,
     friends_view: Entity<FriendsView>,
     profile: Entity<ProfileView>,
+    settings: Entity<SettingsView>,
 }
 
 struct Ready {
@@ -248,10 +268,14 @@ impl MooliganApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Before the views, which go by them.
+        if let Some(Ok((user, _))) = &user {
+            Preferences::load(user).apply(window, cx);
+        }
         // Follow the system's light/dark appearance, now and when it changes.
-        Theme::sync_system_appearance(Some(window), cx);
+        preferences::apply_theme(window, cx);
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
+            preferences::apply_theme(window, cx);
         })];
         // What had the focus was closed. A dialog looks after its own.
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
@@ -290,6 +314,7 @@ impl MooliganApp {
                 let user = match user {
                     Some(Ok((user, account))) => Ok(Self::user_views(
                         user,
+                        catalog.clone(),
                         account,
                         &decoded,
                         &mut subscriptions,
@@ -346,7 +371,7 @@ impl MooliganApp {
         }
         let tab = startup.tab.unwrap_or(match startup.query {
             Some(_) => Tab::Search,
-            None => Tab::Home,
+            None => Preferences::current(cx).start,
         });
         this.set_tab(tab, window, cx);
         if let Some(deck) = startup.deck {
@@ -419,6 +444,7 @@ impl MooliganApp {
 
     fn user_views(
         user: UserData,
+        catalog: Catalog,
         account: sync::Config,
         decoded: &Entity<LruImageCache>,
         subscriptions: &mut Vec<Subscription>,
@@ -479,6 +505,7 @@ impl MooliganApp {
                 ProfileEvent::Show(tab) => this.show_list(*tab, window, cx),
             }),
         );
+        let settings = cx.new(|cx| SettingsView::new(user.clone(), catalog, cx));
         UserViews {
             user,
             decks,
@@ -488,6 +515,7 @@ impl MooliganApp {
             friends,
             friends_view,
             profile,
+            settings,
         }
     }
 
@@ -587,6 +615,11 @@ impl MooliganApp {
             && let Ok(views) = &ready.user
         {
             views.profile.update(cx, |profile, cx| profile.show(cx));
+        }
+        if tab == Tab::Settings
+            && let Ok(views) = &ready.user
+        {
+            views.settings.update(cx, |settings, cx| settings.show(cx));
         }
         if tab == Tab::Sets {
             let sets = ready.sets.clone();
@@ -788,6 +821,20 @@ impl Render for MooliganApp {
             };
             account_dialog::button(&views.account, tab == Tab::Profile, show_profile, cx)
         });
+        let settings = ready.user.is_ok().then(|| {
+            Button::new("settings-button")
+                .ghost()
+                .small()
+                .selected(tab == Tab::Settings)
+                .icon(Icon::new(AssetIcon::Settings).text_color(cx.theme().muted_foreground))
+                .accessibility_label("Settings")
+                .tooltip("Settings")
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.set_tab(Tab::Settings, window, cx)),
+                )
+                .into_any_element()
+        });
+        let buttons = settings.into_iter().chain(account).collect();
 
         let body: AnyElement = match (tab, &ready.user) {
             (Tab::Home, _) => ready.home.clone().into_any_element(),
@@ -807,6 +854,7 @@ impl Render for MooliganApp {
             (Tab::Collection, Ok(views)) => views.collection.clone().into_any_element(),
             (Tab::Friends, Ok(views)) => views.friends_view.clone().into_any_element(),
             (Tab::Profile, Ok(views)) => views.profile.clone().into_any_element(),
+            (Tab::Settings, Ok(views)) => views.settings.clone().into_any_element(),
             (_, Err(e)) => no_user_data(e, cx).into_any_element(),
         };
 
@@ -837,7 +885,10 @@ impl Render for MooliganApp {
             .on_action(
                 cx.listener(|this, _: &ShowSets, window, cx| this.set_tab(Tab::Sets, window, cx)),
             )
-            .child(title_bar(Some(switcher), search, account, cx))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.set_tab(Tab::Settings, window, cx)
+            }))
+            .child(title_bar(Some(switcher), search, buttons, cx))
             .children(problem)
             .child(
                 h_flex()
@@ -859,11 +910,12 @@ gpui_kit::actions!(
         ShowDecks,
         ShowCollection,
         ShowFriends,
-        ShowSets
+        ShowSets,
+        ShowSettings
     ]
 );
 
-/// The shortcuts for switching tabs.
+/// The shortcuts for switching tabs, and for the settings.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-1", ShowHome, None),
@@ -872,6 +924,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-4", ShowCollection, None),
         KeyBinding::new("cmd-5", ShowFriends, None),
         KeyBinding::new("cmd-6", ShowSets, None),
+        KeyBinding::new("cmd-,", ShowSettings, None),
     ]);
 }
 
@@ -956,6 +1009,6 @@ fn no_catalog(error: &OpenError, cx: &Context<MooliganApp>) -> impl IntoElement 
     v_flex()
         .size_full()
         .bg(theme.background)
-        .child(title_bar(None, None, None, cx))
+        .child(title_bar(None, None, Vec::new(), cx))
         .child(message)
 }

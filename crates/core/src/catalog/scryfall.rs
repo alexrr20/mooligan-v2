@@ -124,6 +124,7 @@ pub(super) struct Prices {
     pub usd: Option<String>,
     pub usd_foil: Option<String>,
     pub eur: Option<String>,
+    pub eur_foil: Option<String>,
     pub tix: Option<String>,
 }
 

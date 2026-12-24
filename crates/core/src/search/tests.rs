@@ -1581,6 +1581,7 @@ fn summary_has_set_date_and_prices() {
             usd: Some(1.5),
             usd_foil: None,
             eur: Some(1.25),
+            eur_foil: None,
             tix: None,
         }
     );

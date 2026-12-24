@@ -12,7 +12,7 @@
 use super::ast::*;
 use super::lexer::{Tok, tokenize, tokenize_prefix};
 use super::parser::{dangling_operators_as_words, parse};
-use crate::model::{color, format};
+use crate::model::{Currency, Marketplace, color, format};
 
 /// How a card's colors relate to the chosen ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,6 +90,7 @@ pub struct Filters {
     /// Lowercase set code.
     pub set: Option<String>,
     pub usd: Option<Amount>,
+    pub eur: Option<Amount>,
     pub sort: Option<Sort>,
 }
 
@@ -106,11 +107,12 @@ enum Facet {
     Format,
     Set,
     Usd,
+    Eur,
     Order,
     Direction,
 }
 
-const FACETS: [Facet; 12] = [
+const FACETS: [Facet; 13] = [
     Facet::Colors,
     Facet::Legendary,
     Facet::Types,
@@ -121,6 +123,7 @@ const FACETS: [Facet; 12] = [
     Facet::Format,
     Facet::Set,
     Facet::Usd,
+    Facet::Eur,
     Facet::Order,
     Facet::Direction,
 ];
@@ -199,6 +202,25 @@ impl Filters {
             }
     }
 
+    /// The price filter and its currency: the marketplace's if there's one,
+    /// or else what was asked for in the other currency.
+    pub fn price(&self, market: Marketplace) -> Option<(Currency, Amount)> {
+        let usd = self.usd.map(|a| (Currency::Usd, a));
+        let eur = self.eur.map(|a| (Currency::Eur, a));
+        match market {
+            Marketplace::TcgPlayer => usd.or(eur),
+            Marketplace::Cardmarket => eur.or(usd),
+        }
+    }
+
+    /// Filter by a price on the marketplace, and no other.
+    pub fn set_price(&mut self, market: Marketplace, amount: Option<Amount>) {
+        (self.usd, self.eur) = match market {
+            Marketplace::TcgPlayer => (amount, None),
+            Marketplace::Cardmarket => (None, amount),
+        };
+    }
+
     /// The term for one facet, if it's set.
     fn term(&self, facet: Facet) -> Option<String> {
         match facet {
@@ -235,6 +257,7 @@ impl Filters {
             Facet::Format => self.format.map(|f| format!("f:{f}")),
             Facet::Set => self.set.as_ref().map(|s| format!("set:{s}")),
             Facet::Usd => self.usd.map(|a| a.term("usd")),
+            Facet::Eur => self.eur.map(|a| a.term("eur")),
             // A direction alone sorts by name.
             Facet::Order => self
                 .sort
@@ -327,6 +350,10 @@ impl Filters {
                     NumField::Usd => {
                         self.usd = amount;
                         Facet::Usd
+                    }
+                    NumField::Eur => {
+                        self.eur = amount;
+                        Facet::Eur
                     }
                     _ => return None,
                 }
@@ -622,6 +649,10 @@ mod tests {
                 bound: Bound::AtLeast,
                 value: 0.5,
             }),
+            eur: Some(Amount {
+                bound: Bound::AtMost,
+                value: 20.,
+            }),
             sort: Some(Sort {
                 key: OrderKey::Usd,
                 direction: Some(Direction::Asc),
@@ -634,7 +665,7 @@ mod tests {
         let query = full().write("");
         assert_eq!(
             query,
-            r#"id:wu t:legendary (t:creature or t:artifact) t:"time lord" o:"say \"hi\" \\o/" mv<=3 (r:rare or r:mythic) f:modern set:who usd>=0.5 order:usd direction:asc"#
+            r#"id:wu t:legendary (t:creature or t:artifact) t:"time lord" o:"say \"hi\" \\o/" mv<=3 (r:rare or r:mythic) f:modern set:who usd>=0.5 eur<=20 order:usd direction:asc"#
         );
         parse(&query).unwrap();
         assert_eq!(Filters::read(&query), full());
@@ -713,6 +744,29 @@ mod tests {
         ] {
             assert_eq!(Filters::read(q), Filters::default(), "{q}");
         }
+    }
+
+    #[test]
+    fn a_price_is_the_marketplaces() {
+        use Marketplace::{Cardmarket, TcgPlayer};
+        let five = Some(Amount {
+            bound: Bound::AtMost,
+            value: 5.,
+        });
+        assert_eq!(
+            edit("bolt", |f| f.set_price(Cardmarket, five)),
+            "bolt eur<=5"
+        );
+        assert_eq!(
+            edit("usd>=1 bolt", |f| f.set_price(Cardmarket, five)),
+            "bolt eur<=5"
+        );
+        assert_eq!(edit("usd>=1 eur<=5", |f| f.set_price(TcgPlayer, None)), "");
+        let currency = |q: &str, market| Filters::read(q).price(market).map(|(c, _)| c);
+        assert_eq!(currency("usd<=5", Cardmarket), Some(Currency::Usd));
+        assert_eq!(currency("usd<=5 eur<=5", Cardmarket), Some(Currency::Eur));
+        assert_eq!(currency("usd<=5 eur<=5", TcgPlayer), Some(Currency::Usd));
+        assert_eq!(currency("bolt", TcgPlayer), None);
     }
 
     #[test]

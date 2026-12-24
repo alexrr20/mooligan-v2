@@ -19,6 +19,7 @@ use crate::deck_name::DeckNameEdit;
 use crate::dialogs::{self, FormEvent, ImportTarget};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
+use crate::preferences::Preferences;
 use crate::ui;
 use crate::user_data::{Revision, UserData, run, run_in};
 
@@ -116,7 +117,7 @@ impl DecksView {
             "New deck",
             "Create",
             "",
-            Some(None),
+            Some(Preferences::current(cx).format),
             window,
             cx,
             move |name, format, window, cx| {

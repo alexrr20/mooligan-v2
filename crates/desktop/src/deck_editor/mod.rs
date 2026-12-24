@@ -31,6 +31,7 @@ use gpui_kit::{
 use mooligan_core::decklist::Style;
 use mooligan_core::decks::arrange::{GroupBy, Sort, SortBy, TypeGroup};
 use mooligan_core::decks::price::DeckPrice;
+use mooligan_core::decks::shopping::missing_copies;
 use mooligan_core::decks::{DeckCard, Slot};
 use mooligan_core::model::{Board, CardSummary, Finish};
 
@@ -41,6 +42,8 @@ use crate::catalog::{Catalog, SearchError};
 use crate::deck_name::DeckNameEdit;
 use crate::dialogs::{self, ImportTarget};
 use crate::image_cache::{ImageStore, LruImageCache};
+use crate::preferences::{self, Preferences};
+use crate::shopping_dialog;
 use crate::ui;
 use crate::user_data::{DeckPage, Revision, UserData, run, run_in, write_in};
 
@@ -159,6 +162,7 @@ impl DeckEditor {
                     this.reload(cx);
                 }
             }),
+            preferences::on_marketplace(cx, |this: &mut Self, cx| this.reload(cx)),
             cx.on_release(|this, cx| {
                 this.decoded.update(cx, |decoded, _| decoded.reserve(0));
                 this.keep_draft(cx);
@@ -281,9 +285,10 @@ impl DeckEditor {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let user = self.user.clone();
         let id = self.deck_id.clone();
+        let market = Preferences::current(cx).marketplace;
         self.load = Some(run(
             cx,
-            move || (user.deck_page(&id), View::load(&user)),
+            move || (user.deck_page(&id, market), View::load(&user)),
             |this, (result, view), cx| {
                 // Later it's what was picked here.
                 if !matches!(this.state, State::Loaded(_)) {
@@ -540,23 +545,29 @@ impl DeckEditor {
                     let what = match style {
                         Style::Arena => "the Arena list",
                         Style::Mtgo => "the MTGO list",
+                        Style::Csv => "the CSV",
                     };
                     ui::copy_to_clipboard(exported.text, what, window, cx);
-                    if !exported.missing.is_empty() {
-                        ui::notify_error(
-                            format!(
-                                "{} left out: not in the catalog",
-                                ui::plural(exported.missing.len() as u32, "card was", "cards were")
-                            ),
-                            window,
-                            cx,
-                        );
-                    }
+                    dialogs::notify_missing(&exported.missing, window, cx);
                 }
                 Err(e) => ui::notify_error(e, window, cx),
             },
         )
         .detach();
+    }
+
+    /// Save the deck as a CSV file.
+    fn save_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let State::Loaded(page) = &self.state else {
+            return;
+        };
+        let (user, id) = (self.user.clone(), self.deck_id.clone());
+        dialogs::save_csv(
+            &page.list.deck.name,
+            move || user.export_deck(&id, Style::Csv, true),
+            window,
+            cx,
+        );
     }
 
     fn open_card(&mut self, card_id: String, slot: Option<Slot>, cx: &mut Context<Self>) {
@@ -606,7 +617,34 @@ impl DeckEditor {
                         menu.item(item("Copy with foils marked", Style::Arena, true))
                     })
                     .item(item("Copy as MTGO list", Style::Mtgo, false))
+                    .separator()
+                    .item({
+                        let this = this.clone();
+                        PopupMenuItem::new("Save as CSV…").on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.save_csv(window, cx));
+                        })
+                    })
             });
+        let missing: u32 = missing_copies(list, &page.owned).map(|(_, n)| n).sum();
+        let buy = (missing > 0).then(|| {
+            Button::new("deck-buy")
+                .ghost()
+                .small()
+                .child(
+                    svg()
+                        .data(include_bytes!("../../assets/icons/cart.svg").as_slice())
+                        .size_4()
+                        .flex_none()
+                        .text_color(theme.foreground),
+                )
+                .tooltip(format!(
+                    "Buy the {} you're missing",
+                    ui::plural(missing, "card", "cards")
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    shopping_dialog::open(this.user.clone(), this.deck_id.clone(), window, cx)
+                }))
+        });
         let this = cx.entity().downgrade();
         let has_banner = page.banner.is_some();
         let more = Button::new("deck-more")
@@ -714,6 +752,7 @@ impl DeckEditor {
                         .rounded(theme.radius)
                         // Readable on any art.
                         .bg(theme.background.opacity(0.6))
+                        .children(buy)
                         .child(export)
                         .child(more),
                 ),
@@ -915,14 +954,14 @@ fn is_commander_format(format: Option<&str>) -> bool {
         .is_some_and(|r| r.commander.is_some())
 }
 
-/// The deck's price, with more about it in a tooltip.
+/// The deck's price on the marketplace picked in the settings, with more about it in a tooltip.
 fn price_label(price: DeckPrice, sideboard: bool, cx: &App) -> impl IntoElement + use<> {
     let muted = cx.theme().muted_foreground;
     h_flex()
         .id("deck-price")
         .flex_none()
         .gap_1()
-        .child(Label::new(ui::usd(price.total)).text_color(muted))
+        .child(Label::new(ui::price(price.total, cx)).text_color(muted))
         .child(Icon::new(IconName::Info).size_3().text_color(muted))
         .tooltip(move |window, cx| {
             Tooltip::element(move |_, cx| price_details(price, sideboard, cx))
@@ -940,7 +979,7 @@ fn price_details(price: DeckPrice, sideboard: bool, cx: &App) -> impl IntoElemen
             .justify_between()
             .gap_6()
             .child(Label::new(label).text_color(muted))
-            .child(Label::new(ui::usd(amount)))
+            .child(Label::new(ui::price(amount, cx)))
     };
     v_flex()
         .gap_1()

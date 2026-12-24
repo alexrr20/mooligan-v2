@@ -1076,7 +1076,7 @@ const LANGUAGES: &[(&str, &[&str])] = &[
 ];
 
 /// Language code for a code or name (`ja`, `Japanese`, `chinese simplified`).
-fn language(v: &str) -> Option<&'static str> {
+pub(crate) fn language(v: &str) -> Option<&'static str> {
     let squashed = squash(v);
     LANGUAGES
         .iter()

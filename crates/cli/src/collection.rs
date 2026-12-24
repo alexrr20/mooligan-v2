@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use mooligan_core::collection::{self, CollectionEntry, ImportMode, ListOptions, Slot, Sort};
-use mooligan_core::decklist::Style;
-use mooligan_core::model::{Condition, Finish};
+use mooligan_core::model::{Condition, Finish, Marketplace};
 use rusqlite::Connection;
 
 use crate::common::{
-    CardRef, parse_count, print_report, read_input, resolve_card, usd, write_output,
+    CardRef, parse_count, print_report, read_list, resolve_card, usd, write_output,
 };
 
 #[derive(Subcommand)]
@@ -49,15 +48,17 @@ pub enum CollectionCommand {
         #[command(flatten)]
         slot: SlotArgs,
     },
-    /// Add a card list (Arena/MTGO/plain `4 Name` lines; `-` reads stdin).
+    /// Add a card list: Arena/MTGO/plain `4 Name` lines, or a CSV with a
+    /// header, as other collection apps export.
     Import {
-        /// Card list file, or `-` for stdin.
+        /// Card list file, `-` for stdin, or a link to a deck.
         file: String,
         /// Replace the whole collection with the list instead of adding.
         #[arg(long)]
         replace: bool,
     },
-    /// Write the collection as a card list.
+    /// Write the collection as a card list. Only a CSV has the conditions and
+    /// languages.
     Export {
         #[arg(long, value_enum, default_value_t = crate::deck::StyleArg::Arena)]
         style: crate::deck::StyleArg,
@@ -159,7 +160,7 @@ pub fn run(conn: &Connection, cmd: &CollectionCommand) -> Result<()> {
             slot,
         } => remove(conn, card, (!all).then_some(*count), slot)?,
         CollectionCommand::Import { file, replace } => {
-            let text = read_input(file)?;
+            let text = read_list(file)?.text;
             let mode = if *replace {
                 ImportMode::Replace
             } else {
@@ -170,11 +171,7 @@ pub fn run(conn: &Connection, cmd: &CollectionCommand) -> Result<()> {
             print_report(&report);
         }
         CollectionCommand::Export { style, output } => {
-            let style = match style {
-                crate::deck::StyleArg::Arena => Style::Arena,
-                crate::deck::StyleArg::Mtgo => Style::Mtgo,
-            };
-            let exported = collection::export_text(conn, style)?;
+            let exported = collection::export_text(conn, (*style).into())?;
             for id in &exported.missing {
                 eprintln!("warning: card {id} is no longer in the catalog; left out");
             }
@@ -203,7 +200,7 @@ pub fn list_options(query: Option<&str>, sort: SortArg, limit: usize) -> ListOpt
             SortArg::Set => Sort::Set,
         },
         limit,
-        offset: 0,
+        ..ListOptions::default()
     }
 }
 
@@ -225,7 +222,7 @@ pub fn print_entry(e: &CollectionEntry) {
         e.finish.as_str(),
         e.condition.label(),
         e.lang,
-        usd(e.unit_usd()),
+        usd(e.unit_price(Marketplace::TcgPlayer)),
     );
 }
 

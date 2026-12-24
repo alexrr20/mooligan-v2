@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use mooligan_core::cards;
+use mooligan_core::deck_sites::{self, SiteDeck};
 use mooligan_core::decklist::{self, ImportReport};
 use mooligan_core::model::{Finish, color};
 use rusqlite::Connection;
@@ -100,17 +101,24 @@ pub fn resolve_card(conn: &Connection, input: &str) -> Result<CardRef> {
     })
 }
 
-/// A file's contents, or stdin for `-`.
-pub fn read_input(path: &str) -> Result<String> {
-    if path == "-" {
+/// The card list in a file, on stdin for `-`, or of the deck a link is to.
+pub fn read_list(from: &str) -> Result<SiteDeck> {
+    let text = if from == "-" {
         let mut text = String::new();
         std::io::stdin()
             .read_to_string(&mut text)
             .context("reading stdin")?;
-        Ok(text)
+        text
+    } else if let Some(link) = deck_sites::find(from).filter(|_| !Path::new(from).exists()) {
+        return Ok(deck_sites::fetch(&link?)?);
     } else {
-        std::fs::read_to_string(path).with_context(|| format!("reading {path}"))
-    }
+        decklist::read_file(Path::new(from)).with_context(|| format!("reading {from}"))?
+    };
+    Ok(SiteDeck {
+        name: None,
+        format: None,
+        text,
+    })
 }
 
 /// Write `text` to a file, or stdout when `path` is `None`.

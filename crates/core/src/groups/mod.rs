@@ -279,8 +279,8 @@ pub enum ImportFrom {
 ///
 /// New and wanted copies are those [`collection::import_text`] would add:
 /// near mint, in the printing's language, of the line's finish. Copies from
-/// the collection are of the printing, set and finish the line names, and of
-/// any where it doesn't: nonfoil ones first, then the newest printing, then
+/// the collection are of the printing, set, finish, condition and language the
+/// line names, and of any where it doesn't: nonfoil ones first, then the newest printing, then
 /// the best condition.
 ///
 /// `from` doesn't matter to a group of wanted cards.
@@ -346,9 +346,9 @@ fn take_listed(
     // copies only those can use.
     let mut lines: Vec<&ResolvedEntry> = list.entries.iter().collect();
     lines.sort_by_key(|e| {
-        let named = e.printing_matched && e.entry.set_code.is_some();
-        let number = named && e.entry.collector_number.is_some();
-        std::cmp::Reverse((number, named, e.entry.finish.is_some()))
+        let named = e.printing_matched && e.entry.names_printing();
+        let pile = e.entry.finish.is_some() || e.entry.condition.is_some();
+        std::cmp::Reverse((named && one_printing(e), named, pile))
     });
     let mut short = Vec::new();
     for line in lines {
@@ -360,12 +360,17 @@ fn take_listed(
         let mut wanted = line.entry.quantity;
         let mut owned = 0u32;
         for pile in piles {
-            let printing = match (&set_code, &line.entry.collector_number) {
-                (None, _) => true,
-                (Some(set), None) => pile.set_code.as_ref() == Some(set),
-                (Some(_), Some(_)) => pile.key.card_id == line.card_id,
+            let printing = match &set_code {
+                None => true,
+                Some(_) if one_printing(line) => pile.key.card_id == line.card_id,
+                Some(set) => pile.set_code.as_ref() == Some(set),
             };
-            if printing && line.entry.finish.is_none_or(|f| f == pile.finish) {
+            let entry = &line.entry;
+            if printing
+                && entry.finish.is_none_or(|f| f == pile.finish)
+                && (entry.condition).is_none_or(|c| c.as_str() == pile.key.condition)
+                && (entry.lang.as_ref()).is_none_or(|l| *l == pile.key.lang)
+            {
                 owned = owned.saturating_add(pile.owned);
                 let take = wanted.min(pile.left);
                 pile.left -= take;
@@ -390,10 +395,15 @@ fn take_listed(
     Ok((copies, short))
 }
 
+/// Whether a line that names a printing names a single one, not just a set.
+fn one_printing(line: &ResolvedEntry) -> bool {
+    line.entry.collector_number.is_some() || line.entry.scryfall_id.is_some()
+}
+
 /// The catalog's code of the set a line names; `None` if it names none, or a
 /// printing that isn't in the catalog.
 fn line_set(conn: &Connection, line: &ResolvedEntry) -> rusqlite::Result<Option<String>> {
-    if line.entry.set_code.is_none() || !line.printing_matched {
+    if !line.entry.names_printing() || !line.printing_matched {
         return Ok(None);
     }
     conn.prepare_cached("SELECT set_code FROM cards WHERE id = ?1")?

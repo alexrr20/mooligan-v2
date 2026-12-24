@@ -4,11 +4,11 @@
 //!
 //! All but the news comes from the local databases. The news is shown as last
 //! fetched ([`Feed`]) and asked for again when the tab is looked at, at most
-//! once an hour.
+//! once an hour, unless they're turned off in the settings.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, label::Label, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -21,7 +21,7 @@ use mooligan_core::collection::{self, Stats};
 use mooligan_core::date;
 use mooligan_core::decks::DeckSummary;
 use mooligan_core::ids::now_ms;
-use mooligan_core::model::Finish;
+use mooligan_core::model::{Finish, Marketplace};
 use mooligan_core::news::{Feed, News, OFFICIAL_URL, Story};
 use mooligan_core::prices::{self, Change, Changes};
 use mooligan_core::sets::{CardSet, Featured};
@@ -33,6 +33,7 @@ use crate::catalog::{Catalog, guard};
 use crate::decks_view::{art_key, small_tile};
 use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::preferences::{self, Preferences};
 use crate::sets_view::{SetSymbols, days_left};
 use crate::ui::{self, muted, section};
 use crate::user_data::{Revision, UserData, run};
@@ -135,6 +136,11 @@ impl HomeView {
                 }
             }),
         ];
+        subscriptions.push(preferences::on_marketplace(cx, |this, cx| {
+            if this.load_mine.is_some() {
+                this.reload_mine(cx);
+            }
+        }));
         if let Some((_, friends)) = &user {
             subscriptions.push(cx.observe(friends, |_, _, cx| cx.notify()));
         }
@@ -174,7 +180,9 @@ impl HomeView {
             },
         ));
         self.reload_mine(cx);
-        self.check_news(cx);
+        if Preferences::current(cx).news {
+            self.check_news(cx);
+        }
         cx.notify();
     }
 
@@ -182,9 +190,10 @@ impl HomeView {
         let Some((user, _)) = self.user.clone() else {
             return;
         };
+        let market = Preferences::current(cx).marketplace;
         self.load_mine = Some(run(
             cx,
-            move || load_mine(&user),
+            move || load_mine(&user, market),
             |this, mine, cx| {
                 this.mine = Some(mine.map_err(SharedString::from));
                 cx.notify();
@@ -564,20 +573,23 @@ impl HomeView {
             let muted_foreground = cx.theme().muted_foreground;
             let figure = |value: String, label: &'static str| {
                 v_flex()
+                    .id(label)
                     .flex_1()
                     .min_w_0()
                     .child(
-                        div()
+                        Label::new(value)
                             .truncate()
                             .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(value),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(div().text_xs().text_color(muted_foreground).child(label))
             };
             h_flex()
                 .gap_3()
-                .child(figure(ui::usd(stats.value_usd), "Value"))
+                .child(figure(
+                    ui::price(stats.value(Preferences::current(cx).marketplace), cx),
+                    "Value",
+                ))
                 .child(figure(ui::count(stats.copies), "Cards"))
                 .child(figure(ui::count(stats.cards), "Unique"))
                 .into_any_element()
@@ -613,12 +625,12 @@ impl HomeView {
     }
 }
 
-fn load_mine(user: &UserData) -> Result<Mine, String> {
+fn load_mine(user: &UserData, market: Marketplace) -> Result<Mine, String> {
     let decks = user.list_decks()?;
     user.with(|conn| {
         let stats = guard(|| collection::stats(conn)).map_err(|e| e.to_string())?;
         // Optional: don't lose the rest over it.
-        let changes = guard(|| prices::changes(conn, CHANGE_DAYS, CHANGES))
+        let changes = guard(|| prices::changes(conn, market, CHANGE_DAYS, CHANGES))
             .inspect_err(|e| eprintln!("home: can't load price changes: {e}"))
             .unwrap_or_default();
         Ok(Mine {
@@ -700,7 +712,7 @@ fn render_change(i: usize, change: &Change, cx: &mut Context<HomeView>) -> AnyEl
             v_flex()
                 .flex_none()
                 .items_end()
-                .child(div().text_sm().child(ui::usd(change.to)))
+                .child(div().text_sm().child(ui::price(change.to, cx)))
                 .child(
                     div()
                         .text_xs()
@@ -708,7 +720,7 @@ fn render_change(i: usize, change: &Change, cx: &mut Context<HomeView>) -> AnyEl
                         .child(format!(
                             "{}{}",
                             if up { '+' } else { '−' },
-                            ui::usd((change.to - change.from).abs())
+                            ui::price((change.to - change.from).abs(), cx)
                         )),
                 ),
         )
@@ -749,12 +761,13 @@ impl Render for HomeView {
             width
         };
         let sets = self.render_sets(cx);
+        let news = Preferences::current(cx).news;
         let main = v_flex()
             .w(px(main_width))
             .flex_none()
             .gap_6()
             .children(self.render_decks(main_width, cx))
-            .child(self.render_news(cx));
+            .children(news.then(|| self.render_news(cx)));
         let side: Vec<AnyElement> = [
             self.render_requests(cx),
             self.render_collection(cx),

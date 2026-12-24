@@ -14,11 +14,12 @@ use gpui_kit::{
     AnyElement, App, Context, Corners, ElementId, Entity, EventEmitter, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    black, div, linear_color_stop, linear_gradient, px, svg, white,
+    black, div, linear_color_stop, linear_gradient, px, rgb, svg, white,
 };
 use mooligan_core::art::Art;
 use mooligan_core::collection::{CollectionEntry, ListOptions, Sort, Stats};
 use mooligan_core::decks::DeckSummary;
+use mooligan_core::model::Marketplace;
 
 use crate::account_dialog;
 use crate::app::Tab;
@@ -27,6 +28,7 @@ use crate::card_grid;
 use crate::decks_view::small_tile;
 use crate::friends::Friends;
 use crate::image_cache::{ImageStore, LruImageCache};
+use crate::preferences::{self, Preferences};
 use crate::sync::{FailureKind, FriendAction, Picture};
 use crate::ui::{self, muted, section};
 use crate::user_data::{Revision, UserData, run};
@@ -36,6 +38,12 @@ const PADDING: f32 = 20.;
 const BANNER_HEIGHT: f32 = 220.;
 /// Where the banner is in its art, see [`art_banner`].
 const BANNER_FOCUS: f32 = 0.25;
+/// Behind both pictures until there's art: turquoise, which turns to blue
+/// along the banner.
+const FILL: u32 = 0x5ce9ec;
+const BANNER_END: u32 = 0x00a6ff;
+/// The initial on it.
+const INK: u32 = 0x00444f;
 const AVATAR: f32 = 112.;
 /// The gap cut out of the banner around the avatar.
 const AVATAR_RING: f32 = 5.;
@@ -112,6 +120,11 @@ impl ProfileView {
                     }
                 }
             }),
+            preferences::on_marketplace(cx, |this, cx| {
+                if this.shown {
+                    this.show(cx);
+                }
+            }),
         ];
         Self {
             user,
@@ -141,9 +154,10 @@ impl ProfileView {
             return;
         };
         let user = self.user.clone();
+        let market = Preferences::current(cx).marketplace;
         self.load = Some(run(
             cx,
-            move || load(&user, pictures),
+            move || load(&user, pictures, market),
             |this, page, cx| {
                 this.page = Some(page.map_err(SharedString::from));
                 cx.notify();
@@ -254,15 +268,14 @@ impl ProfileView {
         });
         let artist = art.and_then(|art| art.artist.clone());
         let radius = cx.theme().radius_lg;
-        let colors = Tab::Profile.colors();
         div()
             .relative()
             .h(px(BANNER_HEIGHT))
             .rounded(radius)
             .bg(linear_gradient(
                 120.,
-                linear_color_stop(colors.fill, 0.),
-                linear_color_stop(Tab::Search.colors().fill, 1.),
+                linear_color_stop(rgb(FILL), 0.),
+                linear_color_stop(rgb(BANNER_END), 1.),
             ))
             .children(image)
             .child(
@@ -323,7 +336,6 @@ impl ProfileView {
             Some(artist) => format!("Change avatar · Art by {artist}").into(),
             None => "Change avatar".into(),
         };
-        let colors = Tab::Profile.colors();
         let theme = cx.theme();
         // The initial stands in for the art, or a figure where there's no name.
         let stand_in = match username.and_then(|name| name.chars().next()) {
@@ -335,7 +347,7 @@ impl ProfileView {
             None => svg()
                 .data(include_bytes!("../assets/icons/profile.svg").as_slice())
                 .size(px(56.))
-                .text_color(colors.ink)
+                .text_color(rgb(INK))
                 .into_any_element(),
         };
         div()
@@ -359,8 +371,8 @@ impl ProfileView {
                     .relative()
                     .size(px(AVATAR))
                     .rounded_full()
-                    .bg(colors.fill)
-                    .text_color(colors.ink)
+                    .bg(rgb(FILL))
+                    .text_color(rgb(INK))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -406,6 +418,7 @@ impl ProfileView {
                 .child(div().text_xs().text_color(muted_foreground).child(label))
         };
         let stats = &page.stats;
+        let market = Preferences::current(cx).marketplace;
         v_flex()
             .child(banner)
             .child(
@@ -432,7 +445,7 @@ impl ProfileView {
                             .child(figure(ui::count(page.decks.len() as u32), "Decks"))
                             .child(figure(ui::count(stats.copies), "Cards"))
                             .child(figure(ui::count(stats.cards), "Unique"))
-                            .child(figure(ui::usd(stats.value_usd), "Value"))
+                            .child(figure(ui::price(stats.value(market), cx), "Value"))
                             .child(self.render_settings(cx)),
                     ),
             )
@@ -510,7 +523,8 @@ impl ProfileView {
         let picture = card_grid::picture(card, width, &self.images, &self.decoded, cx);
         let id = card.id.clone();
         let mut facts: Vec<String> = Vec::new();
-        facts.extend(entry.unit_usd().map(ui::usd));
+        let market = Preferences::current(cx).marketplace;
+        facts.extend(entry.unit_price(market).map(|p| ui::price(p, cx)));
         if entry.quantity > 1 {
             facts.push(format!("{} copies", ui::count(entry.quantity)));
         }
@@ -530,13 +544,14 @@ impl ProfileView {
     }
 }
 
-fn load(user: &UserData, [avatar, banner]: Pictures) -> Result<Page, String> {
+fn load(user: &UserData, [avatar, banner]: Pictures, market: Marketplace) -> Result<Page, String> {
     let art = |card_id: Option<String>| match card_id {
         Some(id) => user.art(&id),
         None => Ok(None),
     };
     let options = ListOptions {
         sort: Sort::Value,
+        market,
         limit: CARDS,
         ..ListOptions::default()
     };

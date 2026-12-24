@@ -74,7 +74,8 @@ fn normal_card() {
         "UPDATE cards SET mana_cost = '{R}', cmc = 1, type_line = 'Instant',
              oracle_text = 'Lightning Bolt deals 3 damage to any target.',
              colors = ?1, color_identity = ?1, keywords = '[]', rarity = 'common',
-             artist = 'Christopher Moeller', usd = 1.5, usd_foil = 12.25, eur = NULL, tix = 0.02
+             artist = 'Christopher Moeller', usd = 1.5, usd_foil = 12.25, eur = NULL, eur_foil = 9.5,
+             tix = 0.02
          WHERE id = 'bolt'",
         [R],
     )
@@ -109,6 +110,7 @@ fn normal_card() {
             usd: Some(1.5),
             usd_foil: Some(12.25),
             eur: None,
+            eur_foil: Some(9.5),
             tix: Some(0.02),
         },
         legalities: format::ALL.iter().map(|&f| (f, Status::NotLegal)).collect(),

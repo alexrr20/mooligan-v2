@@ -18,12 +18,13 @@ use gpui_kit::{
     linear_gradient, px, rgb, size,
 };
 use mooligan_core::decks::DeckCard;
-use mooligan_core::decks::arrange::{Group, GroupBy, Sort, SortBy, TypeGroup, arrange};
+use mooligan_core::decks::arrange::{Group, GroupBy, Section, Sort, SortBy, TypeGroup, arrange};
 use mooligan_core::model::{Board, CardSummary, Finish, text};
 
 use super::{DeckEditor, SIDEBAR_WIDTH, fading, type_symbol};
 use crate::card_grid::{self, CARD_ASPECT};
 use crate::mana;
+use crate::preferences::Preferences;
 use crate::ui;
 use crate::user_data::{DeckPage, UserData};
 
@@ -347,10 +348,15 @@ impl DeckEditor {
         f32::from(self.width) - SIDEBAR_WIDTH - 2. * PADDING
     }
 
+    fn sections(&self, page: &DeckPage, cx: &App) -> Vec<Section> {
+        let market = Preferences::current(cx).marketplace;
+        arrange(&page.list.cards, self.view.group, self.view.sort, market)
+    }
+
     fn render_grid(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
         let (columns, tile) = tiles(self.cards_width());
         let mut lines = Vec::new();
-        for section in arrange(&page.list.cards, self.view.group, self.view.sort) {
+        for section in self.sections(page, cx) {
             lines.push(Line::Board(section.board, section.copies));
             for group in &section.groups {
                 lines.extend(GroupTitle::of(group).map(Line::Group));
@@ -369,7 +375,7 @@ impl DeckEditor {
         // The commander and the companion go before the main deck's piles: they
         // have few cards for a line of their own.
         let mut before = Vec::new();
-        let sections = arrange(&page.list.cards, self.view.group, self.view.sort);
+        let sections = self.sections(page, cx);
         let has_main = sections.iter().any(|s| s.board == Board::Main);
         for section in sections {
             if has_main && matches!(section.board, Board::Commander | Board::Companion) {
@@ -402,7 +408,7 @@ impl DeckEditor {
 
     fn render_table(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
         let mut lines = Vec::new();
-        for section in arrange(&page.list.cards, self.view.group, self.view.sort) {
+        for section in self.sections(page, cx) {
             lines.push(Line::Board(section.board, section.copies));
             for group in &section.groups {
                 lines.extend(GroupTitle::of(group).map(Line::Group));
@@ -842,8 +848,8 @@ impl DeckEditor {
                     Column::Rarity => {
                         cell.children(summary.map(|c| muted_text(text::capitalized(&c.rarity))))
                     }
-                    Column::Price => match card.unit_usd() {
-                        Some(price) => cell.child(Label::new(ui::usd(price))),
+                    Column::Price => match card.unit_price(Preferences::current(cx).marketplace) {
+                        Some(price) => cell.child(Label::new(ui::price(price, cx))),
                         None => cell.child(muted_text("—".into())),
                     },
                     Column::Owned => cell.child(checks.render_owned(card, page, cx)),

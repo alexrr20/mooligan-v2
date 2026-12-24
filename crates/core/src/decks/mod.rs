@@ -12,6 +12,7 @@
 pub mod arrange;
 pub mod price;
 pub mod primer;
+pub mod shopping;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod tokens;
@@ -27,7 +28,7 @@ use crate::decklist::{
 };
 use crate::ids;
 use crate::legality;
-use crate::model::{Board, CardSummary, Finish, format, text};
+use crate::model::{Board, CardSummary, Finish, Marketplace, format, text};
 use crate::search;
 pub use crate::sync::protocol::MAX_BANNER_POSITION;
 
@@ -144,9 +145,9 @@ impl DeckCard {
         }
     }
 
-    /// Price of one copy in USD for its finish, if known.
-    pub fn unit_usd(&self) -> Option<f64> {
-        self.card.as_ref()?.prices.usd_in(self.finish)
+    /// Price of one copy in its finish, if known.
+    pub fn unit_price(&self, market: Marketplace) -> Option<f64> {
+        self.card.as_ref()?.prices.on(market, self.finish)
     }
 }
 
@@ -558,7 +559,7 @@ pub fn replace_from_text(
 /// The deck as text, cards within a board sorted by name.
 ///
 /// `finishes` marks foil and etched cards in [`Style::Arena`]. Deck sites
-/// understand that, MTG Arena itself doesn't.
+/// understand that, MTG Arena itself doesn't. [`Style::Csv`] always has them.
 pub fn export_text(
     conn: &Connection,
     deck_id: &str,
@@ -574,7 +575,8 @@ pub fn export_text(
             card_id: c.card_id.clone(),
             oracle_id: c.oracle_id.clone(),
             quantity: c.quantity,
-            finish: finishes.then_some(c.finish),
+            finish: (finishes || style == Style::Csv).then_some(c.finish),
+            ..ExportEntry::default()
         })
         .collect();
     Ok(decklist::export(
@@ -965,15 +967,15 @@ fn facts_row(r: &Row) -> rusqlite::Result<Option<CardFacts>> {
     }
     Ok(Some(CardFacts {
         summary: summary_row(r)?,
-        cmc: r.get(15)?,
-        colors: r.get(16)?,
-        color_identity: r.get(17)?,
-        finishes: Finish::list(&r.get::<_, String>(18)?),
+        cmc: r.get(16)?,
+        colors: r.get(17)?,
+        color_identity: r.get(18)?,
+        finishes: Finish::list(&r.get::<_, String>(19)?),
     }))
 }
 
 /// Number of columns [`facts_columns`] selects.
-const FACTS_LEN: usize = 19;
+const FACTS_LEN: usize = 20;
 
 /// Facts of an Oracle card's default printing, for slots whose printing
 /// has left the catalog. Rare, so one query per such slot is fine.

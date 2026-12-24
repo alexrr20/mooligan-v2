@@ -4,13 +4,13 @@ use rusqlite::Connection;
 
 use super::decode;
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
-use crate::model::{CardSummary, Finish};
+use crate::model::{CardSummary, Finish, Marketplace};
 
 /// Smaller changes are noise, on cheap and on expensive cards.
 const MIN_CENTS: u32 = 25;
 const MIN_FRACTION: f64 = 0.05;
 
-/// How the USD price of one printing changed.
+/// How the price of one printing changed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     pub card: CardSummary,
@@ -24,16 +24,21 @@ pub struct Changes {
     /// The last day with prices (days since 1970-01-01). The history is only
     /// as recent as its last import.
     pub until: i32,
-    /// Biggest first, in dollars, up or down.
+    /// Biggest first, in money, up or down.
     pub cards: Vec<Change>,
 }
 
-/// The `limit` biggest price changes over the last `days` days of the price
-/// history, among the cards in the collection and in decks (maybeboards don't
+/// The `limit` biggest price changes on a marketplace over the last `days`
+/// days of the price history, among the cards in the collection and in decks (maybeboards don't
 /// count). `None` without any history of them.
 ///
 /// Needs a connection from [`crate::db::open_user`].
-pub fn changes(conn: &Connection, days: i32, limit: usize) -> rusqlite::Result<Option<Changes>> {
+pub fn changes(
+    conn: &Connection,
+    market: Marketplace,
+    days: i32,
+    limit: usize,
+) -> rusqlite::Result<Option<Changes>> {
     let series: Vec<(String, Finish, i32, Vec<Option<u32>>)> = conn
         .prepare_cached(
             "WITH mine (card_id, finish) AS (
@@ -45,9 +50,9 @@ pub fn changes(conn: &Connection, days: i32, limit: usize) -> rusqlite::Result<O
              )
              SELECT p.card_id, p.finish, p.first_day, p.prices
              FROM mine JOIN price_history p
-               ON p.card_id = mine.card_id AND p.currency = 'usd' AND p.finish = mine.finish",
+               ON p.card_id = mine.card_id AND p.currency = ?1 AND p.finish = mine.finish",
         )?
-        .query_map([], |r| {
+        .query_map([market.currency().as_str()], |r| {
             let finish = Finish::from_key(&r.get::<_, String>(1)?).unwrap_or_default();
             Ok((
                 r.get(0)?,
@@ -125,6 +130,7 @@ mod tests {
     use crate::prices::encode;
     use crate::sync::testkit::card_id;
     use crate::{db, decks};
+    use Marketplace::{Cardmarket, TcgPlayer};
 
     const TODAY: i32 = 20_000;
 
@@ -174,7 +180,7 @@ mod tests {
     #[test]
     fn biggest_first_among_my_cards() {
         let conn = conn();
-        assert_eq!(changes(&conn, 3, 9).unwrap(), None);
+        assert_eq!(changes(&conn, TcgPlayer, 3, 9).unwrap(), None);
 
         history(&conn, 0, "nonfoil", TODAY, &[100, 0, 0, 200]);
         history(&conn, 0, "foil", TODAY, &[100, 100, 100, 9000]);
@@ -201,14 +207,15 @@ mod tests {
             own(&conn, i, Finish::Nonfoil);
         }
 
-        let all = changes(&conn, 3, 9).unwrap().unwrap();
+        let all = changes(&conn, TcgPlayer, 3, 9).unwrap().unwrap();
         assert_eq!(all.until, TODAY);
         assert_eq!(
             names(&all),
             [("card 1", 9., 5.), ("card 0", 1., 2.), ("card 2", 3., 3.3)]
         );
         assert_eq!(all.cards[2].finish, Finish::Foil);
-        let one = changes(&conn, 3, 1).unwrap().unwrap();
+        assert_eq!(changes(&conn, Cardmarket, 3, 9).unwrap(), None);
+        let one = changes(&conn, TcgPlayer, 3, 1).unwrap().unwrap();
         assert_eq!(names(&one), [("card 1", 9., 5.)]);
     }
 
@@ -221,7 +228,7 @@ mod tests {
         }
         conn.execute("DELETE FROM cards WHERE id = ?1", [card_id(1)])
             .unwrap();
-        let all = changes(&conn, 1, 1).unwrap().unwrap();
+        let all = changes(&conn, TcgPlayer, 1, 1).unwrap().unwrap();
         assert_eq!(names(&all), [("card 0", 1., 2.)]);
     }
 }

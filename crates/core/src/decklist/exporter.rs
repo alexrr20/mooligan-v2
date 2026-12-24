@@ -5,14 +5,23 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use super::resolver::front_face;
-use super::{ExportEntry, Exported, Style, arena_set_code};
-use crate::model::{Board, Finish};
+use super::{ExportEntry, Exported, arena_set_code, csv};
+use crate::model::{Board, Condition, Finish};
+
+/// A format of plain lines.
+#[derive(Clone, Copy)]
+pub(super) enum List {
+    Arena,
+    Mtgo,
+}
 
 /// The catalog data a line needs.
 struct Printing {
+    id: String,
     name: String,
     layout: String,
     set_code: String,
+    set_name: String,
     collector_number: String,
 }
 
@@ -51,14 +60,14 @@ impl Section {
     }
 }
 
-pub(super) fn export(
+pub(super) fn list(
     conn: &Connection,
     name: Option<&str>,
     entries: &[ExportEntry],
-    style: Style,
+    style: List,
 ) -> rusqlite::Result<Exported> {
     let mut sections = match style {
-        Style::Arena => vec![
+        List::Arena => vec![
             Section::new("Commander"),
             Section::new("Companion"),
             Section::new("Deck"),
@@ -66,14 +75,14 @@ pub(super) fn export(
             Section::new("Maybeboard"),
         ],
         // Main deck; then the sideboard: commander, companion, the rest.
-        Style::Mtgo => vec![
+        List::Mtgo => vec![
             Section::new(""),
             Section::new(""),
             Section::new(""),
             Section::new(""),
         ],
     };
-    let mut missing = Vec::new();
+    let mut missing = Missing::default();
     for e in entries {
         let Some(section) = section_index(style, e.board) else {
             continue;
@@ -81,18 +90,14 @@ pub(super) fn export(
         if e.quantity == 0 {
             continue;
         }
-        let Some(p) = printing(conn, e)? else {
-            if !missing.contains(&e.card_id) {
-                missing.push(e.card_id.clone());
-            }
-            continue;
-        };
-        sections[section].add(line_text(&p, e.finish, style), e.quantity);
+        if let Some(p) = missing.unless(e, printing(conn, e)?) {
+            sections[section].add(line_text(&p, e.finish, style), e.quantity);
+        }
     }
 
     let mut text = String::new();
     match style {
-        Style::Arena => {
+        List::Arena => {
             if let Some(name) = name.map(one_line).filter(|n| !n.is_empty()) {
                 text.push_str(&format!("About\nName {name}\n"));
             }
@@ -105,7 +110,7 @@ pub(super) fn export(
                 s.write(&mut text);
             }
         }
-        Style::Mtgo => {
+        List::Mtgo => {
             // Main deck, blank line, sideboard.
             let (main, side) = sections.split_at(1);
             main.iter().for_each(|s| s.write(&mut text));
@@ -115,23 +120,106 @@ pub(super) fn export(
             }
         }
     }
-    Ok(Exported { text, missing })
+    Ok(Exported {
+        text,
+        missing: missing.0,
+    })
+}
+
+/// [`super::Style::Csv`].
+pub(super) fn table(conn: &Connection, entries: &[ExportEntry]) -> rusqlite::Result<Exported> {
+    type Cell = fn(&ExportEntry, &Printing) -> String;
+    let mut columns: Vec<(&str, Cell)> = vec![
+        ("Name", |_, p| p.name.clone()),
+        ("Set code", |_, p| p.set_code.to_uppercase()),
+        ("Set name", |_, p| p.set_name.clone()),
+        ("Collector number", |_, p| p.collector_number.clone()),
+        ("Foil", |e, _| finish_word(e.finish).into()),
+    ];
+    if entries.iter().any(|e| e.condition.is_some()) {
+        columns.push(("Condition", |e, _| {
+            e.condition.map_or("", condition_words).into()
+        }));
+    }
+    if entries.iter().any(|e| e.lang.is_some()) {
+        columns.push(("Language", |e, _| e.lang.clone().unwrap_or_default()));
+    }
+    if entries.iter().any(|e| e.board != Board::Main) {
+        columns.push(("Board", |e, _| e.board.display_name().into()));
+    }
+    columns.push(("Scryfall ID", |_, p| p.id.clone()));
+
+    let mut rows = Section::new("");
+    let mut missing = Missing::default();
+    for e in entries.iter().filter(|e| e.quantity > 0) {
+        if let Some(p) = missing.unless(e, printing(conn, e)?) {
+            let mut row = String::new();
+            let cells: Vec<String> = columns.iter().map(|(_, cell)| cell(e, &p)).collect();
+            csv::write_record(&mut row, cells.iter().map(String::as_str));
+            rows.add(row, e.quantity);
+        }
+    }
+
+    let mut text = String::new();
+    let headers = columns.iter().map(|(header, _)| *header);
+    csv::write_record(&mut text, std::iter::once("Quantity").chain(headers));
+    for (row, quantity) in &rows.lines {
+        text.push_str(&format!("{quantity},{row}"));
+    }
+    Ok(Exported {
+        text,
+        missing: missing.0,
+    })
+}
+
+/// ManaBox's words, which others understand too.
+fn finish_word(finish: Option<Finish>) -> &'static str {
+    match finish.unwrap_or_default() {
+        Finish::Nonfoil => "normal",
+        Finish::Foil => "foil",
+        Finish::Etched => "etched",
+    }
+}
+
+/// TCGplayer's words.
+fn condition_words(condition: Condition) -> &'static str {
+    match condition {
+        Condition::NearMint => "Near Mint",
+        Condition::LightlyPlayed => "Lightly Played",
+        Condition::ModeratelyPlayed => "Moderately Played",
+        Condition::HeavilyPlayed => "Heavily Played",
+        Condition::Damaged => "Damaged",
+    }
+}
+
+/// The printings that aren't in the catalog, each once.
+#[derive(Default)]
+struct Missing(Vec<String>);
+
+impl Missing {
+    /// `found`, noting it if there's none.
+    fn unless(&mut self, e: &ExportEntry, found: Option<Printing>) -> Option<Printing> {
+        if found.is_none() && !self.0.contains(&e.card_id) {
+            self.0.push(e.card_id.clone());
+        }
+        found
+    }
 }
 
 /// Where `board` goes in `style`'s sections, `None` to leave it out.
 /// MTGO has only a main deck and a sideboard: the commander and companion
 /// go first in the sideboard (as MTGO's own export does), the maybeboard
 /// nowhere. Arena's sections are in [`Board::ALL`] order.
-fn section_index(style: Style, board: Board) -> Option<usize> {
+fn section_index(style: List, board: Board) -> Option<usize> {
     match style {
-        Style::Arena => Some(match board {
+        List::Arena => Some(match board {
             Board::Commander => 0,
             Board::Companion => 1,
             Board::Main => 2,
             Board::Sideboard => 3,
             Board::Maybe => 4,
         }),
-        Style::Mtgo => match board {
+        List::Mtgo => match board {
             Board::Main => Some(0),
             Board::Commander => Some(1),
             Board::Companion => Some(2),
@@ -154,22 +242,26 @@ fn printing(conn: &Connection, e: &ExportEntry) -> rusqlite::Result<Option<Print
 }
 
 fn printing_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Printing>> {
-    conn.prepare_cached("SELECT name, layout, set_code, collector_number FROM cards WHERE id = ?1")?
-        .query_row([id], |r| {
-            Ok(Printing {
-                name: r.get(0)?,
-                layout: r.get(1)?,
-                set_code: r.get(2)?,
-                collector_number: r.get(3)?,
-            })
+    conn.prepare_cached(
+        "SELECT id, name, layout, set_code, set_name, collector_number FROM cards WHERE id = ?1",
+    )?
+    .query_row([id], |r| {
+        Ok(Printing {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            layout: r.get(2)?,
+            set_code: r.get(3)?,
+            set_name: r.get(4)?,
+            collector_number: r.get(5)?,
         })
-        .optional()
+    })
+    .optional()
 }
 
 /// A line after its quantity.
-fn line_text(p: &Printing, finish: Option<Finish>, style: Style) -> String {
+fn line_text(p: &Printing, finish: Option<Finish>, style: List) -> String {
     match style {
-        Style::Arena => {
+        List::Arena => {
             let finish = match finish {
                 Some(Finish::Foil) => " *F*",
                 Some(Finish::Etched) => " *E*",
@@ -177,12 +269,12 @@ fn line_text(p: &Printing, finish: Option<Finish>, style: Style) -> String {
             };
             format!(
                 "{} ({}) {}{finish}",
-                arena_name(p),
+                arena_name(&p.layout, &p.name),
                 arena_set_code(&p.set_code).to_uppercase(),
                 p.collector_number
             )
         }
-        Style::Mtgo => mtgo_name(p),
+        List::Mtgo => mtgo_name(p),
     }
 }
 
@@ -194,11 +286,11 @@ fn is_split(layout: &str) -> bool {
 /// Arena names split cards (and rooms, which are split cards) in full,
 /// `Fire // Ice`, and every other multi-part card (double-faced, adventure,
 /// flip, prepare) by its front face.
-fn arena_name(p: &Printing) -> String {
-    if is_split(&p.layout) {
-        p.name.clone()
+pub(super) fn arena_name(layout: &str, name: &str) -> String {
+    if is_split(layout) {
+        name.to_string()
     } else {
-        front_face(&p.name).to_string()
+        front_face(name).to_string()
     }
 }
 

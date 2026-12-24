@@ -222,6 +222,7 @@ fn groups_list_total_and_export_like_the_collection() {
             sort: Sort::Name,
             limit: 1,
             offset: 1,
+            ..ListOptions::default()
         },
     )
     .unwrap();
@@ -427,4 +428,23 @@ fn everything_that_matches_is_added_at_once() {
         add_matching(&conn, &got.id, None, "cmc>>1"),
         Err(Error::Collection(collection::Error::Search(_)))
     ));
+}
+
+#[test]
+fn a_csv_takes_the_piles_it_names() {
+    let conn = catalog();
+    let played = Slot {
+        condition: Condition::LightlyPlayed,
+        ..Slot::new("cs")
+    };
+    collection::add(&conn, &Slot::new("cs"), 2).unwrap();
+    collection::add(&conn, &played, 2).unwrap();
+    let binder = create(&conn, "Binder", Kind::Owned).unwrap();
+    let csv = "Quantity,Name,Set,Condition,Scryfall ID\n3,Counterspell,mh2,LP,cs\n";
+    let report = import_text(&conn, &binder.id, csv, ImportFrom::Collection).unwrap();
+    assert_eq!(report.cards_added, 2);
+    assert_eq!((report.short[0].added, report.short[0].owned), (2, 2));
+    let there = cards(&conn, &binder.id, &ListOptions::default()).unwrap();
+    assert_eq!(there.entries.len(), 1);
+    assert_eq!(there.entries[0].condition, Condition::LightlyPlayed);
 }

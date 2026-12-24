@@ -9,20 +9,28 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use mooligan_core::collection::ImportMode;
-use mooligan_core::decklist::{ImportReport, ParsedEntry};
+use mooligan_core::deck_sites::{self, Link, SiteDeck};
+use mooligan_core::decklist::{self, Exported, ImportReport, ParsedEntry};
 use mooligan_core::groups::{ImportFrom, Kind};
 
+use crate::preferences::Preferences;
 use crate::ui;
-use crate::user_data::{Revision, UserData, write_in};
+use crate::user_data::{Revision, UserData, run_in, write_in};
+
+/// Lines of one kind that a report shows; a file can have thousands.
+const MAX_REPORTED: usize = 100;
 
 pub enum FormEvent {
     /// A deck was created (new or imported); open it.
@@ -55,18 +63,48 @@ enum Status {
     Failed(SharedString),
 }
 
-/// Paste a card list (Arena or MTGO), import it, and show the report.
+/// Gets a deck from its site. A global replaces it in tests.
+#[derive(Clone, Copy)]
+pub struct FetchDeck(pub fn(&Link) -> Result<SiteDeck, deck_sites::Error>);
+
+impl Global for FetchDeck {}
+
+/// A list from a file. It isn't put in the text box: that's not made for the
+/// tens of thousands of lines a collection can have.
+#[derive(Clone)]
+struct ListFile {
+    name: SharedString,
+    text: Rc<str>,
+}
+
+/// Where the list to import comes from.
+enum List {
+    Text(String),
+    Link(Link),
+}
+
+/// Paste a card list or a link to a deck, or pick a file, import it, and show
+/// the report.
 pub struct ImportForm {
     user: UserData,
     target: ImportTarget,
     name: Entity<InputState>,
     text: Entity<TextareaState>,
+    /// Imported instead of the text.
+    file: Option<ListFile>,
+    /// Why the last file picked can't be.
+    file_error: Option<SharedString>,
+    /// What the text is a link to, if it's one.
+    link: Option<Result<Link, deck_sites::Error>>,
     format: Option<&'static str>,
+    /// The format was picked here, so it wins over the one a site says.
+    format_picked: bool,
     mode: ImportMode,
     /// Where the cards of a group of owned cards come from.
     from: ImportFrom,
     status: Status,
     created: Option<String>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<FormEvent> for ImportForm {}
@@ -81,29 +119,44 @@ impl ImportForm {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Deck name (optional)"));
         let example = match target {
             ImportTarget::NewDeck | ImportTarget::Deck { .. } => {
-                "Paste a deck list, e.g.\n\nDeck\n4 Lightning Bolt (M10) 146\n4 Goblin Guide\n\nSideboard\n2 Smash to Smithereens"
+                "Paste a link to a deck on Archidekt or Scryfall, or a deck list, e.g.\n\nDeck\n4 Lightning Bolt (M10) 146\n4 Goblin Guide\n\nSideboard\n2 Smash to Smithereens"
             }
             ImportTarget::Collection | ImportTarget::Group { .. } => {
                 "Paste a card list, e.g.\n\n4 Lightning Bolt (M10) 146\n1 Goblin Guide *F*"
             }
         };
         let text = cx.new(|cx| TextareaState::new(window, cx).placeholder(example).rows(14));
+        let subscription = cx.subscribe(&text, |this: &mut Self, text, event, cx| {
+            if let InputEvent::Change = event {
+                this.link = deck_sites::find(&text.read(cx).value());
+                this.file_error = None;
+                cx.notify();
+            }
+        });
+        let format = match &target {
+            ImportTarget::NewDeck => Preferences::current(cx).format,
+            _ => None,
+        };
         Self {
             user,
             target,
             name,
             text,
-            format: None,
+            file: None,
+            file_error: None,
+            link: None,
+            format,
+            format_picked: false,
             mode: ImportMode::Add,
             from: ImportFrom::default(),
             status: Status::Editing,
             created: None,
+            _subscription: subscription,
         }
     }
 
     fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.text.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if self.file.is_none() && self.text.read(cx).value().trim().is_empty() {
             return;
         }
         if self.target_is_collection() && self.mode == ImportMode::Replace {
@@ -114,7 +167,7 @@ impl ImportForm {
                 alert
                     .title("Replace your whole collection?")
                     .description(
-                        "Every card that isn't in the pasted list will be removed from your collection.",
+                        "Every card that isn't in the list will be removed from your collection.",
                     )
                     .confirm()
                     .ok_text("Replace")
@@ -133,11 +186,26 @@ impl ImportForm {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.text.read(cx).value().to_string();
+        let list = if let Some(file) = &self.file {
+            List::Text(file.text.to_string())
+        } else {
+            let text = self.text.read(cx).value();
+            match deck_sites::find(&text) {
+                Some(Ok(link)) => List::Link(link),
+                Some(Err(e)) => {
+                    self.status = Status::Failed(e.to_string().into());
+                    cx.notify();
+                    return;
+                }
+                None => List::Text(text.to_string()),
+            }
+        };
+        let fetch = cx.try_global::<FetchDeck>().copied();
+        let fetch = fetch.map_or(deck_sites::fetch as fn(&Link) -> _, |f| f.0);
         let name = self.name.read(cx).value().trim().to_string();
         let user = self.user.clone();
         let target = self.target.clone();
-        let format = self.format;
+        let (format, format_picked) = (self.format, self.format_picked);
         let mode = self.mode;
         let from = self.from;
         self.status = Status::Running;
@@ -150,9 +218,23 @@ impl ImportForm {
             cx,
             changed,
             move || -> Result<(Option<String>, ImportReport), String> {
+                let mut name = (!name.is_empty()).then_some(name);
+                let mut format = format;
+                let text = match list {
+                    List::Text(text) => text,
+                    // Before the database is needed, as it can take a while.
+                    List::Link(link) => {
+                        let deck = fetch(&link).map_err(|e| e.to_string())?;
+                        name = name.or(deck.name);
+                        if !format_picked {
+                            format = deck.format.or(format);
+                        }
+                        deck.text
+                    }
+                };
                 match target {
                     ImportTarget::NewDeck => {
-                        let name = (!name.is_empty()).then_some(name.as_str());
+                        let name = name.as_deref();
                         let (deck, report) = user.import_deck(name, &text, format)?;
                         Ok((Some(deck.id), report))
                     }
@@ -175,6 +257,128 @@ impl ImportForm {
             },
         );
         cx.notify();
+    }
+
+    /// Ask for a file with a card list.
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.file_error = Some(format!("Couldn't ask for a file: {e}").into());
+                        cx.notify();
+                    });
+                    None
+                }
+                _ => None,
+            };
+            let Some(path) = path else { return };
+            let name = file_name(&path);
+            let read = cx
+                .background_executor()
+                .spawn(async move { decklist::read_file(&path) });
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_error = None;
+                match read {
+                    Ok(text) => {
+                        this.file = Some(ListFile {
+                            name: name.into(),
+                            text: text.into(),
+                        })
+                    }
+                    Err(e) => this.file_error = Some(format!("Can't read {name}: {e}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_file(&mut self, cx: &mut Context<Self>) {
+        self.file = None;
+        cx.notify();
+    }
+
+    /// The text box, or the file in its place.
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(file) = &self.file else {
+            return Textarea::new(&self.text).h(px(300.)).into_any_element();
+        };
+        let theme = cx.theme();
+        h_flex()
+            .gap_3()
+            .p_3()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(file.name.clone()).text_sm().truncate())
+                    .child(
+                        Label::new(ui::plural(
+                            file.text.lines().count() as u32,
+                            "line",
+                            "lines",
+                        ))
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                    ),
+            )
+            .child(
+                Button::new("import-file-remove")
+                    .ghost()
+                    .small()
+                    .label("Remove")
+                    .on_click(cx.listener(|this, _, _, cx| this.remove_file(cx))),
+            )
+            .into_any_element()
+    }
+
+    /// What the form makes of the list, or takes.
+    fn hint(&self) -> (SharedString, bool) {
+        if let Some(e) = &self.file_error {
+            return (e.clone(), true);
+        }
+        match (&self.file, &self.link) {
+            (None, Some(Ok(link))) => match link.site {
+                deck_sites::Site::Closed(name) => {
+                    let e = deck_sites::Error::Closed(name);
+                    return (e.to_string().into(), true);
+                }
+                site => return (format!("Gets the deck from {}.", site.name()).into(), false),
+            },
+            (None, Some(Err(_))) => {
+                return (
+                    "Links to decks on Archidekt and Scryfall work; this isn't one.".into(),
+                    true,
+                );
+            }
+            _ => {}
+        }
+        let hint = match &self.target {
+            ImportTarget::Deck { name, .. } => {
+                format!("The cards of “{name}” will be replaced by this list.")
+            }
+            ImportTarget::NewDeck => {
+                "Arena, MTGO and CSV lists are understood; set codes are optional.".into()
+            }
+            ImportTarget::Collection | ImportTarget::Group { .. } => {
+                "Takes Arena and MTGO lists, and the CSV files of Moxfield, Archidekt, ManaBox \
+                 and others."
+                    .into()
+            }
+        };
+        (hint.into(), false)
     }
 
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,6 +418,7 @@ impl ImportForm {
                                         move |key, _, cx| {
                                             let _ = this.update(cx, |this, cx| {
                                                 this.format = key;
+                                                this.format_picked = true;
                                                 cx.notify();
                                             });
                                         },
@@ -306,6 +511,7 @@ impl Render for ImportForm {
                     ImportTarget::Group { name, .. } => format!("“{name}”"),
                     ImportTarget::NewDeck | ImportTarget::Deck { .. } => "the deck".to_string(),
                 };
+                let numbered = self.file.is_some() || self.link.is_none();
                 let label = if self.created.is_some() {
                     "Open deck"
                 } else {
@@ -313,7 +519,7 @@ impl Render for ImportForm {
                 };
                 return v_flex()
                     .gap_3()
-                    .child(render_report(report, &what, cx))
+                    .child(render_report(report, &what, numbered, cx))
                     .child(
                         DialogFooter::new().child(
                             Button::new("import-done").primary().label(label).on_click(
@@ -327,10 +533,9 @@ impl Render for ImportForm {
                 return v_flex()
                     .gap_3()
                     .child(
-                        div()
+                        Label::new(format!("Import failed: {e}"))
                             .text_sm()
-                            .text_color(theme.danger)
-                            .child(format!("Import failed: {e}")),
+                            .text_color(theme.danger),
                     )
                     .child(
                         DialogFooter::new().child(
@@ -352,21 +557,31 @@ impl Render for ImportForm {
             ImportTarget::Deck { .. } => "Replace cards",
             ImportTarget::Collection | ImportTarget::Group { .. } => "Import",
         };
-        let hint = match &self.target {
-            ImportTarget::Deck { name, .. } => {
-                format!("The cards of “{name}” will be replaced by this list.")
-            }
-            _ => "Arena and MTGO formats are both understood; set codes are optional.".into(),
-        };
+        let (hint, problem) = self.hint();
         v_flex()
             .gap_3()
             .children(self.render_options(cx))
-            .child(Textarea::new(&self.text).h(px(300.)))
+            .child(self.render_list(cx))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
+                h_flex()
+                    .gap_3()
+                    .justify_between()
+                    .child(Label::new(hint).flex_1().min_w_0().text_xs().text_color(
+                        match problem {
+                            true => cx.theme().warning,
+                            false => cx.theme().muted_foreground,
+                        },
+                    ))
+                    .child(
+                        Button::new("import-file")
+                            .outline()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("Choose a file…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_file(window, cx)),
+                            ),
+                    ),
             )
             .child(
                 DialogFooter::new()
@@ -389,7 +604,9 @@ impl Render for ImportForm {
 
 /// What an import did: how many cards came in, and every line that didn't
 /// make it (or made it with another printing).
-pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement {
+///
+/// `numbered`: say which lines, for a list the user can look at.
+pub fn render_report(report: &ImportReport, into: &str, numbered: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     // A line can have more than one.
     let problems = (report.unresolved.iter().map(|e| e.line))
@@ -407,13 +624,15 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
             .gap_2()
             .text_sm()
             .items_start()
-            .child(
-                div()
-                    .w(px(56.))
-                    .flex_none()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Line {n}")),
-            )
+            .when(numbered, |row| {
+                row.child(
+                    div()
+                        .w(px(56.))
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Line {n}")),
+                )
+            })
             .child(div().flex_1().min_w_0().child(text))
             .child(
                 div()
@@ -434,13 +653,14 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
             .text_color(theme.danger)
             .pt_2(),
         );
-        for e in &report.unresolved {
+        for e in report.unresolved.iter().take(MAX_REPORTED) {
             body = body.child(line(
                 e.line,
                 format!("{} {}", e.quantity, e.name),
                 "skipped".into(),
             ));
         }
+        body = body.children(more(report.unresolved.len(), cx));
     }
     if !report.errors.is_empty() {
         body = body.child(
@@ -448,9 +668,10 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
                 .text_color(theme.danger)
                 .pt_2(),
         );
-        for e in &report.errors {
+        for e in report.errors.iter().take(MAX_REPORTED) {
             body = body.child(line(e.line, e.text.clone(), e.message.clone()));
         }
+        body = body.children(more(report.errors.len(), cx));
     }
     if !report.short.is_empty() {
         body = body.child(
@@ -458,7 +679,7 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
                 .text_color(theme.warning)
                 .pt_2(),
         );
-        for s in &report.short {
+        for s in report.short.iter().take(MAX_REPORTED) {
             let e = &s.line;
             body = body.child(line(
                 e.entry.line,
@@ -470,6 +691,7 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
                 },
             ));
         }
+        body = body.children(more(report.short.len(), cx));
     }
     if !report.inexact.is_empty() {
         body = body.child(
@@ -483,13 +705,14 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
             .text_color(theme.warning)
             .pt_2(),
         );
-        for e in &report.inexact {
+        for e in report.inexact.iter().take(MAX_REPORTED) {
             body = body.child(line(
                 e.entry.line,
                 format!("{}{}", e.name, printing(&e.entry)),
                 "another printing".into(),
             ));
         }
+        body = body.children(more(report.inexact.len(), cx));
     }
     v_flex()
         .gap_2()
@@ -529,14 +752,92 @@ pub fn render_report(report: &ImportReport, into: &str, cx: &App) -> AnyElement 
         .into_any_element()
 }
 
+/// Says how many of `n` lines a report leaves out.
+#[track_caller]
+fn more(n: usize, cx: &App) -> Option<AnyElement> {
+    let left = n.checked_sub(MAX_REPORTED).filter(|left| *left > 0)?;
+    Some(ui::muted(
+        format!("and {} more", ui::count(left as u64)),
+        cx,
+    ))
+}
+
 /// The printing a line names, after a space: ` (M10) 146`.
 fn printing(line: &ParsedEntry) -> String {
-    let set = line.set_code.as_ref().map(|s| s.to_uppercase());
+    let code = line.set_code.as_ref().map(|s| s.to_uppercase());
+    let set = code.or_else(|| line.set_name.clone());
     match (set, &line.collector_number) {
         (Some(set), Some(n)) => format!(" ({set}) {n}"),
         (Some(set), None) => format!(" ({set})"),
         _ => String::new(),
     }
+}
+
+/// Say that an export left cards out.
+pub fn notify_missing(missing: &[String], window: &mut Window, cx: &mut App) {
+    if !missing.is_empty() {
+        ui::notify_error(
+            format!(
+                "{} left out: not in the catalog",
+                ui::plural(missing.len() as u32, "card was", "cards were")
+            ),
+            window,
+            cx,
+        );
+    }
+}
+
+/// Ask where to save a card list as a CSV file, called `name` unless they
+/// change it, then make and save it.
+pub fn save_csv<V: 'static>(
+    name: &str,
+    export: impl FnOnce() -> Result<Exported, String> + Send + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    // Without what paths are made of.
+    let name = name.replace(['/', '\\', ':'], "-");
+    let dir = std::env::home_dir().unwrap_or_default();
+    let chosen = cx.prompt_for_new_path(&dir, Some(&format!("{}.csv", name.trim())));
+    cx.spawn_in(window, async move |this, cx| {
+        let path = match chosen.await {
+            Ok(Ok(Some(path))) => path,
+            Ok(Err(e)) => {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    ui::notify_error(format!("Couldn't ask where to save: {e}"), window, cx)
+                });
+                return;
+            }
+            _ => return,
+        };
+        let _ = this.update_in(cx, |_, window, cx| {
+            let name = file_name(&path);
+            run_in(
+                window,
+                cx,
+                move || {
+                    let exported = export()?;
+                    match std::fs::write(&path, &exported.text) {
+                        Ok(()) => Ok(exported.missing),
+                        Err(e) => Err(format!("Couldn't save the file: {e}")),
+                    }
+                },
+                move |_, result, window, cx| match result {
+                    Ok(missing) => {
+                        ui::notify_success(format!("Saved {name}"), window, cx);
+                        notify_missing(&missing, window, cx);
+                    }
+                    Err(e) => ui::notify_error(e, window, cx),
+                },
+            )
+            .detach();
+        });
+    })
+    .detach();
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    (path.file_name()).map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 /// Open the import dialog. `on_event` gets the form's events (e.g. to open

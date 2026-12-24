@@ -7,18 +7,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::base::ReduceMotionPreference;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Pixels, ScrollDelta,
-    SharedString, TestAppContext, VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, Pixels,
+    ScrollDelta, SharedString, TestAppContext, VisualTestContext, Window, point, px, size,
 };
 use mooligan_core::collection::{self, ListOptions, Slot};
+use mooligan_core::deck_sites::{self, SiteDeck};
 use mooligan_core::decks::{self, DeckUpdate};
 use mooligan_core::friends;
 use mooligan_core::groups::{self, Kind};
-use mooligan_core::model::{Board, Finish};
+use mooligan_core::model::{Board, Finish, Marketplace};
 use mooligan_core::news::{self, Feed};
 use mooligan_core::settings;
 use mooligan_core::sync::account::{self, CollectionChoice};
@@ -38,8 +40,10 @@ use crate::app::{self, MooliganApp, Startup, Tab};
 use crate::card_detail::PANEL_WIDTH;
 use crate::catalog::Catalog;
 use crate::deck_editor::DeckEditor;
+use crate::dialogs::FetchDeck;
 use crate::friends_view::FriendsView;
 use crate::image_cache;
+use crate::preferences::{self, Accent, Appearance, Preferences};
 use crate::sync::{Config, Server};
 use crate::user_data::{self, UserData};
 
@@ -650,6 +654,8 @@ struct Setup {
     cached_friends: bool,
     /// The server can't be reached from the start.
     offline: bool,
+    /// Open on the tab from the settings, not on Decks.
+    start: bool,
 }
 
 fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
@@ -724,7 +730,7 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
         let user = user.clone();
         gpui_kit::open_window(app::window_options(), cx, move |window, cx| {
             let startup = Startup {
-                tab: Some(Tab::Decks),
+                tab: (!setup.start).then_some(Tab::Decks),
                 ..Startup::default()
             };
             cx.new(|cx| {
@@ -2200,7 +2206,13 @@ fn settings_that_cant_be_saved_stay_queued() {
 fn a_primer_thats_too_long_is_kept_as_a_draft(cx: &mut TestAppContext) {
     let (mut ui, _, deck) = with_deck(cx);
     let saved = |ui: &Ui| ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.description);
-    let draft = |ui: &Ui| ui.user.deck_page(&deck).unwrap().unwrap().primer_draft;
+    let draft = |ui: &Ui| {
+        ui.user
+            .deck_page(&deck, Marketplace::default())
+            .unwrap()
+            .unwrap()
+            .primer_draft
+    };
     // As long as they get.
     let full =
         "Win now!\n".repeat(MAX_DECK_DESCRIPTION / 9 + 1)[..MAX_DECK_DESCRIPTION].to_string();
@@ -4093,4 +4105,506 @@ fn the_profile_fits_the_window(cx: &mut TestAppContext) {
             assert!(shown > 8, "{shown} at {width}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+impl Ui<'_> {
+    fn preferences(&mut self) -> Preferences {
+        self.cx.update(|cx| Preferences::current(cx))
+    }
+
+    fn saved(&self, name: &str) -> Option<String> {
+        self.db(|c| settings::get(c, name).unwrap())
+    }
+
+    /// The theme's colors for buttons and for outlines.
+    fn colors(&mut self) -> (Hsla, Hsla) {
+        self.cx
+            .update(|cx| (cx.theme().primary, preferences::outline(cx)))
+    }
+}
+
+/// The first card costs more in euros, the second has no price in them.
+fn two_currencies(conn: &Connection) {
+    conn.execute(
+        "UPDATE cards SET usd = 3, eur = 7, eur_foil = 20 WHERE id = ?1",
+        [card_id(0)],
+    )
+    .unwrap();
+    conn.execute("UPDATE cards SET usd = 5 WHERE id = ?1", [card_id(1)])
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_open_with_the_gear_and_a_key(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    assert_eq!(ui.tab(), Tab::Settings);
+    for setting in ["Theme", "Accent color", "Marketplace", "Card data"] {
+        ui.sees(setting);
+    }
+    ui.click_id(("tabs", 1usize));
+    assert_eq!(ui.tab(), Tab::Search);
+    ui.press("cmd-,");
+    assert_eq!(ui.tab(), Tab::Settings);
+    // Nothing was picked, so nothing is saved.
+    assert_eq!(ui.saved("accent"), None);
+}
+
+#[gpui_kit::test]
+fn an_accent_colors_the_app(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    ui.click_id(("settings-appearance", 1usize));
+    let neutral = ui.colors();
+    let mut seen = vec![neutral.0];
+    for accent in Accent::ALL {
+        let Some(colors) = accent.colors() else {
+            continue;
+        };
+        ui.click(&format!("accent-{}", accent.key()));
+        let (primary, _) = ui.colors();
+        assert_eq!(primary, Hsla::from(colors.fill));
+        assert!(!seen.contains(&primary), "{accent:?}");
+        seen.push(primary);
+        assert_eq!(ui.saved("accent").as_deref(), Some(accent.key()));
+    }
+
+    // Still there in the dark, where its lines are different.
+    let light = ui.colors();
+    ui.click_id(("settings-appearance", 2usize));
+    assert!(ui.cx.update(|cx| cx.theme().mode.is_dark()));
+    assert_eq!(ui.colors().0, light.0);
+    assert_ne!(ui.colors().1, light.1);
+    assert_eq!(ui.saved("appearance").as_deref(), Some("dark"));
+
+    ui.click_id(("settings-appearance", 1usize));
+    ui.click("accent-neutral");
+    assert_eq!(ui.colors(), neutral);
+    assert_eq!(ui.saved("accent").as_deref(), Some("neutral"));
+}
+
+#[gpui_kit::test]
+fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| {
+                for (name, value) in [
+                    ("appearance", "dark"),
+                    ("accent", "green"),
+                    ("motion", "reduced"),
+                    ("marketplace", "cardmarket"),
+                    ("start_tab", "sets"),
+                    ("home_news", "off"),
+                    // From another version: as if it wasn't there.
+                    ("default_format", "nonsense"),
+                ] {
+                    settings::set(conn, name, value).unwrap();
+                }
+            }),
+            start: true,
+            ..Setup::default()
+        },
+    );
+    assert_eq!(ui.tab(), Tab::Sets);
+    let expected = Preferences {
+        appearance: Appearance::Dark,
+        accent: Accent::Green,
+        motion: ReduceMotionPreference::Reduce,
+        marketplace: Marketplace::Cardmarket,
+        start: Tab::Sets,
+        news: false,
+        format: None,
+    };
+    assert_eq!(ui.preferences(), expected);
+    assert!(ui.cx.update(|cx| cx.theme().mode.is_dark()));
+    let green = Accent::Green.colors().unwrap().fill;
+    assert_eq!(ui.colors().0, Hsla::from(green));
+}
+
+#[gpui_kit::test]
+fn the_app_opens_on_the_picked_tab(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            start: true,
+            ..Setup::default()
+        },
+    );
+    assert_eq!(ui.tab(), Tab::Home);
+    ui.click("settings-button");
+    ui.pick("settings-start", 4);
+    assert_eq!(ui.saved("start_tab").as_deref(), Some("collection"));
+    // Only the next time.
+    assert_eq!(ui.tab(), Tab::Settings);
+}
+
+#[gpui_kit::test]
+fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| {
+                two_currencies(conn);
+                collection::add(conn, &Slot::new(card_id(0)), 2).unwrap();
+                collection::add(conn, &Slot::new(card_id(1)), 1).unwrap();
+                let deck = decks::create_deck(conn, "Burn", None).unwrap();
+                let slot = decks::Slot::new(Board::Main, card_id(0));
+                decks::add_card(conn, &deck.id, &slot, 3).unwrap();
+            }),
+            catalog: Some(two_currencies),
+            ..Setup::default()
+        },
+    );
+    let deck = ui.db(|c| decks::list_decks(c).unwrap()[0].deck.id.clone());
+
+    ui.home_tab();
+    ui.sees("$11.00");
+    ui.collection_tab();
+    ui.sees("$11.00");
+    ui.open_deck(&deck);
+    ui.sees("$9.00");
+    ui.open_card(&card_id(0));
+    ui.sees("$3.00");
+    ui.click("card-marketplace");
+    let url = ui.cx.opened_url().unwrap();
+    assert!(url.starts_with("https://www.tcgplayer.com/"), "{url}");
+
+    // With all of them open already.
+    ui.click("settings-button");
+    ui.sees("US dollars");
+    ui.click_id(("settings-marketplace", 1usize));
+    ui.sees("in euros");
+    ui.sees_no("mooligan import");
+    assert_eq!(ui.saved("marketplace").as_deref(), Some("cardmarket"));
+
+    ui.sees("€7.00 · €20.00 foil");
+    ui.click("card-marketplace");
+    let url = ui.cx.opened_url().unwrap();
+    assert!(url.starts_with("https://www.cardmarket.com/"), "{url}");
+    ui.click_id(("tabs", 2usize));
+    ui.sees("€21.00");
+    ui.sees_no("$9.00");
+    ui.collection_tab();
+    ui.sees("€14.00");
+    ui.sees_no("$11.00");
+    ui.home_tab();
+    ui.sees("€14.00");
+    ui.sees_no("$11.00");
+}
+
+#[gpui_kit::test]
+fn cardmarket_says_when_foil_prices_are_missing(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    ui.sees_no("mooligan import");
+    ui.click_id(("settings-marketplace", 1usize));
+    ui.sees("mooligan import");
+}
+
+#[gpui_kit::test]
+fn new_decks_start_with_the_picked_format(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    // The first item is none.
+    ui.pick("settings-format", 1);
+    let format = ui.preferences().format;
+    assert!(format.is_some());
+    assert_eq!(ui.saved("default_format").as_deref(), format);
+
+    ui.home_tab();
+    ui.click("home-new-deck");
+    ui.input("Burn");
+    ui.press("enter");
+    ui.wait(1.);
+    let deck = ui.db(|c| decks::list_decks(c).unwrap().remove(0).deck);
+    assert_eq!(
+        (deck.name.as_str(), deck.format.as_deref()),
+        ("Burn", format)
+    );
+}
+
+#[gpui_kit::test]
+fn no_site_is_asked_with_the_news_off(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    ui.click("settings-news");
+    assert_eq!(ui.saved("home_news").as_deref(), Some("off"));
+    ui.home_tab();
+    ui.leave_and_come_back();
+    assert!(!ui.has("home-refresh-news"));
+    ui.fake.set(|s| assert_eq!(s.news_asked, [""; 0]));
+
+    ui.click("settings-button");
+    ui.click("settings-news");
+    ui.home_tab();
+    assert!(ui.has("home-refresh-news"));
+    ui.fake
+        .set(|s| assert_eq!(s.news_asked.len(), news::SOURCES.len()));
+}
+
+/// Down to the smallest window, with and without the card panel.
+#[gpui_kit::test]
+fn settings_fit(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    for card in [false, true] {
+        if card {
+            ui.open_card(&card_id(0));
+        }
+        for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+            ui.resize(width, 900.);
+            let page = if card { width - PANEL_WIDTH } else { width };
+            for id in ["accent-neutral", "accent-purple", "settings-news"] {
+                let bounds = ui.bounds(SharedString::from(id));
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(page - 20.),
+                    "{id} at {width}: {bounds:?}"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files, links and shopping
+
+impl Ui<'_> {
+    /// Pick a file with `text` in the open import dialog.
+    fn choose_file(&mut self, name: &str, text: &str) {
+        let path = self.dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        self.click("import-file");
+        (self.cx).simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && !options.multiple);
+            Some(vec![path])
+        });
+        self.frame();
+    }
+
+    /// Save to a file in the directory of the test, and read it.
+    fn save_as(&mut self, name: &str) -> String {
+        let path = self.dir.join(name);
+        (self.cx).simulate_new_path_selection(|_| Some(path.clone()));
+        self.frame();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn clipboard(&self) -> Option<String> {
+        self.cx.read_from_clipboard()?.text()
+    }
+
+    fn deck_sizes(&self) -> Vec<(String, Option<String>, u32)> {
+        let decks = self.db(|c| decks::list_decks(c).unwrap());
+        (decks.into_iter())
+            .map(|d| {
+                let list = self.db(|c| decks::deck(c, &d.deck.id).unwrap().unwrap());
+                let copies = list.cards.iter().map(|c| c.quantity).sum();
+                (d.deck.name, d.deck.format, copies)
+            })
+            .collect()
+    }
+}
+
+#[gpui_kit::test]
+fn a_collection_moves_through_csv_files(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.collection_tab();
+    ui.click("collection-import");
+    ui.choose_file("notes.csv", "just,some\nother,file\n");
+    ui.sees("Can't read notes.csv");
+    ui.choose_file(
+        "moxfield.csv",
+        "Count,Name,Edition,Condition,Language,Foil,Collector Number\n\
+         2,Card A,tst,Near Mint,English,,0\n\
+         1,Card B,tst,Lightly Played,English,foil,3\n\
+         1,Nothing,tst,Near Mint,English,,9\n",
+    );
+    ui.sees_no("Can't read");
+    ui.sees("moxfield.csv");
+    ui.sees("4 lines");
+    // Changing one's mind.
+    ui.click("import-file-remove");
+    ui.sees_no("moxfield.csv");
+    ui.click("import-run");
+    assert_eq!(ui.copies(), 0, "nothing to import");
+
+    let path = ui.dir.join("moxfield.csv");
+    ui.click("import-file");
+    ui.cx.simulate_path_prompt_response(|_| Some(vec![path]));
+    ui.frame();
+    ui.click("import-run");
+    ui.click("import-done");
+    assert_eq!(ui.copies(), 3);
+
+    ui.pick("collection-export", 1);
+    let saved = ui.save_as("mine.csv");
+    assert_eq!(ui.notifications(), 1);
+    assert_eq!(saved.lines().count(), 3, "{saved}");
+    assert!(saved.contains(&card_id(3)), "{saved}");
+
+    // And back, once the notification is out of the way.
+    ui.wait(10.);
+    ui.click("collection-import");
+    ui.choose_file("mine.csv", &saved);
+    ui.click("import-run");
+    ui.click("import-done");
+    assert_eq!(ui.copies(), 6);
+    let piles = ui.db(testkit::collection_of).len();
+    assert_eq!(piles, 2, "on the piles they came from");
+}
+
+#[gpui_kit::test]
+fn a_deck_is_saved_as_csv(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.open_deck(&deck);
+    ui.pick("deck-export", 3);
+    let saved = ui.save_as("burn.csv");
+    assert!(saved.lines().nth(1).unwrap().starts_with("2,Card A,"));
+    assert_eq!(ui.notifications(), 1);
+
+    // Choosing no file does nothing.
+    ui.wait(10.);
+    assert_eq!(ui.notifications(), 0);
+    ui.pick("deck-export", 3);
+    ui.cx.simulate_new_path_selection(|_| None);
+    ui.frame();
+    assert_eq!(ui.notifications(), 0);
+}
+
+const BURN: &str = "https://archidekt.com/decks/1/burn";
+
+/// Opens the dialog for a new deck, with a site that has one.
+fn importing_a_link(cx: &mut TestAppContext) -> Ui<'_> {
+    let mut ui = open(cx, Setup::default());
+    ui.cx.update(|cx| {
+        cx.set_global(FetchDeck(|link| match link {
+            link if Some(link) == deck_sites::find(BURN).and_then(Result::ok).as_ref() => {
+                Ok(SiteDeck {
+                    name: Some("Site Burn".into()),
+                    format: Some("modern"),
+                    text: "Deck\n4 Card A\n\nSideboard\n1 Card B\n".into(),
+                })
+            }
+            _ => Err(deck_sites::Error::NotFound("Archidekt")),
+        }))
+    });
+    ui.click("import-deck");
+    ui
+}
+
+#[gpui_kit::test]
+fn a_deck_comes_from_its_link(cx: &mut TestAppContext) {
+    let mut ui = importing_a_link(cx);
+    ui.sees("Arena, MTGO and CSV lists are understood");
+    ui.input(BURN);
+    ui.sees("Gets the deck from Archidekt.");
+    ui.click("import-run");
+    ui.click("import-done");
+    let modern = Some("modern".to_string());
+    assert_eq!(ui.deck_sizes(), [("Site Burn".to_string(), modern, 5)]);
+}
+
+#[gpui_kit::test]
+fn a_link_that_does_not_work_says_why(cx: &mut TestAppContext) {
+    let mut ui = importing_a_link(cx);
+    ui.input("https://archidekt.com/decks/2/gone");
+    ui.click("import-run");
+    ui.sees(&deck_sites::Error::NotFound("Archidekt").to_string());
+    assert_eq!(ui.deck_sizes(), []);
+}
+
+#[gpui_kit::test]
+fn a_closed_site_says_what_to_do(cx: &mut TestAppContext) {
+    let mut ui = importing_a_link(cx);
+    ui.input("https://www.moxfield.com/decks/abc");
+    ui.sees("Moxfield");
+    ui.sees_no("Gets the deck from");
+    ui.click("import-run");
+    assert_eq!(ui.deck_sizes(), []);
+}
+
+/// A deck with 3 of Card A, of which one is in the collection, and 10 basic
+/// lands.
+fn with_missing_cards(cx: &mut TestAppContext) -> Ui<'_> {
+    fn lands(conn: &Connection) {
+        two_currencies(conn);
+        conn.execute(
+            "UPDATE cards SET type_line = 'Basic Land — Forest' WHERE id = ?1",
+            [card_id(4)],
+        )
+        .unwrap();
+    }
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| {
+                lands(conn);
+                collection::add(conn, &Slot::new(card_id(1)), 1).unwrap();
+                let deck = decks::create_deck(conn, "Burn", None).unwrap();
+                for (card, n) in [(0, 3), (4, 10)] {
+                    let slot = decks::Slot::new(Board::Main, card_id(card));
+                    decks::add_card(conn, &deck.id, &slot, n).unwrap();
+                }
+            }),
+            catalog: Some(lands),
+            ..Setup::default()
+        },
+    );
+    let deck = ui.db(|c| decks::list_decks(c).unwrap()[0].deck.id.clone());
+    ui.open_deck(&deck);
+    ui
+}
+
+#[gpui_kit::test]
+fn missing_cards_go_to_a_store(cx: &mut TestAppContext) {
+    let mut ui = with_missing_cards(cx);
+    ui.click("deck-buy");
+    ui.sees("you have 1 of 3");
+    ui.sees("2 cards · about $6.00");
+    ui.click("missing-copy");
+    assert_eq!(ui.clipboard().as_deref(), Some("2 Card A\n"));
+    ui.click("missing-buy");
+    let url = ui.cx.opened_url().unwrap();
+    assert!(url.starts_with("https://www.tcgplayer.com/massentry?"));
+    assert!(url.contains("2%20Card%20A"), "{url}");
+    assert!(!url.contains("Card%20C"), "{url}");
+
+    ui.click("buy-basic-lands");
+    ui.sees("12 cards");
+    ui.click("missing-copy");
+    let list = ui.clipboard().unwrap();
+    assert_eq!(list, "2 Card A\n10 Card C\n");
+
+    ui.click(&format!("buy-{}", card_id(0)));
+    let url = ui.cx.opened_url().unwrap();
+    assert!(!url.contains("massentry"), "{url}");
+}
+
+#[gpui_kit::test]
+fn cardmarket_gets_a_copied_list(cx: &mut TestAppContext) {
+    let mut ui = with_missing_cards(cx);
+    ui.click("settings-button");
+    ui.click_id(("settings-marketplace", 1usize));
+    ui.click_id(("tabs", 2usize));
+    ui.click("deck-buy");
+    ui.sees("2 cards · about €14.00");
+    ui.click("missing-buy");
+    assert_eq!(ui.clipboard().as_deref(), Some("2 Card A\n"));
+    let url = ui.cx.opened_url().unwrap();
+    assert!(url.starts_with("https://www.cardmarket.com/"), "{url}");
+}
+
+#[gpui_kit::test]
+fn a_complete_deck_has_nothing_to_buy(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.open_deck(&deck);
+    assert!(ui.has("deck-buy"));
+    ui.db(|c| collection::add(c, &Slot::new(card_id(0)), 2).unwrap());
+    ui.cx.update(user_data::Revision::decks_changed);
+    ui.frame();
+    assert!(!ui.has("deck-buy"));
 }

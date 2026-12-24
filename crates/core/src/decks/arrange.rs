@@ -6,7 +6,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 
 use super::DeckCard;
-use crate::model::{Board, color, text};
+use crate::model::{Board, Marketplace, color, text};
 
 /// What the main deck is split by. The other boards are never split.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,7 +111,7 @@ impl SortBy {
     /// What `card`, at `ix` in the deck, is sorted by. Cards without one go
     /// last either way: those the catalog doesn't have, those without a
     /// price, and lands where they would all come out the same.
-    fn key(self, ix: usize, card: &DeckCard) -> Option<f64> {
+    fn key(self, ix: usize, card: &DeckCard, market: Marketplace) -> Option<f64> {
         let summary = card.card.as_ref()?;
         let kind = TypeGroup::of_card(card);
         let spell = kind != TypeGroup::Lands;
@@ -125,7 +125,7 @@ impl SortBy {
             }),
             SortBy::Type => Some(f64::from(kind as u8)),
             SortBy::Rarity => Some(rarity_rank(&summary.rarity) as f64),
-            SortBy::Price => card.unit_usd(),
+            SortBy::Price => card.unit_price(market),
             SortBy::Quantity => Some(f64::from(card.quantity)),
         }
     }
@@ -289,13 +289,18 @@ fn releases(cards: &[DeckCard]) -> Releases<'_> {
 
 /// The boards that have cards, in [`Board::ALL`] order. `cards` are in
 /// [`super::DeckList::cards`] order.
-pub fn arrange(cards: &[DeckCard], group: GroupBy, sort: Sort) -> Vec<Section> {
+pub fn arrange(
+    cards: &[DeckCard],
+    group: GroupBy,
+    sort: Sort,
+    market: Marketplace,
+) -> Vec<Section> {
     let releases = releases(cards);
     let mut sections = Vec::new();
     for board in Board::ALL {
         let mut order: Vec<(usize, Option<f64>)> = (cards.iter().enumerate())
             .filter(|(_, card)| card.board == board)
-            .map(|(ix, card)| (ix, sort.by.key(ix, card)))
+            .map(|(ix, card)| (ix, sort.by.key(ix, card, market)))
             .collect();
         // Stable, so ties stay in the deck's order.
         order.sort_by(|(_, a), (_, b)| sort.compare(*a, *b));
@@ -470,7 +475,7 @@ mod tests {
             add_card(&conn, &d.id, &Slot::new(board, id), n).unwrap();
         }
         let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
-        let sections = arrange(&cards, group, sort);
+        let sections = arrange(&cards, group, sort, Marketplace::TcgPlayer);
         for section in &sections {
             let copies: u32 = section.groups.iter().map(|g| g.copies).sum();
             assert_eq!(copies, section.copies);
@@ -543,7 +548,12 @@ mod tests {
             add_card(&conn, &d.id, &Slot::new(Board::Main, id), 1).unwrap();
         }
         let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
-        let sections = arrange(&cards, GroupBy::Set, Sort::default());
+        let sections = arrange(
+            &cards,
+            GroupBy::Set,
+            Sort::default(),
+            Marketplace::TcgPlayer,
+        );
         let got: Vec<_> = (sections[0].groups.iter())
             .map(|g| (g.key.as_ref().unwrap().label(), g.copies))
             .collect();

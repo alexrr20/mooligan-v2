@@ -926,7 +926,8 @@ fn cover_ties_break_by_name() {
         Some("guide/art"),
         "Goblin Guide sorts before Lightning Bolt"
     );
-    // Only lands: no cover.
+    // Only lands: no cover. The newest deck comes first, by the millisecond.
+    std::thread::sleep(std::time::Duration::from_millis(2));
     let lands = create_deck(&conn, "Lands", None).unwrap();
     add_card(&conn, &lands.id, &Slot::new(Board::Main, "mountain"), 20).unwrap();
     assert_eq!(list_decks(&conn).unwrap()[0].cover_image, None);
@@ -1030,10 +1031,12 @@ fn finishes_of(conn: &Connection, id: &str) -> Vec<(Board, String, Finish, u32)>
 fn a_deck_has_prices() {
     let conn = catalog();
     let id = create_deck(&conn, "X", None).unwrap().id;
-    let prices = || {
+    let prices_on = |market| {
         let list = deck(&conn, &id).unwrap().unwrap();
-        price::price(&conn, &list, &owned_counts(&conn, &id).unwrap()).unwrap()
+        let owned = owned_counts(&conn, &id).unwrap();
+        price::price(&conn, &list, &owned, market).unwrap()
     };
+    let prices = || prices_on(Marketplace::TcgPlayer);
     assert_eq!(prices(), price::DeckPrice::default());
 
     let add = |board, card: &str, copies| {
@@ -1057,6 +1060,16 @@ fn a_deck_has_prices() {
         unpriced: 2,
     };
     assert_eq!(prices(), all);
+    // Only the bolts have a price there.
+    let bolts = price::DeckPrice {
+        total: 4. * 1.5,
+        sideboard: 1.5,
+        without_basics: 4. * 1.5,
+        cheapest: 4. * 0.8,
+        missing: 4. * 1.5,
+        unpriced: 13,
+    };
+    assert_eq!(prices_on(Marketplace::Cardmarket), bolts);
 
     // Any printing will do, and each copy counts once.
     crate::collection::add(&conn, &crate::collection::Slot::new("bolt-2xm"), 2).unwrap();
@@ -1118,8 +1131,8 @@ fn copies_of_a_card_can_have_different_finishes() {
         [of(3, Finish::Nonfoil), of(1, Finish::Foil)]
     );
     let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
-    assert_eq!(cards[0].unit_usd(), Some(2.0));
-    assert_eq!(cards[1].unit_usd(), Some(20.0));
+    assert_eq!(cards[0].unit_price(Marketplace::TcgPlayer), Some(2.0));
+    assert_eq!(cards[1].unit_price(Marketplace::TcgPlayer), Some(20.0));
     assert_eq!(cards[1].finishes, [Finish::Nonfoil, Finish::Foil]);
     assert_eq!(cards[1].slot(), foil(Board::Main, "bolt-m10"));
 
@@ -1259,9 +1272,7 @@ fn merge_slots_sums_repeated_lines() {
             board,
             quantity,
             name: String::new(),
-            set_code: None,
-            collector_number: None,
-            finish: None,
+            ..Default::default()
         },
         card_id: card_id.into(),
         oracle_id: format!("o-{card_id}"),
@@ -1545,4 +1556,65 @@ fn decks_real_db() {
         owned_counts(&conn, &id).unwrap();
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_shopping_list() {
+    use shopping::{Cart, cart, missing};
+    let conn = catalog();
+    let deck = create_deck(&conn, "Burn", None).unwrap();
+    for (board, card, copies) in [
+        (Board::Main, "bolt-m10", 3),
+        (Board::Sideboard, "bolt-2xm", 1),
+        (Board::Main, "guide", 4),
+        (Board::Main, "krenko", 1),
+        (Board::Main, "mountain", 10),
+        (Board::Maybe, "cs", 4),
+    ] {
+        add_card(&conn, &deck.id, &Slot::new(board, card), copies).unwrap();
+    }
+    for (card, copies) in [("bolt-2xm", 1), ("guide", 4), ("mountain", 2)] {
+        crate::collection::add(&conn, &crate::collection::Slot::new(card), copies).unwrap();
+    }
+    let missing = |market| {
+        let list = super::deck(&conn, &deck.id).unwrap().unwrap();
+        let owned = owned_counts(&conn, &deck.id).unwrap();
+        missing(&conn, &list, &owned, market).unwrap()
+    };
+    let cards = missing(Marketplace::TcgPlayer);
+    let told: Vec<(&str, u32, u32, Option<f64>, bool)> = (cards.iter())
+        .map(|c| (c.name.as_str(), c.quantity, c.needed, c.price, c.basic_land))
+        .collect();
+    let mountain = cards[2].price;
+    assert_eq!(
+        told,
+        [
+            ("Krenko, Mob Boss", 1, 1, None, false),
+            // In the cheapest printing, whichever the deck has.
+            ("Lightning Bolt", 3, 4, Some(1.0), false),
+            ("Mountain", 8, 10, mountain, true),
+        ]
+    );
+    assert_eq!(missing(Marketplace::Cardmarket)[1].price, Some(0.8));
+
+    let spells = || cards.iter().filter(|c| !c.basic_land);
+    assert_eq!(
+        shopping::text(spells()),
+        "1 Krenko, Mob Boss\n3 Lightning Bolt\n"
+    );
+    assert_eq!(
+        cart(Marketplace::TcgPlayer, spells()),
+        Cart::Filled(
+            "https://www.tcgplayer.com/massentry?productline=Magic\
+             &c=1%20Krenko%2C%20Mob%20Boss%7C%7C3%20Lightning%20Bolt"
+                .into()
+        )
+    );
+    assert!(matches!(
+        cart(Marketplace::Cardmarket, spells()),
+        Cart::Paste(_)
+    ));
+    // More than fits in a link.
+    let many = std::iter::repeat_n(&cards[0], 400);
+    assert!(matches!(cart(Marketplace::TcgPlayer, many), Cart::Paste(_)));
 }

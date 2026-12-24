@@ -1050,6 +1050,7 @@ fn a_copy_lists_like_the_collection() {
                     sort,
                     limit,
                     offset,
+                    ..ListOptions::default()
                 };
                 let own = collection::list(&conn, &opts).unwrap();
                 let theirs = collection(&conn, "ann", &opts).unwrap();

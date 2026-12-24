@@ -3,6 +3,7 @@
 //! For each distinct name, one indexed query fetches every printing whose
 //! full name or front face folds to it (the candidates). Choosing among them:
 //!
+//! 0. **Scryfall id.** A line with one that's in the catalog needs no name.
 //! 1. **Tier.** Real cards beat extras (tokens, art series, emblems, …), and
 //!    full-name matches beat front-face matches; only the best tier present
 //!    is considered.
@@ -18,7 +19,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use super::{ParsedEntry, ParsedList, Resolved, ResolvedEntry, scryfall_set_code};
 use crate::model::text;
@@ -30,6 +31,7 @@ struct Candidate {
     oracle_id: String,
     name: String,
     set_code: String,
+    set_name: String,
     collector_number: String,
     /// Matched on the full name, not only the front face.
     full_match: bool,
@@ -68,12 +70,24 @@ struct Resolver<'c> {
 
 impl Resolver<'_> {
     fn entry(&mut self, entry: &ParsedEntry) -> rusqlite::Result<Option<ResolvedEntry>> {
+        if let Some(id) = &entry.scryfall_id
+            && let Some((oracle_id, name)) = self.by_id(id)?
+        {
+            return Ok(Some(ResolvedEntry {
+                entry: entry.clone(),
+                card_id: id.clone(),
+                oracle_id,
+                name,
+                printing_matched: true,
+            }));
+        }
         let cands = self.candidates(&entry.name)?;
         let pool = best_tier(&cands);
         if pool.is_empty() {
             return Ok(None);
         }
-        let set = entry.set_code.as_deref().map(scryfall_set_code);
+        let set = named_set(entry, &pool);
+        let set = set.as_deref();
         let number = entry.collector_number.as_deref();
         let resolved = |c: &Candidate, printing_matched: bool| ResolvedEntry {
             entry: entry.clone(),
@@ -103,18 +117,29 @@ impl Resolver<'_> {
                 .filter(|c| c.set_code == set)
                 .max_by(|a, b| in_set_rank(a).cmp(&in_set_rank(b)).then(b.id.cmp(&a.id)));
             if let Some(c) = in_set {
-                // Right set, but a number that isn't in it: inexact.
-                return Ok(Some(resolved(c, number.is_none())));
+                // Right set, but a number (or an id) that isn't in it: inexact.
+                return Ok(Some(resolved(
+                    c,
+                    number.is_none() && entry.scryfall_id.is_none(),
+                )));
             }
         }
 
         let default = self.default_printing(&oracle)?;
         let card = printings[0];
-        let mut out = resolved(card, set.is_none());
+        let mut out = resolved(card, !entry.names_printing());
         if let Some(id) = default {
             out.card_id = id;
         }
         Ok(Some(out))
+    }
+
+    /// The Oracle id and name of a printing.
+    fn by_id(&self, id: &str) -> rusqlite::Result<Option<(String, String)>> {
+        self.conn
+            .prepare_cached("SELECT coalesce(oracle_id, id), name FROM cards WHERE id = ?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
     }
 
     /// Candidates for `name`. Alchemy's rebalanced `A-Name` falls back to
@@ -167,7 +192,7 @@ impl Resolver<'_> {
                     cards.is_default, cards.promo,
                     (cards.legal_formats | cards.banned_formats | cards.restricted_formats) != 0,
                     cards.promo_types LIKE '%\"playtest\"%',
-                    cards.name_folded = ?1 OR cards.name_folded = ''
+                    cards.name_folded = ?1 OR cards.name_folded = '', cards.set_name
              FROM cards WHERE {cond}"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -186,6 +211,7 @@ impl Resolver<'_> {
                 playable: r.get(9)?,
                 playtest: r.get(10)?,
                 full_match: r.get(11)?,
+                set_name: r.get(12)?,
             })
         })?;
         rows.collect()
@@ -198,6 +224,23 @@ impl Resolver<'_> {
         let id = crate::search::default_printing(self.conn, oracle_id)?;
         self.defaults.insert(oracle_id.to_string(), id.clone());
         Ok(id)
+    }
+}
+
+/// The code of the set an entry names: the one of that code or, if none of the
+/// candidates is from it, the one of that name.
+fn named_set(entry: &ParsedEntry, pool: &[&Candidate]) -> Option<String> {
+    let code = entry.set_code.as_deref().map(scryfall_set_code);
+    if code.is_some_and(|code| pool.iter().any(|c| c.set_code == code)) {
+        return code.map(str::to_string);
+    }
+    let by_name = entry.set_name.as_deref().and_then(|name| {
+        let name = text::fold(name);
+        pool.iter().find(|c| text::fold(&c.set_name) == name)
+    });
+    match by_name {
+        Some(c) => Some(c.set_code.clone()),
+        None => code.map(str::to_string),
     }
 }
 
