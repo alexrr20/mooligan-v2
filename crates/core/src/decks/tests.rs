@@ -1405,6 +1405,14 @@ fn replace_from_text_keeps_the_deck() {
         replace_from_text(&conn, "nope", "1 Lightning Bolt"),
         Err(Error::NotFound(_))
     ));
+
+    // A list without any cards isn't one to replace them with.
+    let before = slots(&conn, &d.id);
+    for text in ["", "Name,Quantity\n", "4 No Such Card", "what"] {
+        let replaced = replace_from_text(&conn, &d.id, text);
+        assert!(matches!(replaced, Err(Error::NothingListed)), "{text}");
+    }
+    assert_eq!(slots(&conn, &d.id), before);
 }
 
 #[test]

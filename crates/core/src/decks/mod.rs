@@ -53,6 +53,10 @@ pub enum Error {
     /// [`set_printing`] to a printing of a different card.
     #[error("{0} is a printing of a different card")]
     DifferentCard(String),
+    /// Replacing cards with a list that has none that are in the catalog,
+    /// which would just remove them all.
+    #[error("none of the list's cards were found, so nothing was replaced")]
+    NothingListed,
     #[error(transparent)]
     Legality(#[from] legality::Error),
 }
@@ -517,7 +521,8 @@ pub fn import_text(
 /// Replace a deck's cards with a text deck list's, keeping the deck itself.
 ///
 /// Slots the list keeps are updated in place (so unchanged slots aren't
-/// rewritten); the others are soft-deleted.
+/// rewritten); the others are soft-deleted. A list without a card that's in
+/// the catalog is an error.
 pub fn replace_from_text(
     conn: &Connection,
     deck_id: &str,
@@ -526,6 +531,9 @@ pub fn replace_from_text(
     let deck = live_deck(conn, deck_id)?;
     let list = decklist::parse(text);
     let mut resolved = decklist::resolve(conn, &list)?;
+    if resolved.entries.is_empty() {
+        return Err(Error::NothingListed);
+    }
     promote_commanders(conn, deck.format.as_deref(), &mut resolved.entries)?;
     let slots = merge_slots(conn, &resolved.entries)?;
     let keep: HashSet<&Key> = slots.iter().map(|s| &s.key).collect();

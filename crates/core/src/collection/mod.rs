@@ -38,6 +38,10 @@ pub enum Error {
     },
     #[error("collection entry not found: {0}")]
     NotFound(String),
+    /// Replacing cards with a list that has none that are in the catalog,
+    /// which would just remove them all.
+    #[error("none of the list's cards were found, so nothing was replaced")]
+    NothingListed,
     /// [`ListOptions::query`] is invalid.
     #[error(transparent)]
     Search(#[from] crate::search::Error),
@@ -465,10 +469,14 @@ pub enum ImportMode {
 /// Copies are near mint, in the printing's language, unless the list (a CSV)
 /// says otherwise. In
 /// [`ImportMode::Replace`], slots the list keeps are updated in place and
-/// every other entry is soft-deleted.
+/// every other entry is soft-deleted. There, a list without a card that's in
+/// the catalog is an error.
 pub fn import_text(conn: &Connection, text: &str, mode: ImportMode) -> Result<ImportReport, Error> {
     let list = decklist::parse(text);
     let resolved = decklist::resolve(conn, &list)?;
+    if mode == ImportMode::Replace && resolved.entries.is_empty() {
+        return Err(Error::NothingListed);
+    }
 
     let tx = conn.unchecked_transaction()?;
     let slots = listed_slots(&tx, &resolved)?;

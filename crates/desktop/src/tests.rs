@@ -4530,6 +4530,19 @@ fn a_closed_site_says_what_to_do(cx: &mut TestAppContext) {
     assert_eq!(ui.deck_sizes(), []);
 }
 
+#[gpui_kit::test]
+fn a_deck_is_not_replaced_with_nothing(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.open_deck(&deck);
+    let before = ui.deck_sizes();
+    assert!(before[0].2 > 0);
+    ui.pick("deck-more", 5);
+    ui.input("Name,Quantity");
+    ui.click("import-run");
+    ui.sees("so nothing was replaced");
+    assert_eq!(ui.deck_sizes(), before);
+}
+
 /// A deck with 3 of Card A, of which one is in the collection, and 10 basic
 /// lands.
 fn with_missing_cards(cx: &mut TestAppContext) -> Ui<'_> {

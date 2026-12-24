@@ -584,6 +584,14 @@ fn import_replaces() {
     );
     // Others soft-deleted, kept slot updated in place.
     assert_eq!(raw_rows(&conn).iter().filter(|r| r.5).count(), 6);
+
+    // A list without any cards isn't one to replace them with.
+    let before = summary(&conn);
+    for text in ["", "Name,Quantity\n", "4 No Such Card", "what"] {
+        let replaced = import_text(&conn, text, ImportMode::Replace);
+        assert!(matches!(replaced, Err(Error::NothingListed)), "{text}");
+    }
+    assert_eq!(summary(&conn), before);
 }
 
 #[test]
