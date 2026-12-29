@@ -283,6 +283,7 @@ const USER_MIGRATIONS: &[&str] = &[
     USER_SCHEMA_V9,
     USER_SCHEMA_V10,
     USER_SCHEMA_V11,
+    USER_SCHEMA_V12,
 ];
 
 /// Schema version of a fully migrated user database.
@@ -640,6 +641,21 @@ ALTER TABLE sync_decks ADD COLUMN banner_card_id TEXT;
 const USER_SCHEMA_V11: &str = r#"
 ALTER TABLE decks ADD COLUMN banner_position INTEGER;
 ALTER TABLE sync_decks ADD COLUMN banner_position INTEGER;
+"#;
+
+/// `public` is whether others can see the deck, once it's synced: see "Public
+/// decks" in [`mooligan_protocol`]. `social_decks` is how the account's public
+/// decks were doing at the last refresh, one of the tables of
+/// [`USER_SCHEMA_V3`].
+const USER_SCHEMA_V12: &str = r#"
+ALTER TABLE decks ADD COLUMN public INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_decks ADD COLUMN public INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE social_decks (
+    deck_id  TEXT PRIMARY KEY,
+    views    INTEGER NOT NULL,
+    likes    INTEGER NOT NULL,
+    comments INTEGER NOT NULL
+) WITHOUT ROWID;
 "#;
 
 /// Why [`open_user`] failed.

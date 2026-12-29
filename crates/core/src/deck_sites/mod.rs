@@ -1,9 +1,10 @@
 //! Decks on deck building sites, by the link to their page: [`find`] reads the
 //! link, [`fetch`] gets the deck as a card list for [`crate::decks`] to import.
+//! [`popular`] looks for decks on Archidekt, for [`crate::buildable`].
 //!
 //! Only sites that let programs read their decks are asked, and only when
-//! someone gives a link to one: Archidekt, whose staff call its API open for
-//! reading, and Scryfall. The others turn programs away (Moxfield, TappedOut
+//! someone gives a link to one or asks to look for some: Archidekt, whose staff
+//! call its API open for reading, and Scryfall. The others turn programs away (Moxfield, TappedOut
 //! and Deckstats answer 403) or rule it out (MTGGoldfish's `robots.txt`), so
 //! for those there's only [`Error::Closed`], saying what to do instead.
 
@@ -66,6 +67,33 @@ pub struct SiteDeck {
     pub format: Option<&'static str>,
     /// In [`crate::decklist`]'s Arena syntax, with the printings and finishes.
     pub text: String,
+    /// People who like it, if the site says.
+    pub likes: i64,
+}
+
+/// What a deck has to have, by the card's full name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Having {
+    Card(String),
+    Commander(String),
+}
+
+/// A public deck in the results of a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// Archidekt's.
+    pub id: i64,
+    pub name: String,
+    /// The username of whoever made it.
+    pub owner: String,
+    pub views: i64,
+    pub comments: i64,
+    /// Cards in the deck, as Archidekt counts them.
+    pub size: u32,
+    /// Those of the costs in it, as [`crate::model::color`] has them.
+    pub colors: u8,
+    /// What its owner says it's about, such as "Elves" or "Budget".
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +163,35 @@ pub fn find(text: &str) -> Option<Result<Link, Error>> {
         true => Some(link),
         false => Some(Err(Error::Unknown)),
     }
+}
+
+/// Archidekt's deck with this id.
+pub fn archidekt(id: i64) -> Link {
+    link(Site::Archidekt, &id.to_string())
+}
+
+/// The page of a deck on Archidekt.
+pub fn archidekt_page(id: i64) -> String {
+    format!("https://archidekt.com/decks/{id}")
+}
+
+/// The Commander decks on Archidekt with a card that have the most views: up to
+/// 60, and none if it doesn't know the card. Blocks.
+///
+/// It takes far fewer of these than of [`fetch`]es before it's [`Error::Busy`].
+/// There's no asking for more than one card at a time.
+pub fn popular(having: &Having) -> Result<Vec<Listing>, Error> {
+    let (what, name) = match having {
+        Having::Card(name) => ("cardName", name),
+        Having::Commander(name) => ("commanderName", name),
+    };
+    let url = format!(
+        "https://archidekt.com/api/decks/v3/?deckFormat=3&orderBy=-viewCount&pageSize=60\
+         &{what}={}",
+        crate::model::encode(name)
+    );
+    let site = Site::Archidekt.name();
+    read::archidekt_search(&download(site, &url)?).map_err(|_| Error::Unreadable(site))
 }
 
 fn link(site: Site, id: &str) -> Link {

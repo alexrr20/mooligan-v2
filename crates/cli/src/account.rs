@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use mooligan_core::friends;
 use mooligan_core::sync::account::{self, Conflict};
 use mooligan_core::sync::client::{SERVER_ENV, default_server, device_name};
 use mooligan_core::sync::protocol::{Device, ErrorCode, VerifyResponse};
 use mooligan_core::sync::{
     self, ApiError, Client, CollectionChoice, Error, TokenStore, engine, sign_in, sign_out,
 };
+use mooligan_core::{decks, friends};
 use rusqlite::Connection;
 
 use crate::common::date;
@@ -154,6 +154,13 @@ pub fn sync(conn: &Connection, tokens: &TokenStore) -> Result<()> {
         "synced: {} changes sent, {} rows received",
         outcome.sent, outcome.received
     );
+    // A public deck's views, likes and comments come with the friends. They
+    // can wait: the sync is done.
+    if decks::list_decks(conn)?.iter().any(|d| d.deck.public)
+        && let Err(e) = friends::refresh_account(conn, tokens)
+    {
+        eprintln!("warning: couldn't get the views and likes of your public decks: {e}");
+    }
     Ok(())
 }
 

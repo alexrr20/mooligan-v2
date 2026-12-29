@@ -154,7 +154,8 @@ pub fn link(
 }
 
 /// Forget the account before, friends included, and link `account` from
-/// scratch.
+/// scratch. Decks that were public there start private here: nobody asked for
+/// them to be public on this account.
 fn replace_link(
     tx: &Transaction,
     account: &Account,
@@ -169,7 +170,8 @@ fn replace_link(
          DELETE FROM sync_collection;
          DELETE FROM sync_groups;
          DELETE FROM sync_group_cards;
-         DELETE FROM sync_state;",
+         DELETE FROM sync_state;
+         UPDATE decks SET public = 0 WHERE public;",
     )?;
     friends::delete_all(tx)?;
     if choice == CollectionChoice::UseAccount {

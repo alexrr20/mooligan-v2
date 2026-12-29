@@ -1361,7 +1361,7 @@ fn spell_sql() -> String {
 /// Can be your commander: a legendary creature or Background (front face),
 /// a legendary Vehicle or Spacecraft with power, or "can be your commander"
 /// (3925 on Scryfall, 3940 here).
-fn commander_sql() -> String {
+pub(crate) fn commander_sql() -> String {
     format!(
         "(CASE WHEN {FRONT_TYPE} LIKE '%Legendary%' AND ({FRONT_TYPE} LIKE '%Creature%' \
          OR {FRONT_TYPE} LIKE '%Background%') THEN 1 \

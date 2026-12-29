@@ -16,6 +16,7 @@ mod lexer;
 mod parser;
 pub mod regex;
 mod sql;
+pub mod tags;
 
 #[cfg(test)]
 mod parse_tests;
@@ -23,6 +24,7 @@ mod parse_tests;
 mod tests;
 
 pub(crate) use parser::language;
+pub(crate) use sql::commander_sql;
 
 use rusqlite::Connection;
 

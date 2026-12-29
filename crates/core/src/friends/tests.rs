@@ -72,6 +72,7 @@ struct State {
     incoming: Vec<FriendRequest>,
     outgoing: Vec<FriendRequest>,
     blocked: Vec<BlockedPerson>,
+    decks: Vec<OwnDeckStats>,
     /// Answers for the next reads of a friend's collection, by friend.
     failures: Vec<(String, ApiError)>,
     /// Every read of a friend's collection.
@@ -215,6 +216,7 @@ impl SocialServer for FakeServer {
             incoming: s.incoming.clone(),
             outgoing: s.outgoing.clone(),
             blocked: s.blocked.clone(),
+            decks: s.decks.clone(),
         })
     }
 
@@ -357,6 +359,7 @@ fn assert_empty(conn: &Connection) {
         "friends",
         "friend_requests",
         "friend_blocks",
+        "social_decks",
         "friend_collection",
         "friend_groups",
         "friend_group_cards",
@@ -442,6 +445,42 @@ fn the_first_refresh_keeps_everything() {
     let refreshed = refresh_now(&conn, &server);
     assert_eq!(refreshed.collections_changed, ["ann"]);
     assert!(!refreshed.social_changed);
+}
+
+#[test]
+fn how_the_public_decks_are_doing_is_kept() {
+    let conn = signed_in();
+    let server = FakeServer::new();
+    let stats = |views, likes, comments| DeckStats {
+        views,
+        likes,
+        comments,
+    };
+    let answer = |decks: &[(&str, DeckStats)]| {
+        server.with(|s| {
+            s.decks = (decks.iter())
+                .map(|(id, stats)| OwnDeckStats {
+                    deck_id: id.to_string(),
+                    stats: *stats,
+                })
+                .collect();
+        });
+        let refreshed = refresh_now(&conn, &server);
+        let mut kept: Vec<_> = (snapshot(&conn).unwrap().unwrap().decks)
+            .into_iter()
+            .collect();
+        kept.sort_by(|a, b| a.0.cmp(&b.0));
+        (refreshed.social_changed, kept)
+    };
+    let of = |id: &str, stats| (id.to_string(), stats);
+    assert_eq!(answer(&[]).1, []);
+    let two = [("burn", stats(9, 2, 1)), ("elves", stats(0, 0, 0))];
+    let kept = vec![of("burn", two[0].1), of("elves", two[1].1)];
+    assert_eq!(answer(&two), (true, kept.clone()));
+    assert_eq!(answer(&two), (false, kept));
+    // One more view of one, and the other isn't public any more.
+    let one = stats(10, 2, 1);
+    assert_eq!(answer(&[("burn", one)]), (true, vec![of("burn", one)]));
 }
 
 #[test]
@@ -733,9 +772,11 @@ fn signing_out_or_into_another_account_deletes_everything() {
             username: "user_bob".into(),
             created_at: 1,
         });
+        s.decks.push(OwnDeckStats::default());
     });
     refresh_now(&conn, &server);
     assert_eq!(count(&conn, "friend_collection"), 1);
+    assert_eq!(count(&conn, "social_decks"), 1);
 
     account::unlink(&conn).unwrap();
     assert_empty(&conn);

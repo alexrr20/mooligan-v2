@@ -4,8 +4,8 @@
 
 use crate::{
     BOARDS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES, GROUP_KINDS,
-    GroupCardChange, GroupChange, MAX_BANNER_POSITION, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION,
-    MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
+    GroupCardChange, GroupChange, MAX_BANNER_POSITION, MAX_BATCH_CHANGES, MAX_COMMENT,
+    MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
 };
 use std::collections::HashSet;
 
@@ -160,6 +160,28 @@ pub fn normalize_username(s: &str) -> Option<String> {
     ok.then_some(name)
 }
 
+/// A comment as it's stored, or `None` if there's nothing to say or it's
+/// longer than [`MAX_COMMENT`]: trimmed, without control characters but line
+/// breaks, and at most one empty line in a row.
+pub fn comment_text(s: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut breaks = 0;
+    for line in s.lines() {
+        let line: String = line.chars().filter(|c| !c.is_control()).collect();
+        let line = line.trim_end();
+        if !line.is_empty() {
+            if !text.is_empty() {
+                text.push_str(&"\n".repeat(breaks.min(2)));
+            }
+            text.push_str(line);
+            breaks = 0;
+        }
+        breaks += 1;
+    }
+    let text = text.trim();
+    (!text.is_empty() && text.chars().count() <= MAX_COMMENT).then(|| text.to_string())
+}
+
 /// At most `max` characters, and none that Postgres can't store.
 fn is_text(s: &str, max: usize) -> bool {
     !s.contains('\0') && s.chars().count() <= max
@@ -302,6 +324,19 @@ mod tests {
         ] {
             assert_eq!(normalize_username(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn comments_are_tidied() {
+        let tidy = |s: &str| comment_text(s);
+        assert_eq!(tidy("  Nice deck! \r\n").as_deref(), Some("Nice deck!"));
+        assert_eq!(
+            tidy("One\nTwo\n\n\n\n\tThree\u{1b}[31m\0").as_deref(),
+            Some("One\nTwo\n\nThree[31m")
+        );
+        assert_eq!(tidy(" \n\t\n\0"), None);
+        assert!(tidy(&"é".repeat(MAX_COMMENT)).is_some());
+        assert_eq!(tidy(&"é".repeat(MAX_COMMENT + 1)), None);
     }
 
     #[test]

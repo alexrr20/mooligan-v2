@@ -31,7 +31,7 @@ use mooligan_protocol::{
     DeckRow, GroupCardChange, GroupCardRow, GroupChange, GroupRow, MAX_BATCH_CHANGES,
     MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, SyncResponse,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::Error;
 use super::account::Identity;
@@ -59,7 +59,6 @@ pub struct Round {
 /// not over edits made while the round was out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Snapshot {
-    /// Deck id → name, format, description, banner and its position.
     decks: HashMap<String, DeckFields>,
     /// (deck, board, card, finish) → quantity; 0 if removed.
     slots: HashMap<[String; 4], i64>,
@@ -69,18 +68,33 @@ struct Snapshot {
     group_slots: HashMap<[String; 5], i64>,
 }
 
-type DeckFields = (String, Option<String>, String, Option<String>, Option<i64>);
+/// Name, format, description, banner and its position, whether it's public.
+type DeckFields = (
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<i64>,
+    bool,
+);
 
 impl Snapshot {
     fn take(conn: &Connection) -> rusqlite::Result<Self> {
         let mut snapshot = Snapshot::default();
         let mut decks = conn.prepare(
-            "SELECT id, name, format, description, banner_card_id, banner_position
+            "SELECT id, name, format, description, banner_card_id, banner_position, public
              FROM decks WHERE deleted_at IS NULL",
         )?;
         let mut rows = decks.query([])?;
         while let Some(r) = rows.next()? {
-            let fields = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+            let fields = (
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            );
             snapshot.decks.insert(r.get(0)?, fields);
         }
         let mut slots = conn.prepare(
@@ -514,13 +528,14 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
     let mut stmt = conn.prepare_cached(
         "SELECT d.id, d.name, d.format, d.description, d.deleted_at IS NOT NULL, d.created_at,
                 b.name, b.format, b.description, d.banner_card_id, b.banner_card_id,
-                d.banner_position, b.banner_position
+                d.banner_position, b.banner_position, d.public, b.public
          FROM decks d LEFT JOIN sync_decks b ON b.id = d.id
          WHERE CASE WHEN b.id IS NULL THEN d.deleted_at IS NULL
                     ELSE NOT b.deleted AND (d.deleted_at IS NOT NULL OR d.name <> b.name
                          OR d.format IS NOT b.format OR d.description <> b.description
                          OR d.banner_card_id IS NOT b.banner_card_id
-                         OR d.banner_position IS NOT b.banner_position) END
+                         OR d.banner_position IS NOT b.banner_position
+                         OR d.public <> b.public) END
          ORDER BY d.id",
     )?;
     let mut rows = stmt.query([])?;
@@ -537,6 +552,7 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
         let base_name: Option<String> = r.get(6)?;
         let banner: Option<String> = r.get(9)?;
         let position: Option<i64> = r.get(11)?;
+        let public: bool = r.get(13)?;
         let change = match base_name {
             None => DeckChange {
                 id: r.get(0)?,
@@ -545,6 +561,7 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
                 description: Some(description),
                 banner_card_id: Some(banner),
                 banner_position: Some(position),
+                public: Some(public),
                 deleted: false,
                 created_at: r.get(5)?,
             },
@@ -553,6 +570,7 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
                 let base_description: String = r.get(8)?;
                 let base_banner: Option<String> = r.get(10)?;
                 let base_position: Option<i64> = r.get(12)?;
+                let base_public: bool = r.get(14)?;
                 // Together, or the server could put this position on art
                 // picked elsewhere, or the other way round.
                 let moved = !deleted && (&banner, position) != (&base_banner, base_position);
@@ -564,6 +582,7 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
                         .then_some(description),
                     banner_card_id: moved.then_some(banner),
                     banner_position: moved.then_some(position),
+                    public: (!deleted && public != base_public).then_some(public),
                     deleted,
                     created_at: r.get(5)?,
                 }
@@ -575,7 +594,8 @@ fn changed_decks(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<DeckCh
             && change.format.is_none()
             && change.description.is_none()
             && change.banner_card_id.is_none()
-            && change.banner_position.is_none();
+            && change.banner_position.is_none()
+            && change.public.is_none();
         if empty || !change.is_valid() {
             continue;
         }
@@ -750,15 +770,17 @@ fn advance_base(tx: &Transaction, changes: &Changes) -> rusqlite::Result<()> {
         // A new deck's change has every field.
         tx.prepare_cached(
             "INSERT INTO sync_decks
-                 (id, name, format, description, deleted, banner_card_id, banner_position)
-             VALUES (?1, coalesce(?2, ''), ?4, coalesce(?5, ''), ?6, ?8, ?10)
+                 (id, name, format, description, deleted, banner_card_id, banner_position,
+                  public)
+             VALUES (?1, coalesce(?2, ''), ?4, coalesce(?5, ''), ?6, ?8, ?10, coalesce(?11, 0))
              ON CONFLICT (id) DO UPDATE SET
                  name = coalesce(?2, name),
                  format = CASE WHEN ?3 THEN ?4 ELSE format END,
                  description = coalesce(?5, description),
                  deleted = deleted OR ?6,
                  banner_card_id = CASE WHEN ?7 THEN ?8 ELSE banner_card_id END,
-                 banner_position = CASE WHEN ?9 THEN ?10 ELSE banner_position END",
+                 banner_position = CASE WHEN ?9 THEN ?10 ELSE banner_position END,
+                 public = coalesce(?11, public)",
         )?
         .execute(params![
             d.id,
@@ -770,7 +792,8 @@ fn advance_base(tx: &Transaction, changes: &Changes) -> rusqlite::Result<()> {
             d.banner_card_id.is_some(),
             d.banner_card_id.as_ref().and_then(|b| b.as_deref()),
             d.banner_position.is_some(),
-            d.banner_position.flatten()
+            d.banner_position.flatten(),
+            d.public
         ])?;
         if d.deleted {
             forget_deck_cards(tx, &d.id)?;
@@ -940,20 +963,27 @@ fn merge_deck(
     row: &DeckRow,
     first_sync: Option<&Snapshot>,
 ) -> rusqlite::Result<bool> {
-    type Fields = DeckFields;
-    let base: Option<Fields> = tx
+    let fields = |r: &Row| -> rusqlite::Result<DeckFields> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    };
+    let base: Option<DeckFields> = tx
         .prepare_cached(
-            "SELECT name, format, description, banner_card_id, banner_position
+            "SELECT name, format, description, banner_card_id, banner_position, public
              FROM sync_decks WHERE id = ?1",
         )?
-        .query_row([&row.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+        .query_row([&row.id], fields)
         .optional()?;
     tx.prepare_cached(
         "INSERT OR REPLACE INTO sync_decks
-             (id, name, format, description, deleted, banner_card_id, banner_position)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (id, name, format, description, deleted, banner_card_id, banner_position, public)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?
     .execute(params![
         row.id,
@@ -962,30 +992,28 @@ fn merge_deck(
         row.description,
         row.deleted,
         row.banner_card_id,
-        row.banner_position
+        row.banner_position,
+        row.public
     ])?;
     if row.deleted {
         forget_deck_cards(tx, &row.id)?;
     }
 
-    let local: Option<(Fields, bool)> = tx
+    let local: Option<(DeckFields, bool)> = tx
         .prepare_cached(
-            "SELECT name, format, description, banner_card_id, banner_position,
+            "SELECT name, format, description, banner_card_id, banner_position, public,
                     deleted_at IS NULL
              FROM decks WHERE id = ?1",
         )?
-        .query_row([&row.id], |r| {
-            let fields = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-            Ok((fields, r.get(5)?))
-        })
+        .query_row([&row.id], |r| Ok((fields(r)?, r.get(6)?)))
         .optional()?;
-    let Some(((name, format, description, banner, position), live)) = local else {
+    let Some(((name, format, description, banner, position, public), live)) = local else {
         if !row.deleted {
             tx.prepare_cached(
                 "INSERT INTO decks
-                     (id, name, format, description, banner_card_id, banner_position,
+                     (id, name, format, description, banner_card_id, banner_position, public,
                       created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
                 row.id,
@@ -994,6 +1022,7 @@ fn merge_deck(
                 row.description,
                 row.banner_card_id,
                 row.banner_position,
+                row.public,
                 row.created_at,
                 row.updated_at
             ])?;
@@ -1018,12 +1047,12 @@ fn merge_deck(
     }
     // Per field: the server's value, unless it was edited here meanwhile.
     // Compared as sent, i.e. clipped.
-    let (base_name, base_format, base_description, base_banner, base_position) = base
+    let (base_name, base_format, base_description, base_banner, base_position, base_public) = base
         .unwrap_or_else(|| {
             // Known locally but not in the base: only after the base was reset.
             // The server's values win over what was here when the round began;
             // an edit since then stays.
-            let (name, format, description, banner, position) = first_sync
+            let (name, format, description, banner, position, public) = first_sync
                 .and_then(|s| s.decks.get(&row.id).cloned())
                 .unwrap_or_else(|| {
                     (
@@ -1032,6 +1061,7 @@ fn merge_deck(
                         description.clone(),
                         banner.clone(),
                         position,
+                        public,
                     )
                 });
             (
@@ -1040,6 +1070,7 @@ fn merge_deck(
                 clip(&description, MAX_DECK_DESCRIPTION),
                 banner,
                 position,
+                public,
             )
         });
     let pick = |local: &String, base: &String, remote: &String, max: usize| {
@@ -1062,6 +1093,11 @@ fn merge_deck(
     } else {
         (banner.clone(), position)
     };
+    let new_public = if public == base_public {
+        row.public
+    } else {
+        public
+    };
     let new_description = pick(
         &description,
         &base_description,
@@ -1073,12 +1109,13 @@ fn merge_deck(
         && new_description == description
         && new_banner == banner
         && new_position == position
+        && new_public == public
     {
         return Ok(false);
     }
     tx.prepare_cached(
         "UPDATE decks SET name = ?2, format = ?3, description = ?4, banner_card_id = ?5,
-                banner_position = ?6, updated_at = max(?7, updated_at)
+                banner_position = ?6, public = ?7, updated_at = max(?8, updated_at)
          WHERE id = ?1",
     )?
     .execute(params![
@@ -1088,6 +1125,7 @@ fn merge_deck(
         new_description,
         new_banner,
         new_position,
+        new_public,
         row.updated_at
     ])?;
     Ok(true)

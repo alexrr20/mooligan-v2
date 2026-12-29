@@ -21,6 +21,13 @@
 //! | `POST /v1/friends/{id}/collection` | [`FriendCollectionRequest`] | [`FriendCollectionPage`] |
 //! | `PUT /v1/blocks/{id}` | | 204 |
 //! | `DELETE /v1/blocks/{id}` | | 204 |
+//! | `POST /v1/decks/public` | [`PublicDecksRequest`] | [`PublicDecksPage`] |
+//! | `GET /v1/people/{id}/decks/{deck}` | | [`PublicDeck`]; counts as a view |
+//! | `PUT /v1/people/{id}/decks/{deck}/like` | | [`DeckStats`] |
+//! | `DELETE /v1/people/{id}/decks/{deck}/like` | | [`DeckStats`] |
+//! | `GET /v1/people/{id}/decks/{deck}/comments` | | [`CommentsPage`]; `?before=` for older ones |
+//! | `POST /v1/people/{id}/decks/{deck}/comments` | [`NewComment`] | [`Comment`] |
+//! | `DELETE /v1/people/{id}/decks/{deck}/comments/{comment}` | | 204 |
 //!
 //! Every `/v1` request carries [`VERSION_HEADER`]. All but the two `auth`
 //! requests that sign in need `Authorization: Bearer <token>`. Failures are
@@ -81,8 +88,34 @@
 //!   anything new. The epoch is the friend's; a stale one, or a cursor past
 //!   the friend's last version, is refused with [`ErrorCode::Resync`] (the
 //!   friend's epoch isn't changed). Reading from cursor 0 returns the whole
-//!   collection: a client replaces its copy with it. Decks are never shared.
+//!   collection: a client replaces its copy with it.
 //! - Deleting an account removes its friendships, requests and blocks.
+//!
+//! # Public decks
+//!
+//! Decks are private until their owner makes them public, a field of the deck
+//! that syncs like its name. A public deck is there for everyone with an
+//! account, friend or not, to read, like and comment on, but only the owner
+//! changes it. `{id}` in the paths above is the owner's account id: deck ids
+//! are unique within an account only.
+//!
+//! - A deck that's private, deleted, or whose owner has no username isn't
+//!   there for anyone else, and neither is one with a block between its owner
+//!   and the reader, whichever of them blocks. All of these are
+//!   [`ErrorCode::NotFound`], whatever the reason.
+//! - **Views** are counted when someone reads the deck: once a day for each
+//!   person, and never for the owner. Who looked isn't kept.
+//! - **Likes** are one for each person, not on their own decks. Liking twice
+//!   or taking back a like that isn't there changes nothing. Only the number
+//!   is told, to the owner too.
+//! - **Comments** need a username, and carry it. Their id is made up by the
+//!   client, so that sending one again after a lost answer doesn't post it
+//!   twice. The author and the deck's owner can delete one; deleting one
+//!   that's gone answers 204. Comments of people the owner blocks are
+//!   shown to nobody, and those of people the reader blocks not to them.
+//! - Making a deck private keeps its views, likes and comments for when it's
+//!   public again. Deleting the deck deletes them. Deleting an account also
+//!   deletes the likes and comments it left on others' decks.
 
 pub mod validate;
 
@@ -94,7 +127,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// - 3: a deck slot has a finish, which is part of what identifies it.
 /// - 4: decks have banners. As with groups, ignoring them would lose them.
 /// - 5: likewise for what part of a banner shows.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// - 6: likewise for whether a deck is public.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Request header with the client's [`PROTOCOL_VERSION`].
 pub const VERSION_HEADER: &str = "x-mooligan-protocol";
 
@@ -159,6 +193,14 @@ pub const MAX_FRIENDS: i64 = 1_000;
 pub const MAX_OUTGOING_REQUESTS: i64 = 200;
 /// People one account blocks.
 pub const MAX_BLOCKS: i64 = 10_000;
+/// Characters in a comment.
+pub const MAX_COMMENT: usize = 2_000;
+/// Characters in [`PublicDecksRequest::search`].
+pub const MAX_DECK_SEARCH: usize = 100;
+/// Most decks in one [`PublicDecksPage`].
+pub const PUBLIC_DECKS_PER_PAGE: usize = 60;
+/// Most comments in one [`CommentsPage`].
+pub const COMMENTS_PER_PAGE: usize = 50;
 
 /// `deck_cards.board` keys.
 pub const BOARDS: &[&str] = &["commander", "companion", "main", "side", "maybe"];
@@ -250,7 +292,7 @@ pub enum ErrorCode {
     UsernameTaken,
     /// Not a username: see [`validate::normalize_username`].
     InvalidUsername,
-    /// Pick a username before sending friend requests.
+    /// Pick a username before sending friend requests or commenting.
     UsernameRequired,
     /// You block the person you sent a request to; unblock them first.
     Blocked,
@@ -303,7 +345,7 @@ pub struct SyncRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
-    /// Random UUID; the same on every retry.
+    /// A new UUID; the same on every retry.
     pub id: String,
     pub changes: Changes,
 }
@@ -367,6 +409,9 @@ pub struct DeckChange {
         deserialize_with = "present"
     )]
     pub banner_position: Option<Option<i64>>,
+    /// Whether others can see it. A new deck is private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<bool>,
     #[serde(default)]
     pub deleted: bool,
     /// Unix ms, by the client's clock. Only used for a new deck.
@@ -472,6 +517,9 @@ pub struct DeckRow {
     pub description: String,
     pub banner_card_id: Option<String>,
     pub banner_position: Option<i64>,
+    /// Whether others can see it.
+    #[serde(default)]
+    pub public: bool,
     pub deleted: bool,
     /// Unix ms.
     pub created_at: i64,
@@ -595,6 +643,9 @@ pub struct Social {
     /// Requests this account sent, waiting for theirs.
     pub outgoing: Vec<FriendRequest>,
     pub blocked: Vec<BlockedPerson>,
+    /// How this account's public decks are doing.
+    #[serde(default)]
+    pub decks: Vec<OwnDeckStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +740,117 @@ pub struct FriendCollectionPage {
 }
 
 // ---------------------------------------------------------------------------
+// Public decks
+
+/// What everyone sees of someone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    /// Their account id.
+    pub id: String,
+    pub username: String,
+}
+
+/// What people did with a deck.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeckStats {
+    pub views: u64,
+    pub likes: u64,
+    pub comments: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnDeckStats {
+    pub deck_id: String,
+    pub stats: DeckStats,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicDeckSort {
+    /// Most recently made public first.
+    #[default]
+    Newest,
+    Likes,
+    Views,
+}
+
+/// Which public decks to list. The account's own are among them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublicDecksRequest {
+    pub sort: PublicDeckSort,
+    /// Only those of friends.
+    pub friends: bool,
+    /// Only those with this in their name, or in their owner's username. At
+    /// most [`MAX_DECK_SEARCH`] characters.
+    pub search: String,
+    /// How many to skip: those listed already.
+    pub offset: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicDecksPage {
+    pub decks: Vec<PublicDeckSummary>,
+    /// There are decks after these.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicDeckSummary {
+    pub owner: Person,
+    pub id: String,
+    pub name: String,
+    pub format: Option<String>,
+    /// The printing to show it with: its banner, or else a commander, or else
+    /// one of its cards. `None` if it's empty.
+    pub cover_card_id: Option<String>,
+    /// Copies in the deck, commanders included, sideboard and maybeboard not.
+    pub cards: u64,
+    /// Unix ms: when it was first made public.
+    pub published_at: i64,
+    pub stats: DeckStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicDeck {
+    pub owner: Person,
+    pub deck: DeckRow,
+    /// Without empty slots.
+    pub cards: Vec<DeckCardRow>,
+    pub stats: DeckStats,
+    /// Whether the reader likes it.
+    pub liked: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentsPage {
+    /// Newest first.
+    pub comments: Vec<Comment>,
+    /// What to ask for the comments before these with; `None` if there are
+    /// none.
+    pub before: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub author: Person,
+    /// Plain text, with line breaks.
+    pub text: String,
+    /// Unix ms, by the server's clock.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewComment {
+    /// A new UUID; the same on every retry.
+    pub id: String,
+    /// Tidied by the server ([`validate::comment_text`]).
+    pub text: String,
+}
+
+// ---------------------------------------------------------------------------
 // Export
 
 /// What `GET /v1/export` returns: the account, its devices, and its decks,
@@ -707,10 +869,35 @@ pub struct Export {
     pub groups: Vec<GroupRow>,
     #[serde(default)]
     pub group_cards: Vec<GroupCardRow>,
-    /// Profile, friends, requests and blocks. Friends' `collection` is
-    /// always `None` here.
+    /// Profile, friends, requests, blocks, and how the public decks are
+    /// doing. Friends' `collection` is always `None` here.
     #[serde(default)]
     pub social: Social,
+    /// What the account wrote on decks, its own included, newest first.
+    #[serde(default)]
+    pub comments: Vec<WrittenComment>,
+    /// Decks the account likes, newest first.
+    #[serde(default)]
+    pub likes: Vec<GivenLike>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenComment {
+    /// The account id of the deck's owner.
+    pub owner_id: String,
+    pub deck_id: String,
+    pub text: String,
+    /// Unix ms.
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenLike {
+    /// The account id of the deck's owner.
+    pub owner_id: String,
+    pub deck_id: String,
+    /// Unix ms.
+    pub created_at: i64,
 }
 
 #[cfg(test)]
@@ -732,6 +919,7 @@ mod tests {
             description: None,
             banner_card_id: Some(None),
             banner_position: Some(None),
+            public: None,
             deleted: false,
             created_at: 0,
         };

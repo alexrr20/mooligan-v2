@@ -1,20 +1,27 @@
 //! `mooligan deck …`
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
+use mooligan_core::buildable::{self, Archidekt, Match, Pool, Search, Store};
+use mooligan_core::combos::{self, Combo, Lack};
+use mooligan_core::deck_sites::Having;
 use mooligan_core::decklist::{self, Style};
 use mooligan_core::decks::shopping::{self, Cart};
 use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot};
+use mooligan_core::friends;
 use mooligan_core::legality::{self, Issue};
 use mooligan_core::model::{Board, Finish, Marketplace, format};
+use mooligan_core::sync::{Error, TokenStore, account};
 use rusqlite::Connection;
 
+use crate::account::{connect, explain, sync, time};
 use crate::common::{
     color_letters, date, parse_count, print_report, read_list, resolve_card, write_output,
 };
+use crate::group::find_group;
 
 #[derive(Subcommand)]
 pub enum DeckCommand {
@@ -101,10 +108,48 @@ pub enum DeckCommand {
         #[arg(long)]
         basics: bool,
     },
+    /// Find Commander decks you own most of the cards of.
+    ///
+    /// Looks on Archidekt for popular decks with some of your cards, and
+    /// compares the most promising ones, and those found before, with your
+    /// collection. Each time goes by other cards, and once your collection has
+    /// changed a lot, it starts over. `deck import` takes the links.
+    Find {
+        /// Build from this group of your cards (id, unambiguous id prefix, or
+        /// name), rather than the whole collection.
+        #[arg(long)]
+        group: Option<String>,
+        /// Only decks led by this card.
+        #[arg(long)]
+        commander: Option<String>,
+        /// Only decks you have at least this percentage of.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=100))]
+        min: u32,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Whose prices.
+        #[arg(long, value_enum, default_value_t = MarketArg::Tcgplayer)]
+        market: MarketArg,
+        /// Don't look for more: only compare the decks found before.
+        #[arg(long)]
+        offline: bool,
+    },
     /// List the tokens, emblems and other extras a deck's cards make or use.
     Tokens {
         /// Deck id, unambiguous id prefix, or name.
         deck: String,
+    },
+    /// List the combos in a deck, and the cards that would add more. Get them
+    /// with `mooligan combos` first.
+    Combos {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+        /// How to do them, too.
+        #[arg(long)]
+        steps: bool,
+        /// Show this many cards that would add combos.
+        #[arg(long, default_value_t = 10)]
+        near: usize,
     },
     /// Check a deck's legality (exit code 1 when it isn't legal).
     Check {
@@ -126,6 +171,17 @@ pub enum DeckCommand {
         deck: String,
         /// Format key (standard, modern, commander, …) or `none`.
         format: String,
+    },
+    /// Let everyone with an account see a deck, like it and comment on it.
+    Publish {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+    },
+    /// Make a public deck private again. Its views, likes and comments are
+    /// kept, for if it's published again.
+    Unpublish {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
     },
     /// Delete a deck.
     Delete {
@@ -189,7 +245,19 @@ impl From<BoardArg> for Board {
     }
 }
 
-pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
+/// `store`: the file for decks from Archidekt.
+/// Where the databases with what other sites know are.
+pub struct Stores {
+    pub archidekt: PathBuf,
+    pub combos: PathBuf,
+}
+
+pub fn run(
+    conn: &Connection,
+    stores: &Stores,
+    tokens: &TokenStore,
+    cmd: &DeckCommand,
+) -> Result<ExitCode> {
     match cmd {
         DeckCommand::List => list(conn)?,
         DeckCommand::New { name, format } => {
@@ -272,7 +340,45 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
             market,
             basics,
         } => missing(conn, &find_deck(conn, deck)?, (*market).into(), *basics)?,
-        DeckCommand::Tokens { deck } => tokens(conn, &find_deck(conn, deck)?)?,
+        DeckCommand::Find {
+            group,
+            commander,
+            min,
+            limit,
+            market,
+            offline,
+        } => {
+            let group = (group.as_deref())
+                .map(|g| find_group(conn, g))
+                .transpose()?;
+            let pool = Pool::load(conn, group.as_ref().map(|g| g.id.as_str()))?;
+            let commander = (commander.as_deref())
+                .map(|c| resolve_card(conn, c))
+                .transpose()?
+                .map(|c| c.name);
+            if !offline {
+                find_more(conn, &stores.archidekt, pool.clone(), commander.as_deref())?;
+            }
+            let decks = Store::open(&stores.archidekt)?;
+            let mut found = buildable::matches(conn, &decks, &pool, (*market).into())?;
+            if found.outdated {
+                eprintln!(
+                    "your cards have changed a lot since the last search, and what it found was \
+                     for others; search again"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            found.decks.retain(|d| {
+                let led = |c: &String| d.commanders.contains(c);
+                d.percent() >= *min && commander.as_ref().is_none_or(led)
+            });
+            list_found(&found.decks, *limit, (*market).into());
+        }
+        DeckCommand::Tokens { deck } => list_tokens(conn, &find_deck(conn, deck)?)?,
+        DeckCommand::Combos { deck, steps, near } => {
+            let list = load(conn, &find_deck(conn, deck)?)?;
+            list_combos(conn, &stores.combos, &list, *steps, *near)?;
+        }
         DeckCommand::Check { deck, format } => {
             let deck = find_deck(conn, deck)?;
             let Some(format) = format.as_deref().or(deck.format.as_deref()) else {
@@ -304,6 +410,28 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
             let deck = decks::update_deck(conn, &deck.id, &update)?;
             println!("{}", describe(&deck));
         }
+        DeckCommand::Publish { deck } => {
+            signed_in(conn)?;
+            let deck = find_deck(conn, deck)?;
+            // The server shows nobody a deck by someone without a name.
+            let profile = connect(conn, tokens)?.social()?.profile;
+            if profile.username.is_none() {
+                bail!(
+                    "pick a username first, to publish decks under: `mooligan friends username NAME`"
+                );
+            }
+            set_public(conn, tokens, &deck, true)?;
+            println!(
+                "everyone with an account can see {} now, primer included",
+                describe(&deck)
+            );
+        }
+        DeckCommand::Unpublish { deck } => {
+            signed_in(conn)?;
+            let deck = find_deck(conn, deck)?;
+            set_public(conn, tokens, &deck, false)?;
+            println!("only you can see {} now", describe(&deck));
+        }
         DeckCommand::Delete { deck } => {
             let deck = find_deck(conn, deck)?;
             decks::delete_deck(conn, &deck.id)?;
@@ -311,6 +439,30 @@ pub fn run(conn: &Connection, cmd: &DeckCommand) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Whether a deck is public only means something with an account.
+fn signed_in(conn: &Connection) -> Result<()> {
+    match account::current(conn)? {
+        Some(_) => Ok(()),
+        None => Err(explain(Error::SignedOut)),
+    }
+}
+
+/// Make a deck public or private, and tell the server right away.
+fn set_public(conn: &Connection, tokens: &TokenStore, deck: &Deck, public: bool) -> Result<()> {
+    let update = DeckUpdate {
+        public: Some(public),
+        ..Default::default()
+    };
+    decks::update_deck(conn, &deck.id, &update)?;
+    sync(conn, tokens).with_context(|| {
+        let now = if public { "private" } else { "public" };
+        format!(
+            "the server hasn't heard yet, so {} is still {now} there; `mooligan sync` tries again",
+            deck.name
+        )
+    })
 }
 
 /// "Mono-Red Aggro [Modern]".
@@ -383,13 +535,14 @@ fn list(conn: &Connection) -> Result<()> {
     }
     let ids: Vec<&str> = all.iter().map(|d| d.deck.id.as_str()).collect();
     let n = prefix_len(&ids);
+    let signed_in = account::current(conn)?.is_some();
     println!(
         "{:<n$}  {:<32} {:<16} {:>4} {:>4}  {:<6} UPDATED",
         "ID", "NAME", "FORMAT", "MAIN", "SIDE", "COLORS"
     );
     for d in &all {
         println!(
-            "{:<n$}  {:<32} {:<16} {:>4} {:>4}  {:<6} {}",
+            "{:<n$}  {:<32} {:<16} {:>4} {:>4}  {:<6} {}{}",
             &d.deck.id[..n.min(d.deck.id.len())],
             d.deck.name,
             d.deck.format.as_deref().map(format_name).unwrap_or("-"),
@@ -397,15 +550,49 @@ fn list(conn: &Connection) -> Result<()> {
             d.sideboard_count,
             color_letters(d.color_identity),
             date(d.deck.updated_at),
+            if signed_in && d.deck.public {
+                "  public"
+            } else {
+                ""
+            },
         );
     }
     Ok(())
+}
+
+/// Who can see a deck, and what they made of it. `None` while signed out.
+fn visibility(conn: &Connection, deck: &Deck) -> Result<Option<String>> {
+    if account::current(conn)?.is_none() {
+        return Ok(None);
+    }
+    if !deck.public {
+        return Ok(Some("private".into()));
+    }
+    let snapshot = friends::snapshot(conn)?;
+    let stats = (snapshot.as_ref()).and_then(|s| Some((s.decks.get(&deck.id)?, s.refreshed_at)));
+    let Some((stats, at)) = stats else {
+        return Ok(Some("public".into()));
+    };
+    let some = |n: u64, what: &str| match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    };
+    Ok(Some(format!(
+        "public: {}, {}, {} (as of {})",
+        some(stats.views, "view"),
+        some(stats.likes, "like"),
+        some(stats.comments, "comment"),
+        time(at)
+    )))
 }
 
 fn show(conn: &Connection, deck: &Deck) -> Result<()> {
     let list = load(conn, deck)?;
     println!("{}", describe(deck));
     println!("id {}", deck.id);
+    if let Some(visibility) = visibility(conn, deck)? {
+        println!("{visibility}");
+    }
     if !deck.description.is_empty() {
         println!("{}", deck.description);
     }
@@ -491,7 +678,91 @@ fn missing(conn: &Connection, deck: &Deck, market: Marketplace, basics: bool) ->
     Ok(())
 }
 
-fn tokens(conn: &Connection, deck: &Deck) -> Result<()> {
+/// Look for decks on Archidekt, saying how it goes on stderr.
+fn find_more(conn: &Connection, store: &Path, pool: Pool, commander: Option<&str>) -> Result<()> {
+    let decks = Store::open(store)?;
+    let mut search = match commander {
+        Some(commander) => Search::led_by(Archidekt, decks, conn, pool, commander)?,
+        None => {
+            if pool.is_empty() {
+                bail!("there are no cards to build with; see `mooligan collection import`");
+            }
+            Search::new(Archidekt, decks, conn, pool)?
+        }
+    };
+    let mut nth = 0;
+    loop {
+        match search.step(conn) {
+            Ok(more) => {
+                let at = search.progress();
+                if at.nth > nth {
+                    nth = at.nth;
+                    match &at.having {
+                        Some(Having::Commander(name)) => eprintln!("decks led by {name}…"),
+                        Some(Having::Card(name)) => {
+                            eprintln!("decks with {name} ({nth} of {})…", at.all);
+                        }
+                        None => {}
+                    }
+                    if nth == at.all && at.to_read > 0 {
+                        eprintln!("{} decks to read…", at.to_read);
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            // There may be enough from before.
+            Err(buildable::Error::Db(e)) => return Err(e.into()),
+            Err(e) => {
+                eprintln!("{e}");
+                break;
+            }
+        }
+    }
+    eprintln!("{} more decks found", search.progress().found);
+    Ok(())
+}
+
+fn list_found(decks: &[Match], limit: usize, market: Marketplace) {
+    if decks.is_empty() {
+        eprintln!("none of the decks found so far match");
+        return;
+    }
+    let currency = market.currency().as_str().to_uppercase();
+    let some = |n: i64, what: &str| match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    };
+    for d in decks.iter().take(limit) {
+        let rest = match d.to_buy() {
+            0 => "nothing to buy".into(),
+            n if n == d.unpriced => format!("{n} to buy"),
+            n => format!("{n} to buy, about {:.2} {currency}", d.cost),
+        };
+        let elsewhere = match d.elsewhere {
+            0 => String::new(),
+            n => format!(", {n} elsewhere in your collection"),
+        };
+        println!(
+            "{:>3}%  {} — {}, by {}\n      {} of {} cards; {rest}{elsewhere}\n      \
+             {}, {}, {}\n      {}",
+            d.percent(),
+            d.name.split_whitespace().collect::<Vec<_>>().join(" "),
+            d.led_by(),
+            d.owner,
+            d.have,
+            d.needed,
+            some(d.views, "view"),
+            some(d.likes, "like"),
+            some(d.comments, "comment"),
+            d.url()
+        );
+    }
+    eprintln!("basic lands aren't counted");
+}
+
+fn list_tokens(conn: &Connection, deck: &Deck) -> Result<()> {
     let Some(tokens) = decks::tokens::tokens(conn, &deck.id)? else {
         bail!("the catalog has no tokens yet; run `mooligan import` again");
     };
@@ -508,6 +779,70 @@ fn tokens(conn: &Connection, deck: &Deck) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn list_combos(
+    conn: &Connection,
+    store: &Path,
+    list: &DeckList,
+    steps: bool,
+    near: usize,
+) -> Result<()> {
+    let store = combos::Store::open(store)?;
+    let Some(info) = store.info()? else {
+        bail!("there are no combos yet; run `mooligan combos` to get them");
+    };
+    let found = combos::find(conn, &store, list)?;
+    match found.included.len() {
+        0 => println!("No combos in {}.", list.deck.name),
+        1 => println!("1 combo in {}:", list.deck.name),
+        n => println!("{n} combos in {}:", list.deck.name),
+    }
+    for combo in &found.included {
+        println!("\n{}\n  {}", with(combo), combo.results.join(", "));
+        if !combo.check.is_empty() {
+            println!("  check that you have: {}", combo.check.join(", "));
+        }
+        if steps {
+            if !combo.mana.is_empty() {
+                println!("  mana: {}", combo.mana);
+            }
+            for line in &combo.prerequisites {
+                println!("  - {line}");
+            }
+            for (i, line) in combo.steps.iter().enumerate() {
+                println!("  {}. {line}", i + 1);
+            }
+        }
+        println!("  {}", combo.url());
+    }
+    if near > 0 && !found.near.is_empty() {
+        println!("\nOne card away:");
+    }
+    for near in found.near.iter().take(near) {
+        let owned = match near.lack {
+            Lack::Card { owned: 1.., .. } => ", in your collection",
+            _ => "",
+        };
+        let combos = if near.total == 1 { "combo" } else { "combos" };
+        println!("\n{} ({} {combos}{owned})", near.lack.name(), near.total);
+        for combo in &near.combos {
+            println!("  with {}: {}", with(combo), combo.results.join(", "));
+        }
+    }
+    eprintln!(
+        "from Commander Spellbook, {}, as of {}",
+        combos::SITE_URL,
+        info.made.as_deref().unwrap_or("an unknown date")
+    );
+    Ok(())
+}
+
+/// What a combo is made of, but for what the deck lacks.
+fn with(combo: &Combo) -> String {
+    let cards = combo.cards.iter().map(|c| c.name.clone());
+    let kinds = combo.kinds.iter().map(|kind| format!("[{kind}]"));
+    cards.chain(kinds).collect::<Vec<_>>().join(" + ")
 }
 
 fn check(conn: &Connection, list: &DeckList, format: &str) -> Result<Vec<Issue>> {

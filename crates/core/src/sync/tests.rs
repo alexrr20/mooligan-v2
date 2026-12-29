@@ -197,6 +197,87 @@ fn an_edit_during_a_round_keeps_its_banners_position() {
     );
 }
 
+fn set_public(conn: &Connection, deck: &str, public: bool) {
+    let update = DeckUpdate {
+        public: Some(public),
+        ..Default::default()
+    };
+    decks::update_deck(conn, deck, &update).unwrap();
+}
+
+fn is_public(conn: &Connection, deck: &str) -> bool {
+    decks::deck(conn, deck).unwrap().unwrap().deck.public
+}
+
+#[test]
+fn whether_a_deck_is_public_syncs_like_its_name() {
+    let server = MemoryServer::default();
+    let (a, b) = (signed_in(), signed_in());
+    let deck = decks::create_deck(&a, "Burn", None).unwrap().id;
+    sync(&a, &server).unwrap();
+    sync(&b, &server).unwrap();
+    assert!(!is_public(&b, &deck));
+
+    set_public(&a, &deck, true);
+    let round = engine::begin(&a, &me(&a)).unwrap();
+    let change = &round.batch.as_ref().unwrap().changes.decks[0];
+    assert_eq!((change.public, change.name.as_deref()), (Some(true), None));
+    sync(&a, &server).unwrap();
+    // A rename elsewhere meanwhile doesn't undo it.
+    let update = DeckUpdate {
+        name: Some("Red".into()),
+        ..Default::default()
+    };
+    decks::update_deck(&b, &deck, &update).unwrap();
+    for conn in [&b, &a] {
+        sync(conn, &server).unwrap();
+        assert!(is_public(conn, &deck));
+        assert_eq!(decks::deck(conn, &deck).unwrap().unwrap().deck.name, "Red");
+    }
+
+    set_public(&b, &deck, false);
+    sync(&b, &server).unwrap();
+    sync(&a, &server).unwrap();
+    assert!(!is_public(&a, &deck));
+}
+
+#[test]
+fn a_public_deck_is_private_in_another_account() {
+    let device = signed_in();
+    let deck = decks::create_deck(&device, "Burn", None).unwrap().id;
+    set_public(&device, &deck, true);
+    let first = MemoryServer::default();
+    sync(&device, &first).unwrap();
+
+    // Signing out and back in changes nothing.
+    account::unlink(&device).unwrap();
+    link_device(&device, &account("a", 0));
+    assert!(is_public(&device, &deck));
+
+    account::unlink(&device).unwrap();
+    link_device(&device, &account("b", 0));
+    assert!(!is_public(&device, &deck));
+    let round = engine::begin(&device, &me(&device)).unwrap();
+    let second = MemoryServer::default();
+    assert!(round.batch.is_none(), "the first round only asks");
+    sync(&device, &second).unwrap();
+    let other = device_of("b");
+    sync(&other, &second).unwrap();
+    assert!(!is_public(&other, &deck));
+
+    // Back in the first account, where it still is public.
+    account::unlink(&device).unwrap();
+    link_device(&device, &account("a", 0));
+    sync(&device, &first).unwrap();
+    assert!(is_public(&device, &deck));
+}
+
+fn device_of(id: &str) -> Connection {
+    let conn = device();
+    link_device(&conn, &account(id, 0));
+    conn
+}
+
 #[test]
 fn groups_follow_the_account_and_its_collection() {
     let server = MemoryServer::default();

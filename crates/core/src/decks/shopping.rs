@@ -85,7 +85,11 @@ pub fn missing(
     Ok(cards)
 }
 
-fn listed_name(conn: &Connection, card_id: &str, name: &str) -> rusqlite::Result<String> {
+pub(crate) fn listed_name(
+    conn: &Connection,
+    card_id: &str,
+    name: &str,
+) -> rusqlite::Result<String> {
     let layout: Option<String> = conn
         .prepare_cached("SELECT layout FROM cards WHERE id = ?1")?
         .query_row([card_id], |r| r.get(0))

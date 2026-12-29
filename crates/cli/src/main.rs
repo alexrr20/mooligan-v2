@@ -10,8 +10,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use mooligan_core::buildable::Store;
 use mooligan_core::sync::TokenStore;
-use mooligan_core::{catalog, db, prices, search};
+use mooligan_core::{catalog, combos, db, prices, search};
 use rusqlite::Connection;
 
 /// Mooligan dev CLI.
@@ -58,6 +59,13 @@ enum Command {
         /// Local MTGJSON `cardIdentifiers.csv(.gz)` instead of downloading.
         #[arg(long, requires = "file")]
         ids: Option<PathBuf>,
+    },
+    /// Download Commander Spellbook's combos (~36 MB, unless there's nothing
+    /// new), for `mooligan deck combos`.
+    Combos {
+        /// Local `variants.json(.gz)` instead of downloading.
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Search the local catalog, e.g. `mooligan search 't:creature c:g cmc<=3'`.
     Search {
@@ -157,6 +165,10 @@ fn run() -> Result<ExitCode> {
                 stats.skipped
             );
         }
+        Command::Combos { ref file } => {
+            let path = user_path(&cli).with_file_name(combos::Store::FILE);
+            update_combos(&path, file.as_deref())?;
+        }
         Command::Search {
             ref query,
             limit,
@@ -191,7 +203,15 @@ fn run() -> Result<ExitCode> {
                 started.elapsed()
             );
         }
-        Command::Deck { ref command } => return deck::run(&open_user(&cli)?, command),
+        Command::Deck { ref command } => {
+            let user = user_path(&cli);
+            let stores = deck::Stores {
+                archidekt: user.with_file_name(Store::FILE),
+                combos: user.with_file_name(combos::Store::FILE),
+            };
+            let tokens = TokenStore::for_database(&user);
+            return deck::run(&open_user(&cli)?, &stores, &tokens, command);
+        }
         Command::Collection { ref command } => {
             collection::run(&open_user(&cli)?, command)?;
         }
@@ -252,6 +272,43 @@ fn open_user(cli: &Cli) -> Result<Connection> {
             cli.db.display()
         )
     })
+}
+
+fn update_combos(path: &Path, file: Option<&Path>) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    struct Local<'a>(&'a Path);
+    impl combos::Source for Local<'_> {
+        fn get(&self, _: Option<&str>) -> Result<Option<combos::Download>, combos::Error> {
+            combos::open_file(self.0).map(Some)
+        }
+    }
+    let mut store = combos::Store::open(path)?;
+    let started = std::time::Instant::now();
+    let progress = |read: u32| {
+        if read.is_multiple_of(20_000) {
+            eprintln!("{read} combos…");
+        }
+    };
+    let new = match file {
+        Some(file) => combos::update(&mut store, &Local(file), progress)?,
+        None => {
+            eprintln!("asking Commander Spellbook for its combos (~36 MB if there are new ones)…");
+            combos::update(&mut store, &combos::CommanderSpellbook, progress)?
+        }
+    };
+    if let Some(info) = store.info()? {
+        println!(
+            "{} combos from {}, as of {} ({}, {:.1?})",
+            info.combos,
+            combos::SITE_URL,
+            info.made.as_deref().unwrap_or("an unknown date"),
+            if new { "updated" } else { "nothing new" },
+            started.elapsed()
+        );
+    }
+    Ok(())
 }
 
 fn import_sets(conn: &mut Connection, file: &Path) -> Result<()> {
