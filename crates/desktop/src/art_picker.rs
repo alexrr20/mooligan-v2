@@ -109,9 +109,8 @@ pub fn open(
 ) {
     let title = purpose.title();
     let picker = cx.new(|cx| {
-        let query = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search for a card, e.g. serra angel or a:guay")
-        });
+        let query =
+            crate::query_box::state("Search for a card, e.g. serra angel or a:guay", window, cx);
         let images = ImageStore::global(cx);
         let subscriptions = vec![
             cx.subscribe(&query, ArtPicker::on_query_event),
@@ -369,7 +368,7 @@ impl Render for ArtPicker {
         });
         v_flex()
             .gap_3()
-            .child(ui::text_box(&self.query).cleanable(true))
+            .child(crate::query_box::query_box(&self.query))
             .child(hint)
             .child(
                 div()

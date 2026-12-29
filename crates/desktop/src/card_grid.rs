@@ -4,18 +4,21 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window, div, img, px,
-    uniform_list,
+    Anchor, AnyElement, App, Background, Context, Div, Edges, ElementId, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Rgba,
+    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    UniformListScrollHandle, Window, anchored, deferred, div, img, linear_color_stop,
+    linear_gradient, px, rgb, uniform_list,
 };
-use mooligan_core::model::CardSummary;
+use mooligan_core::model::{CardSummary, Finish};
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
+use crate::ui;
 
 /// Scryfall card images are 488×680.
 pub const CARD_ASPECT: f32 = 680. / 488.;
@@ -23,6 +26,19 @@ const MIN_CARD_WIDTH: f32 = 180.;
 const GAP: f32 = 12.;
 const PADDING: f32 = 16.;
 const LABEL_HEIGHT: f32 = 20.;
+
+/// Tiles with controls under the image are at least this wide, to fit them.
+const TILE_MIN_WIDTH: f32 = 164.;
+pub const TILE_GAP: f32 = 12.;
+/// The line of controls under a tile's image.
+pub const TILE_FOOTER: f32 = 28.;
+
+/// Width of the image shown next to a hovered card.
+const PREVIEW_WIDTH: f32 = 260.;
+/// Around the preview: to what it's beside, and to the window's edges.
+const PREVIEW_GAP: f32 = 12.;
+/// What a [`preview`] takes of the width.
+pub const PREVIEW_ROOM: f32 = PREVIEW_GAP + PREVIEW_WIDTH;
 
 pub enum GridEvent {
     Open(CardSummary),
@@ -182,6 +198,84 @@ pub fn face(
         // Placeholder text sits underneath; the image covers it once loaded.
         .child(placeholder(card, cx))
         .children(image)
+}
+
+/// Instead of a [`face`], for a card the catalog doesn't have.
+pub fn unknown(name: impl IntoElement, width: Pixels, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .w(width)
+        .h(width * CARD_ASPECT)
+        .p_3()
+        .rounded(width * 0.045)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .text_sm()
+        .child(name)
+}
+
+/// The image of a hovered card, over everything else and inside the window.
+/// Put it in what it's for, and say where its left edge goes.
+pub fn preview(
+    card: &CardSummary,
+    images: &Entity<ImageStore>,
+    decoded: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> Div {
+    let picture = face(card, px(PREVIEW_WIDTH), images, decoded, cx);
+    div().absolute().top_1_2().child(deferred(
+        anchored()
+            .anchor(Anchor::LeftCenter)
+            .snap_to_window_with_margin(Edges::all(px(PREVIEW_GAP)))
+            .child(
+                div()
+                    .id("card-preview")
+                    .flex_none()
+                    .pl(px(PREVIEW_GAP))
+                    .child(picture.flex_none().shadow_lg())
+                    .test_support(),
+            ),
+    ))
+}
+
+/// How many tiles fit side by side in `width`, and how wide they are.
+pub fn tiles(width: f32) -> (usize, Pixels) {
+    let width = width.max(TILE_MIN_WIDTH);
+    let columns = ui::columns(width, TILE_MIN_WIDTH, TILE_GAP);
+    (columns, px(ui::column_width(width, columns, TILE_GAP)))
+}
+
+/// The colors of a foil's shine, and the ink on it.
+pub fn finish_colors(finish: Finish) -> Option<(Background, Rgba)> {
+    let (from, to) = match finish {
+        Finish::Nonfoil => return None,
+        Finish::Foil => (rgb(0xa5e3f0), rgb(0xf0b8dc)),
+        Finish::Etched => (rgb(0xf0dda5), rgb(0xd3b98c)),
+    };
+    let shine = linear_gradient(110., linear_color_stop(from, 0.), linear_color_stop(to, 1.));
+    Some((shine, rgb(0x2b2435)))
+}
+
+/// Says that a card is foil or etched.
+pub fn finish_chip(finish: Finish) -> Option<Div> {
+    let (shine, ink) = finish_colors(finish)?;
+    let label = match finish {
+        Finish::Etched => "Etched",
+        _ => "Foil",
+    };
+    Some(chip().bg(shine).child(Label::new(label).text_color(ink)))
+}
+
+/// A small label on a card, without its colors and text.
+pub fn chip() -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .rounded(px(4.))
+        .text_size(px(10.))
+        .line_height(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
 }
 
 fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {

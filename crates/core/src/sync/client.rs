@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use mooligan_protocol::{
-    Account, CodeRequest, Device, ErrorBody, ErrorCode, Export, FriendCollectionPage,
-    FriendCollectionRequest, FriendRequestSent, MAX_DEVICE_NAME, NewFriendRequest,
-    PROTOCOL_VERSION, Profile, ProfileUpdate, RequestOutcome, Social, SyncRequest, SyncResponse,
-    VERSION_HEADER, VerifyRequest, VerifyResponse,
+    Account, CodeRequest, Comment, CommentsPage, DeckStats, Device, ErrorBody, ErrorCode, Export,
+    FriendCollectionPage, FriendCollectionRequest, FriendRequestSent, MAX_DEVICE_NAME, NewComment,
+    NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
+    PublicDecksRequest, RequestOutcome, Social, SyncRequest, SyncResponse, VERSION_HEADER,
+    VerifyRequest, VerifyResponse,
     validate::{clip, is_uuid},
 };
 use serde::Serialize;
@@ -69,7 +70,7 @@ fn describe(body: &ErrorBody) -> String {
             "usernames are {MIN_USERNAME} to {MAX_USERNAME} letters, digits or _, starting \
              with a letter"
         ),
-        ErrorCode::UsernameRequired => "pick a username before adding friends".into(),
+        ErrorCode::UsernameRequired => "pick a username first".into(),
         ErrorCode::Blocked => "you have blocked them; unblock them first".into(),
         // The server says which limit.
         ErrorCode::FriendLimit => body.message.clone(),
@@ -254,6 +255,64 @@ impl Client {
         json(self.post(&format!("/v1/friends/{}/collection", person(id)?), request)?)
     }
 
+    // -- Public decks (see the protocol's docs) -----------------------------
+
+    pub fn public_decks(&self, request: &PublicDecksRequest) -> Result<PublicDecksPage, ApiError> {
+        json(self.post("/v1/decks/public", request)?)
+    }
+
+    /// The deck `deck` of the account `owner`. Counts as a view.
+    pub fn public_deck(&self, owner: &str, deck: &str) -> Result<PublicDeck, ApiError> {
+        json(self.get(&deck_path(owner, deck)?)?)
+    }
+
+    /// Like a deck, or take the like back.
+    pub fn like_deck(&self, owner: &str, deck: &str, like: bool) -> Result<DeckStats, ApiError> {
+        let url = format!("{}{}/like", self.url, deck_path(owner, deck)?);
+        json(if like {
+            let request = self.agent.put(url);
+            self.headers(request).send_empty().map_err(offline)?
+        } else {
+            let request = self.agent.delete(url);
+            self.headers(request).call().map_err(offline)?
+        })
+    }
+
+    /// A deck's newest comments, or those before [`CommentsPage::before`].
+    pub fn deck_comments(
+        &self,
+        owner: &str,
+        deck: &str,
+        before: Option<i64>,
+    ) -> Result<CommentsPage, ApiError> {
+        let mut path = format!("{}/comments", deck_path(owner, deck)?);
+        if let Some(before) = before {
+            path.push_str(&format!("?before={before}"));
+        }
+        json(self.get(&path)?)
+    }
+
+    pub fn add_deck_comment(
+        &self,
+        owner: &str,
+        deck: &str,
+        comment: &NewComment,
+    ) -> Result<Comment, ApiError> {
+        json(self.post(&format!("{}/comments", deck_path(owner, deck)?), comment)?)
+    }
+
+    pub fn delete_deck_comment(
+        &self,
+        owner: &str,
+        deck: &str,
+        comment: &str,
+    ) -> Result<(), ApiError> {
+        if !is_uuid(comment) {
+            return Err(ApiError::BadResponse(format!("bad comment id {comment}")));
+        }
+        self.delete(&format!("{}/comments/{comment}", deck_path(owner, deck)?))
+    }
+
     fn delete(&self, path: &str) -> Result<(), ApiError> {
         let request = self.agent.delete(format!("{}{path}", self.url));
         check(self.headers(request).call().map_err(offline)?).map(drop)
@@ -298,6 +357,13 @@ fn person(id: &str) -> Result<&str, ApiError> {
     } else {
         Err(ApiError::BadResponse(format!("bad account id {id}")))
     }
+}
+
+fn deck_path(owner: &str, deck: &str) -> Result<String, ApiError> {
+    if !is_uuid(deck) {
+        return Err(ApiError::BadResponse(format!("bad deck id {deck}")));
+    }
+    Ok(format!("/v1/people/{}/decks/{deck}", person(owner)?))
 }
 
 fn offline(e: ureq::Error) -> ApiError {

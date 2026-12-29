@@ -1,0 +1,10 @@
+[project]
+name = "mooligan-scanner"
+version = "0.1.0"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "collectorvision @ git+https://github.com/HanClinto/CollectorVision.git@5b562f4ec62fed6938891c4f2209426ff5a07c0a",
+    "numpy",
+    "onnxruntime",
+    "opencv-python-headless",
+]

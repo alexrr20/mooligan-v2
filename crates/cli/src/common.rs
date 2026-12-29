@@ -118,6 +118,7 @@ pub fn read_list(from: &str) -> Result<SiteDeck> {
         name: None,
         format: None,
         text,
+        likes: 0,
     })
 }
 

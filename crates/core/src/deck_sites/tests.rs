@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::color;
 
 fn found(text: &str) -> (Site, String) {
     let link = find(text).expect("a link").expect("a deck");
@@ -93,7 +94,7 @@ fn archidekt() {
         archidekt_card("Gone", "[]", "").replace("null", "\"2020-01-01\""),
     ];
     let deck = read::archidekt(&format!(
-        r#"{{"name": "Goblins", "deckFormat": 3, "cards": [{}], "categories": [
+        r#"{{"name": "Goblins", "deckFormat": 3, "points": 13, "cards": [{}], "categories": [
             {{"name": "Card Draw", "includedInDeck": true}},
             {{"name": "Cuts", "includedInDeck": false}}]}}"#,
         cards.join(", ")
@@ -110,6 +111,7 @@ fn archidekt() {
                    Sideboard\n2 Duress (M10) 146 *E*\n\n\
                    Maybeboard\n2 Shock (M10) 146\n"
                 .into(),
+            likes: 13,
         }
     );
     let list = crate::decklist::parse(&deck.text);
@@ -161,4 +163,32 @@ fn real_decks() {
             .unwrap(),
     );
     assert!(matches!(gone, Err(Error::NotFound(_))));
+}
+
+#[test]
+fn archidekt_lists_public_decks() {
+    let json = r#"{"count": 1000, "next": null, "results": [
+        {"id": 5, "name": "Elves", "size": 100, "viewCount": 12, "comments": 2, "private": false,
+         "unlisted": false, "owner": {"id": 1, "username": "someone"},
+         "colors": {"W": 0, "U": 0, "B": 3, "R": 0, "G": 43},
+         "tags": [{"id": 1, "tag": 3, "name": "Elves"}, {"id": 2, "tag": 4, "name": "Big Mana"}]},
+        {"id": 6, "name": "Draft", "size": 100, "viewCount": 1, "private": false,
+         "unlisted": true, "owner": {"id": 1, "username": "someone"}},
+        {"id": 7, "name": "Empty", "size": null, "owner": {"username": "other"}}]}"#;
+    let found = read::archidekt_search(json).unwrap();
+    assert_eq!(
+        (found
+            .iter()
+            .map(|d| (d.id, d.owner.as_str(), d.views, d.size)))
+        .collect::<Vec<_>>(),
+        [(5, "someone", 12, 100), (7, "other", 0, 0)]
+    );
+    assert_eq!(found[0].comments, 2);
+    assert_eq!(found[0].colors, color::B | color::G);
+    assert_eq!(found[0].tags, ["Elves", "Big Mana"]);
+    assert_eq!((found[1].colors, found[1].tags.len()), (color::ALL, 0));
+    // What it says of a card it doesn't know.
+    let none = r#"{"count": -1, "next": null, "results": [], "message": "No card name"}"#;
+    assert_eq!(read::archidekt_search(none).unwrap(), []);
+    assert!(read::archidekt_search("error code: 1015").is_err());
 }

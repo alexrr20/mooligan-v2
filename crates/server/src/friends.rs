@@ -39,7 +39,7 @@ use crate::sync::{Rows, page, uuid};
 const LOCK_CLASS: i32 = 0x4652_4e44;
 
 /// Several reads that must agree, without waiting for a writer.
-const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+pub const READ_ONLY: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
 /// `GET /v1/social`.
 pub async fn social(app: &App, user_id: Uuid) -> ApiResult<Social> {
@@ -116,6 +116,8 @@ pub async fn read_social(
     .fetch_all(&mut *db)
     .await?;
 
+    let decks = crate::decks::own_stats(&mut *db, user_id).await?;
+
     let request = |(id, username, created_at): (Uuid, String, i64)| FriendRequest {
         id: id.to_string(),
         username,
@@ -147,6 +149,7 @@ pub async fn read_social(
                 created_at,
             })
             .collect(),
+        decks,
     }))
 }
 
@@ -547,13 +550,14 @@ fn lock_key(id: Uuid) -> i32 {
 
 /// Hold both users' rows `FOR KEY SHARE` until the transaction ends; false if
 /// one of the accounts is gone.
-async fn hold_accounts(db: &mut PgConnection, a: Uuid, b: Uuid) -> sqlx::Result<bool> {
+pub async fn hold_accounts(db: &mut PgConnection, a: Uuid, b: Uuid) -> sqlx::Result<bool> {
     let held: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
             .bind(vec![a, b])
             .fetch_all(db)
             .await?;
-    Ok(held.len() == 2)
+    // One if they are the same.
+    Ok(held.contains(&a) && held.contains(&b))
 }
 
 /// Make the user and `other` friends, dropping the requests between them.
@@ -651,7 +655,7 @@ fn signed_out() -> ApiError {
 }
 
 /// A foreign key noticing that the other account was deleted just now.
-fn gone(e: sqlx::Error) -> ApiError {
+pub fn gone(e: sqlx::Error) -> ApiError {
     if e.as_database_error()
         .is_some_and(|e| e.is_foreign_key_violation())
     {

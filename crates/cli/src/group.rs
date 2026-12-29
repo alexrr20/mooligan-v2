@@ -238,7 +238,7 @@ pub fn print_groups(all: &[GroupSummary]) {
     }
 }
 
-fn find_group(conn: &Connection, query: &str) -> Result<Group> {
+pub fn find_group(conn: &Connection, query: &str) -> Result<Group> {
     pick_group(&groups::list(conn)?, query, "mooligan group list")
 }
 

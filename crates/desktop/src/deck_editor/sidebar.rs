@@ -1,10 +1,11 @@
 //! Beside the deck: its mana curve, legality issues, and a search box to add
-//! cards.
+//! cards, or what's known of a deck that isn't the user's.
 
 use std::collections::HashMap;
 
 use gpui_kit::component::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -15,7 +16,7 @@ use mooligan_core::decks::arrange::TypeGroup;
 use mooligan_core::decks::{DeckCard, Slot};
 use mooligan_core::model::{Board, CardSummary};
 
-use super::{DeckEditor, MAX_RESULTS, Results, SIDEBAR_WIDTH};
+use super::{DeckEditor, MAX_RESULTS, Origin, Results, SIDEBAR_WIDTH};
 use crate::mana;
 use crate::preferences;
 use crate::ui;
@@ -139,42 +140,46 @@ impl DeckEditor {
             .gap_6()
             .children(curve)
             .child(self.render_legality(page, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_2()
-                    .child(ui::section_title("Add cards", cx))
-                    .child(
-                        ui::text_box(&self.search)
-                            .cleanable(true)
-                            .bordered(false)
-                            .bg(theme.muted),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("to"),
-                            )
-                            .child(board_picker),
-                    )
-                    .child(
-                        div()
-                            .id("add-results")
-                            // Its text lines up with the rest of the sidebar's,
-                            // and the rows' highlight sticks out.
-                            .mx(px(-8.))
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(results),
-                    ),
-            )
+            .when_some(self.preview.clone(), |sidebar, preview| {
+                sidebar.children(render_about(&preview.origin, cx))
+            })
+            .when(self.editable(), |sidebar| {
+                sidebar.child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_2()
+                        .child(ui::section_title("Add cards", cx))
+                        .child(
+                            crate::query_box::query_box(&self.search)
+                                .bordered(false)
+                                .bg(theme.muted),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("to"),
+                                )
+                                .child(board_picker),
+                        )
+                        .child(
+                            div()
+                                .id("add-results")
+                                // Its text lines up with the rest of the sidebar's,
+                                // and the rows' highlight sticks out.
+                                .mx(px(-8.))
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(results),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -343,4 +348,21 @@ fn mana_curve(cards: &[DeckCard], cx: &App) -> Option<AnyElement> {
         .child(h_flex().items_end().gap(px(6.)).children(bars))
         .test_support();
     Some(section.into_any_element())
+}
+
+/// What's known of a deck from a deck site.
+fn render_about(origin: &Origin, cx: &App) -> Option<AnyElement> {
+    let Origin::Site { name, about, .. } = origin else {
+        return None;
+    };
+    let muted = cx.theme().muted_foreground;
+    let about = v_flex()
+        .gap_2()
+        .child(ui::section_title(format!("On {name}"), cx))
+        .children(about.iter().enumerate().map(|(ix, line)| {
+            div()
+                .id(ElementId::NamedInteger("deck-about".into(), ix as u64))
+                .child(Label::new(line.clone()).text_sm().text_color(muted))
+        }));
+    Some(about.into_any_element())
 }

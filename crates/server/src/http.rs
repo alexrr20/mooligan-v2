@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{
-    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request, State,
+    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, RawQuery,
+    Request, State,
 };
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH};
 use axum::http::request::Parts;
@@ -17,9 +18,11 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Limited};
 use mooligan_protocol::{
-    Account, CodeRequest, Device, ErrorCode, Export, FriendCollectionPage, FriendCollectionRequest,
-    FriendRequestSent, MAX_BODY_BYTES, NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate,
-    Social, SyncRequest, SyncResponse, VERSION_HEADER, VerifyRequest, VerifyResponse,
+    Account, CodeRequest, Comment, CommentsPage, DeckStats, Device, ErrorCode, Export,
+    FriendCollectionPage, FriendCollectionRequest, FriendRequestSent, MAX_BODY_BYTES, NewComment,
+    NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
+    PublicDecksRequest, Social, SyncRequest, SyncResponse, VERSION_HEADER, VerifyRequest,
+    VerifyResponse,
 };
 use serde::de::DeserializeOwned;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -28,7 +31,7 @@ use uuid::Uuid;
 
 use crate::auth::{self, Session};
 use crate::error::{ApiError, ApiResult};
-use crate::{App, export, friends, sync};
+use crate::{App, decks, export, friends, sync};
 
 /// Plenty for an email address, a code and a device name. These requests come
 /// from anyone.
@@ -58,6 +61,20 @@ pub fn router(app: App) -> Router {
         .route("/v1/friends/{id}", delete(remove_friend))
         .route("/v1/friends/{id}/collection", post(friend_collection))
         .route("/v1/blocks/{id}", put(block).delete(unblock))
+        .route("/v1/decks/public", post(public_decks))
+        .route("/v1/people/{id}/decks/{deck}", get(public_deck))
+        .route(
+            "/v1/people/{id}/decks/{deck}/like",
+            put(like_deck).delete(unlike_deck),
+        )
+        .route(
+            "/v1/people/{id}/decks/{deck}/comments",
+            get(comments).post(comment),
+        )
+        .route(
+            "/v1/people/{id}/decks/{deck}/comments/{comment}",
+            delete(delete_comment),
+        )
         .route_layer(middleware::from_fn_with_state(app.clone(), require_session))
         .layer(middleware::from_fn(refuse_large::<MAX_BODY_BYTES>))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
@@ -247,6 +264,93 @@ async fn unblock(
 ) -> ApiResult<StatusCode> {
     friends::unblock(&app, session.user_id, person(&id)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_decks(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Body(request): Body<PublicDecksRequest>,
+) -> ApiResult<Json<PublicDecksPage>> {
+    let page = decks::list(&app, session.user_id, &request).await?;
+    Ok(Json(page))
+}
+
+async fn public_deck(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path((owner, deck)): Path<(String, String)>,
+) -> ApiResult<Json<PublicDeck>> {
+    let deck = decks::read(&app, session.user_id, deck_key(&owner, &deck)?).await?;
+    Ok(Json(deck))
+}
+
+async fn like_deck(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path((owner, deck)): Path<(String, String)>,
+) -> ApiResult<Json<DeckStats>> {
+    let stats = decks::like(&app, session.user_id, deck_key(&owner, &deck)?).await?;
+    Ok(Json(stats))
+}
+
+async fn unlike_deck(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path((owner, deck)): Path<(String, String)>,
+) -> ApiResult<Json<DeckStats>> {
+    let stats = decks::unlike(&app, session.user_id, deck_key(&owner, &deck)?).await?;
+    Ok(Json(stats))
+}
+
+async fn comments(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path((owner, deck)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Json<CommentsPage>> {
+    let before = match query.as_deref() {
+        None | Some("") => None,
+        Some(query) => Some(
+            (query.strip_prefix("before="))
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| ApiError::new(ErrorCode::Invalid, "bad query"))?,
+        ),
+    };
+    let key = deck_key(&owner, &deck)?;
+    let page = decks::comments(&app, session.user_id, key, before).await?;
+    Ok(Json(page))
+}
+
+async fn comment(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path((owner, deck)): Path<(String, String)>,
+    Body(comment): Body<NewComment>,
+) -> ApiResult<Json<Comment>> {
+    let key = deck_key(&owner, &deck)?;
+    let comment = decks::comment(&app, session.user_id, key, &comment).await?;
+    Ok(Json(comment))
+}
+
+async fn delete_comment(
+    State(app): State<App>,
+    Extension(session): Extension<Session>,
+    Path((owner, deck, comment)): Path<(String, String, String)>,
+) -> ApiResult<StatusCode> {
+    let key = deck_key(&owner, &deck)?;
+    // One that can't be any is as good as gone.
+    if let Ok(comment) = Uuid::try_parse(&comment) {
+        decks::delete_comment(&app, session.user_id, key, comment).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The deck in a path. One that can't be any is like one that's private.
+fn deck_key(owner: &str, deck: &str) -> ApiResult<decks::Key> {
+    match (Uuid::try_parse(owner), Uuid::try_parse(deck)) {
+        (Ok(owner), Ok(deck)) => Ok(decks::Key { owner, deck }),
+        _ => Err(decks::no_such_deck()),
+    }
 }
 
 /// The account id in a path. One that can't be any is like one nobody has.

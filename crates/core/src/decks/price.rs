@@ -63,7 +63,7 @@ pub fn price(
 /// The lowest price of a card, in any printing and finish. As in a search,
 /// other languages don't count, nor does what can't be played with: digital
 /// and oversized cards, and memorabilia like the World Championship decks.
-pub(super) fn cheapest(
+pub(crate) fn cheapest(
     conn: &Connection,
     oracle_id: &str,
     market: Marketplace,

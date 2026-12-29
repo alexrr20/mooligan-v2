@@ -15,8 +15,10 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, Pixels,
     ScrollDelta, SharedString, TestAppContext, VisualTestContext, Window, point, px, size,
 };
+use mooligan_core::buildable;
 use mooligan_core::collection::{self, ListOptions, Slot};
-use mooligan_core::deck_sites::{self, SiteDeck};
+use mooligan_core::combos;
+use mooligan_core::deck_sites::{self, Having, Listing, SiteDeck};
 use mooligan_core::decks::{self, DeckUpdate};
 use mooligan_core::friends;
 use mooligan_core::groups::{self, Kind};
@@ -27,19 +29,22 @@ use mooligan_core::sync::account::{self, CollectionChoice};
 use mooligan_core::sync::protocol::MAX_DECK_DESCRIPTION;
 use mooligan_core::sync::protocol::validate::normalize_username;
 use mooligan_core::sync::protocol::{
-    Account, BlockedPerson, CollectionRow, Device, ErrorBody, ErrorCode, Export, Friend,
-    FriendCollectionPage, FriendCollectionRequest, FriendRequest, GroupCardRow, GroupRow, Profile,
-    ProfileUpdate, RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse,
-    VerifyResponse, Visibility,
+    Account, BlockedPerson, CollectionRow, Comment, CommentsPage, DeckCardRow, DeckRow, DeckStats,
+    Device, ErrorBody, ErrorCode, Export, Friend, FriendCollectionPage, FriendCollectionRequest,
+    FriendRequest, GroupCardRow, GroupRow, NewComment, OwnDeckStats, Profile, ProfileUpdate,
+    PublicDeck, PublicDeckSort, PublicDeckSummary, PublicDecksPage, PublicDecksRequest,
+    RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse, VerifyResponse,
+    Visibility,
 };
 use mooligan_core::sync::testkit::{self, MemoryServer, card_id};
 use mooligan_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
 use rusqlite::Connection;
 
 use crate::app::{self, MooliganApp, Startup, Tab};
+use crate::buildable_view::DeckSource;
 use crate::card_detail::PANEL_WIDTH;
 use crate::catalog::Catalog;
-use crate::deck_editor::DeckEditor;
+use crate::deck_editor::{DeckEditor, EditorEvent};
 use crate::dialogs::FetchDeck;
 use crate::friends_view::FriendsView;
 use crate::image_cache;
@@ -102,7 +107,14 @@ struct World {
     incoming: Vec<String>,
     outgoing: Vec<String>,
     blocked: Vec<String>,
+    /// Public decks, this account's too, and what's written about them, newest
+    /// first.
+    decks: Vec<(PublicDeck, Vec<Comment>)>,
 }
+
+/// Public decks in a page of them, and comments: few, to need several.
+const DECKS_PAGE: usize = 3;
+const COMMENTS_PAGE: usize = 2;
 
 /// Someone else with an account.
 struct Person {
@@ -130,6 +142,14 @@ impl World {
         (self.people.iter_mut())
             .find(|p| p.username == username)
             .unwrap_or_else(|| panic!("nobody is called {username}"))
+    }
+
+    /// A public deck, if this account may see it.
+    fn deck(&mut self, owner: &str, id: &str) -> Result<&mut (PublicDeck, Vec<Comment>), ApiError> {
+        let blocked = self.blocked.iter().any(|b| b == owner);
+        (self.decks.iter_mut())
+            .find(|(d, _)| d.owner.id == owner && d.deck.id == id && !blocked)
+            .ok_or(refused(ErrorCode::NotFound))
     }
 
     fn is_friend(&self, id: &str) -> bool {
@@ -180,6 +200,13 @@ impl World {
             incoming: self.requests(&self.incoming),
             outgoing: self.requests(&self.outgoing),
             blocked,
+            decks: (self.decks.iter())
+                .filter(|(d, _)| d.owner.id == the_account().id)
+                .map(|(d, _)| OwnDeckStats {
+                    deck_id: d.deck.id.clone(),
+                    stats: d.stats,
+                })
+                .collect(),
         }
     }
 }
@@ -324,6 +351,72 @@ impl Fake {
     }
 }
 
+impl Fake {
+    /// They made the deck `name` (also its id) public, with `cards` in it (catalog
+    /// index, copies). Without a person called `username`, it's this account's.
+    fn publishes(&self, username: &str, name: &str, cards: &[(usize, i64)], stats: DeckStats) {
+        self.world(|w| {
+            let owner = (w.people.iter())
+                .find(|p| p.username == username)
+                .map_or(the_account().id, |p| p.id.clone());
+            let row = |&(i, quantity): &(usize, i64)| DeckCardRow {
+                deck_id: name.into(),
+                board: "main".into(),
+                card_id: card_id(i),
+                finish: "nonfoil".into(),
+                oracle_id: oracle_of(i),
+                quantity,
+                updated_at: 0,
+            };
+            let deck = PublicDeck {
+                owner: mooligan_core::sync::protocol::Person {
+                    id: owner,
+                    username: username.into(),
+                },
+                deck: DeckRow {
+                    id: name.into(),
+                    name: name.into(),
+                    format: Some("modern".into()),
+                    description: "Attack.".into(),
+                    banner_card_id: None,
+                    banner_position: None,
+                    public: true,
+                    deleted: false,
+                    created_at: 0,
+                    updated_at: 0,
+                },
+                cards: cards.iter().map(row).collect(),
+                stats,
+                liked: false,
+            };
+            w.decks.push((deck, Vec::new()));
+        });
+    }
+
+    /// `username` writes about the deck `name`.
+    fn comments(&self, username: &str, name: &str, text: &str) {
+        self.world(|w| {
+            let author = mooligan_core::sync::protocol::Person {
+                id: w.named(username).id.clone(),
+                username: username.into(),
+            };
+            let (deck, comments) = (w.decks.iter_mut())
+                .find(|(d, _)| d.deck.name == name)
+                .unwrap();
+            deck.stats.comments += 1;
+            comments.insert(
+                0,
+                Comment {
+                    id: format!("c-{text}"),
+                    author,
+                    text: text.into(),
+                    created_at: 0,
+                },
+            );
+        });
+    }
+}
+
 /// The rows with a version in `page`, in order.
 fn rows_in<T: Clone>(rows: &[(i64, T)], page: &std::ops::RangeInclusive<i64>) -> Vec<T> {
     let mut rows: Vec<_> = rows.iter().filter(|(v, _)| page.contains(v)).collect();
@@ -428,6 +521,8 @@ impl Server for Connected {
             groups: Vec::new(),
             group_cards: Vec::new(),
             social: Default::default(),
+            comments: Vec::new(),
+            likes: Vec::new(),
         })
     }
 
@@ -562,6 +657,123 @@ impl Server for Connected {
             groups: rows_in(&person.groups, &page),
             group_cards: rows_in(&person.group_cards, &page),
         })
+    }
+
+    fn public_decks(&self, request: &PublicDecksRequest) -> Result<PublicDecksPage, ApiError> {
+        let mut what = format!("decks {}", request.offset);
+        if request.friends {
+            what += " of friends";
+        }
+        if !request.search.is_empty() {
+            what += &format!(" like {}", request.search);
+        }
+        let state = self.fake.social_request(what)?;
+        let world = &state.world;
+        let mut decks: Vec<&PublicDeck> = (world.decks.iter().map(|(d, _)| d))
+            .filter(|d| !world.blocked.contains(&d.owner.id))
+            .filter(|d| !request.friends || world.is_friend(&d.owner.id))
+            .filter(|d| {
+                d.deck.name.contains(&request.search) || d.owner.username.contains(&request.search)
+            })
+            .collect();
+        match request.sort {
+            PublicDeckSort::Newest => decks.reverse(),
+            PublicDeckSort::Likes => decks.sort_by_key(|d| std::cmp::Reverse(d.stats.likes)),
+            PublicDeckSort::Views => decks.sort_by_key(|d| std::cmp::Reverse(d.stats.views)),
+        }
+        let rest = decks.split_off(decks.len().min(request.offset as usize));
+        Ok(PublicDecksPage {
+            more: rest.len() > DECKS_PAGE,
+            decks: (rest.into_iter().take(DECKS_PAGE))
+                .map(|d| PublicDeckSummary {
+                    owner: d.owner.clone(),
+                    id: d.deck.id.clone(),
+                    name: d.deck.name.clone(),
+                    format: d.deck.format.clone(),
+                    cover_card_id: d.cards.first().map(|c| c.card_id.clone()),
+                    cards: d.cards.iter().map(|c| c.quantity as u64).sum(),
+                    published_at: 0,
+                    stats: d.stats,
+                })
+                .collect(),
+        })
+    }
+
+    fn public_deck(&self, owner: &str, deck: &str) -> Result<PublicDeck, ApiError> {
+        let mut state = self.fake.social_request(format!("deck {deck}"))?;
+        let (deck, _) = state.world.deck(owner, deck)?;
+        deck.stats.views += 1;
+        Ok(deck.clone())
+    }
+
+    fn like_deck(&self, owner: &str, deck: &str, like: bool) -> Result<DeckStats, ApiError> {
+        let what = if like { "like" } else { "unlike" };
+        let mut state = self.fake.social_request(format!("{what} {deck}"))?;
+        let (deck, _) = state.world.deck(owner, deck)?;
+        if deck.liked != like {
+            deck.liked = like;
+            deck.stats.likes = match like {
+                true => deck.stats.likes + 1,
+                false => deck.stats.likes - 1,
+            };
+        }
+        Ok(deck.stats)
+    }
+
+    fn deck_comments(
+        &self,
+        owner: &str,
+        deck: &str,
+        before: Option<i64>,
+    ) -> Result<CommentsPage, ApiError> {
+        let mut state = self.fake.social_request(format!("comments {deck}"))?;
+        let blocked = state.world.blocked.clone();
+        let (_, comments) = state.world.deck(owner, deck)?;
+        // How many were written before it, and it.
+        let last = before.map_or(comments.len(), |b| b as usize - 1);
+        let from = comments.len() - last;
+        let left = last.saturating_sub(COMMENTS_PAGE);
+        Ok(CommentsPage {
+            comments: (comments[from..].iter().take(COMMENTS_PAGE))
+                .filter(|c| !blocked.contains(&c.author.id))
+                .cloned()
+                .collect(),
+            before: (left > 0).then_some(left as i64 + 1),
+        })
+    }
+
+    fn add_deck_comment(
+        &self,
+        owner: &str,
+        deck: &str,
+        comment: &NewComment,
+    ) -> Result<Comment, ApiError> {
+        let mut state = self
+            .fake
+            .social_request(format!("write {}", comment.text))?;
+        let username =
+            (state.world.profile.username.clone()).ok_or(refused(ErrorCode::UsernameRequired))?;
+        let (deck, comments) = state.world.deck(owner, deck)?;
+        let comment = Comment {
+            id: comment.id.clone(),
+            author: mooligan_core::sync::protocol::Person {
+                id: the_account().id,
+                username,
+            },
+            text: comment.text.clone(),
+            created_at: 0,
+        };
+        comments.insert(0, comment.clone());
+        deck.stats.comments += 1;
+        Ok(comment)
+    }
+
+    fn delete_deck_comment(&self, owner: &str, deck: &str, comment: &str) -> Result<(), ApiError> {
+        let mut state = self.fake.social_request("delete comment")?;
+        let (deck, comments) = state.world.deck(owner, deck)?;
+        comments.retain(|c| c.id != comment);
+        deck.stats.comments = comments.len() as u64;
+        Ok(())
     }
 }
 
@@ -782,6 +994,13 @@ impl Ui<'_> {
 
     fn has(&mut self, id: &str) -> bool {
         let id = SharedString::from(id.to_string());
+        self.window
+            .update(self.cx, |_, window, _| window.try_find(id).is_some())
+            .unwrap()
+    }
+
+    fn has_id(&mut self, id: impl Into<ElementId>) -> bool {
+        let id = id.into();
         self.window
             .update(self.cx, |_, window, _| window.try_find(id).is_some())
             .unwrap()
@@ -2964,11 +3183,22 @@ fn a_shared_collection_is_read_only(cx: &mut TestAppContext) {
     assert_eq!(filter, "cn:4");
     assert_eq!(ui.friend_cards().unwrap(), ["Card C"]);
 
+    // The same layouts too, still without the editing. My own stays as it was.
+    let pile = format!("{}/nonfoil/nm/en", card_id(4));
+    for (layout, name) in [(1usize, "row"), (2, "tile"), (0, "entry")] {
+        ui.click_id(("friend-collection-layout", layout));
+        assert!(ui.has(&format!("friend-collection-{name}-{pile}")));
+        for control in ["dec", "inc", "groups"] {
+            assert!(!ui.has(&format!("entry-{control}-{pile}")), "{name}");
+        }
+    }
+    assert_eq!(
+        ui.db(|c| settings::get(c, "collection_layout").unwrap()),
+        None
+    );
+
     // Cards open in the detail panel, which says who has them.
-    ui.click(&format!(
-        "friend-collection-entry-{}/nonfoil/nm/en",
-        card_id(4)
-    ));
+    ui.click(&format!("friend-collection-entry-{pile}"));
     assert_eq!(ui.owners(), [("bob".to_string(), 3)]);
     // Nothing went into my own collection.
     assert_eq!(ui.copies(), 0);
@@ -3418,6 +3648,147 @@ fn groups_hold_cards_of_the_collection(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hovering_a_pile_shows_its_card(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(some_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    let piles = [0, 2].map(|card| ui.row(None, card));
+    ui.frame();
+    assert!(!ui.has("card-preview"));
+    // As a list, and as a table.
+    for (layout, row) in ["collection-entry", "collection-row"].iter().enumerate() {
+        ui.click_id(("collection-layout", layout));
+        for card in [false, true] {
+            if card {
+                ui.open_card(&card_id(0));
+            }
+            for (width, height) in [(app::MIN_WINDOW_WIDTH, 480.), (1280., 860.), (2000., 860.)] {
+                ui.resize(width, height);
+                for pile in &piles {
+                    ui.hover(&format!("{row}-{pile}"));
+                    let row = ui.bounds(SharedString::from(format!("{row}-{pile}")));
+                    let preview = ui.bounds("card-preview");
+                    // Clear of the buttons and of the start of the name, or
+                    // beside the row without room for that.
+                    let inside = preview.left() >= row.left() + px(200.)
+                        && preview.right() <= row.right() - px(64.);
+                    assert!(
+                        inside || preview.left() >= row.right(),
+                        "{width}: {row:?} {preview:?}"
+                    );
+                    assert!(preview.right() <= px(width), "{preview:?}");
+                    assert!(
+                        preview.top() >= px(0.) && preview.bottom() <= px(height),
+                        "{preview:?}"
+                    );
+                }
+            }
+        }
+        ui.hover("collection-group-all");
+        assert!(!ui.has("card-preview"));
+        ui.click("close-detail");
+    }
+
+    // The rows move from under the pointer.
+    ui.hover(&format!("collection-row-{}", piles[0]));
+    assert!(ui.has("card-preview"));
+    ui.window
+        .update(ui.cx, |_, window, cx| {
+            let delta = ScrollDelta::Pixels(point(px(0.), px(-20.)));
+            window.scroll("collection-cards", delta, cx)
+        })
+        .unwrap();
+    ui.frame();
+    assert!(!ui.has("card-preview"));
+}
+
+#[gpui_kit::test]
+fn a_collection_as_a_table_or_a_grid(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(some_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    let pile = ui.row(None, 0);
+    let [entry, row, tile] =
+        ["entry", "row", "tile"].map(|name| format!("collection-{name}-{pile}"));
+    let saved = |ui: &Ui| ui.db(|c| settings::get(c, "collection_layout").unwrap());
+    ui.frame();
+    assert!(ui.has(&entry) && !ui.has(&row) && !ui.has(&tile));
+    assert_eq!(saved(&ui), None);
+
+    // Both have the list's controls, and open the card.
+    let app = ui.app.clone();
+    for (layout, id) in [(1usize, &row), (2, &tile)] {
+        ui.click_id(("collection-layout", layout));
+        assert!(ui.has(id) && !ui.has(&entry));
+        ui.click(&format!("entry-inc-{pile}"));
+        assert_eq!(ui.copies(), 6);
+        ui.click(&format!("entry-dec-{pile}"));
+        assert_eq!(ui.copies(), 5);
+        assert!(ui.has(&format!("entry-groups-{pile}")));
+        assert!(ui.cx.update(|cx| app.read(cx).detail()).is_none());
+        ui.click(id);
+        assert!(ui.cx.update(|cx| app.read(cx).detail()).is_some());
+        ui.click("close-detail");
+    }
+    assert_eq!(saved(&ui).as_deref(), Some("grid"));
+    ui.hover(&tile);
+    assert!(!ui.has("card-preview"), "it's shown already");
+
+    // What's under a tile isn't wider than it.
+    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+        ui.resize(width, 900.);
+        let tile = ui.bounds(SharedString::from(tile.clone()));
+        let groups = ui.bounds(SharedString::from(format!("entry-groups-{pile}")));
+        assert!(groups.right() <= tile.right(), "{width}: {groups:?}");
+        assert!(tile.right() <= px(width), "{width}: {tile:?}");
+    }
+
+    // The table's headers sort, those it has room for.
+    ui.click_id(("collection-layout", 1usize));
+    assert_eq!(ui.shown().1, ["Card A", "Card B"]);
+    ui.click("collection-sort-Value");
+    let by_value = ui.shown().1;
+    ui.click("collection-sort-Name");
+    assert_eq!(ui.shown().1, ["Card A", "Card B"]);
+    assert_eq!(by_value.len(), 2);
+    ui.open_card(&card_id(0));
+    ui.resize(app::MIN_WINDOW_WIDTH, 900.);
+    let row = ui.bounds(SharedString::from(row));
+    let groups = ui.bounds(SharedString::from(format!("entry-groups-{pile}")));
+    assert!(row.right() <= px(app::MIN_WINDOW_WIDTH - PANEL_WIDTH));
+    assert!(groups.right() <= row.right(), "{groups:?} {row:?}");
+}
+
+#[gpui_kit::test]
+fn a_collection_opens_as_it_was_left(cx: &mut TestAppContext) {
+    fn as_a_grid(conn: &Connection) {
+        some_cards(conn);
+        settings::set(conn, "collection_layout", "grid").unwrap();
+    }
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(as_a_grid),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    let pile = ui.row(None, 0);
+    assert!(ui.has(&format!("collection-tile-{pile}")));
+    assert!(!ui.has(&format!("collection-entry-{pile}")));
+}
+
+#[gpui_kit::test]
 fn a_wishlist_doesnt_need_the_cards(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     ui.collection_tab();
@@ -3511,20 +3882,26 @@ fn all_that_matches_goes_in_a_group_at_once(cx: &mut TestAppContext) {
     assert_eq!(ui.groups(), named(&[("Trade binder", 5), ("Wishlist", 2)]));
     assert_eq!(ui.copies(), 5);
 
-    // The toolbar fits next to the card panel.
+    // The toolbar fits next to the card panel: where it's narrow, what's left
+    // of it goes under the rest.
     ui.resize(app::MIN_WINDOW_WIDTH, 480.);
     let row = ui.row(Some("Trade binder"), 0);
     ui.click(&format!("collection-entry-{row}"));
-    let (add_all, prev) = ui
-        .window
-        .update(ui.cx, |_, window, _| {
-            (
-                window.find("collection-add-all").bounds(),
-                window.find("collection-prev").bounds(),
-            )
-        })
-        .unwrap();
-    assert!(add_all.right() < prev.left(), "{add_all:?} {prev:?}");
+    let panel = px(app::MIN_WINDOW_WIDTH - PANEL_WIDTH);
+    let controls = [
+        ui.bounds("collection-sort"),
+        ui.bounds(("collection-layout", 0usize)),
+        ui.bounds(("collection-layout", 2usize)),
+        ui.bounds("collection-add-all"),
+        ui.bounds("collection-prev"),
+        ui.bounds("collection-next"),
+    ];
+    for (i, control) in controls.iter().enumerate() {
+        assert!(control.right() <= panel, "{i}: {control:?}");
+        for other in &controls[..i] {
+            assert!(!control.intersects(other), "{control:?} {other:?}");
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -4490,6 +4867,7 @@ fn importing_a_link(cx: &mut TestAppContext) -> Ui<'_> {
                     name: Some("Site Burn".into()),
                     format: Some("modern"),
                     text: "Deck\n4 Card A\n\nSideboard\n1 Card B\n".into(),
+                    likes: 0,
                 })
             }
             _ => Err(deck_sites::Error::NotFound("Archidekt")),
@@ -4623,4 +5001,810 @@ fn a_complete_deck_has_nothing_to_buy(cx: &mut TestAppContext) {
     ui.cx.update(user_data::Revision::decks_changed);
     ui.frame();
     assert!(!ui.has("deck-buy"));
+}
+
+// ---------------------------------------------------------------------------
+// Decks to build
+
+/// A site with two decks, both with Card A, which leads them.
+#[derive(Default)]
+struct Decks(Mutex<Vec<String>>);
+
+impl buildable::Site for Decks {
+    fn popular(&self, having: &Having) -> Result<Vec<Listing>, deck_sites::Error> {
+        self.0.lock().unwrap().push(format!("{having:?}"));
+        let listing = |id, name: &str| Listing {
+            id,
+            name: name.into(),
+            owner: "someone".into(),
+            views: 1_200,
+            comments: 0,
+            size: 100,
+            colors: 0,
+            tags: Vec::new(),
+        };
+        Ok(vec![listing(1, "Far Off"), listing(2, "All There")])
+    }
+
+    fn deck(&self, id: i64) -> Result<SiteDeck, deck_sites::Error> {
+        self.0.lock().unwrap().push(id.to_string());
+        let cards = match id {
+            1 => "1 Card B\n98 Card C",
+            _ => "99 Card C",
+        };
+        Ok(SiteDeck {
+            name: None,
+            format: Some("commander"),
+            text: format!("Deck\n{cards}\n\nCommander\n1 Card A\n"),
+            likes: 1,
+        })
+    }
+}
+
+/// On the page for decks to build, with Card A, a commander, in the collection.
+/// Card C is a basic land.
+fn building(cx: &mut TestAppContext, site: Arc<dyn buildable::Site + Send + Sync>) -> Ui<'_> {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| {
+                conn.execute("UPDATE cards SET legal_formats = 0xFFFF, usd = 2", [])
+                    .unwrap();
+                for (card, type_line) in [
+                    (0, "Legendary Creature — Elf"),
+                    (1, "Legendary Creature — Elf"),
+                    (4, "Basic Land — Forest"),
+                    (5, "Basic Land — Forest"),
+                ] {
+                    conn.execute(
+                        "UPDATE cards SET type_line = ?2 WHERE id = ?1",
+                        [&card_id(card), type_line],
+                    )
+                    .unwrap();
+                }
+                add_cards(conn, 1);
+            }),
+            ..Setup::default()
+        },
+    );
+    let source = DeckSource {
+        site,
+        store: ui.dir.join("archidekt.sqlite"),
+    };
+    ui.cx.update(|cx| cx.set_global(source));
+    ui.click_id(("tabs", 2usize));
+    ui.click("build-deck");
+    ui
+}
+
+#[gpui_kit::test]
+fn decks_are_found_for_the_collection(cx: &mut TestAppContext) {
+    let site = Arc::new(Decks::default());
+    let mut ui = building(cx, site.clone());
+    ui.sees("Which decks can you build?");
+    assert!(site.0.lock().unwrap().is_empty(), "not before it's asked");
+
+    ui.click("buildable-search");
+    ui.sees("Found 2 more decks");
+    assert_eq!(*site.0.lock().unwrap(), [r#"Card("Card A")"#, "1", "2"]);
+    ui.sees("1,200 views · 1 like");
+    ui.sees("100%");
+    ui.sees("1 of 1 card · nothing to buy");
+    ui.sees("50%");
+    ui.sees("1 of 2 cards · 1 to buy, about $2.00");
+    let text = ui.text();
+    assert!(text.find("All There") < text.find("Far Off"), "{text}");
+
+    ui.click_id(("buildable-least", 3usize));
+    ui.sees("All There");
+    ui.sees_no("Far Off");
+
+    // Going by the collection as it is.
+    ui.edit(|c| {
+        collection::add(c, &Slot::new(card_id(2)), 1).unwrap();
+    });
+    ui.sees("Far Off");
+    ui.edit(|c| add_cards(c, -1));
+    ui.sees("No decks at 90% yet");
+    ui.sees("You have 50% of the closest one, Far Off");
+    assert_eq!(site.0.lock().unwrap().len(), 3, "without asking again");
+}
+
+#[gpui_kit::test]
+fn found_decks_fill_the_page(cx: &mut TestAppContext) {
+    let mut ui = building(cx, Arc::new(Decks::default()));
+    ui.click("buildable-search");
+    // Two columns, then two that are wider, neither a multiple of a tile.
+    for width in [600., 807.] {
+        ui.resize(width, 800.);
+        let (first, second) = (ui.bounds("buildable-2"), ui.bounds("buildable-1"));
+        assert_eq!(first.top(), second.top(), "at {width}");
+        assert_eq!(first.left(), px(20.), "at {width}");
+        assert!(
+            (second.right() - px(width - 20.)).abs() < px(1.),
+            "at {width}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_found_deck_can_be_kept(cx: &mut TestAppContext) {
+    let mut ui = building(cx, Arc::new(Decks::default()));
+    ui.click("buildable-search");
+    // In the page of a deck, as if it were the user's.
+    ui.click("buildable-1");
+    assert_eq!(ui.deck(), Some(("Far Off".into(), 99)));
+    ui.sees("You have 1 of 2 cards (50%)");
+    ui.sees("By someone");
+    assert!(ui.has("deck-lines"));
+    assert_eq!(ui.deck_sizes(), [], "without keeping it");
+    // But there's no changing it.
+    for changes in ["deck-more", "deck-export", "add-results"] {
+        assert!(!ui.has(changes), "{changes}");
+    }
+    let card_b = format!("main-{}", card_id(1));
+    assert!(!ui.has(&format!("menu-{card_b}")));
+    assert!(!ui.has(&format!("inc-{card_b}")));
+
+    ui.click("deck-site");
+    assert_eq!(
+        ui.cx.opened_url().as_deref(),
+        Some("https://archidekt.com/decks/1")
+    );
+    ui.click("deck-buy");
+    ui.sees("1 card · about $2.00");
+    ui.press("escape");
+    assert_eq!(ui.deck_sizes(), []);
+
+    ui.click("deck-save");
+    assert_eq!(ui.deck(), Some(("Far Off".into(), 99)), "and its commander");
+    let commander = Some("commander".to_string());
+    assert_eq!(ui.deck_sizes(), [("Far Off".to_string(), commander, 100)]);
+    assert_eq!(ui.copies(), 1, "the collection stays as it is");
+    assert!(ui.has("deck-more"), "now it's the user's");
+
+    // Back to where it was found, then to the decks.
+    ui.in_editor(|_, _, cx| cx.emit(EditorEvent::Back));
+    ui.sees("Decks you can build");
+    ui.click("buildable-back");
+    assert!(ui.has("build-deck"));
+}
+
+#[gpui_kit::test]
+fn decks_are_built_from_a_group(cx: &mut TestAppContext) {
+    let mut ui = building(cx, Arc::new(Decks::default()));
+    assert!(!ui.has("buildable-from"), "there's only the collection");
+    ui.edit(|c| {
+        collection::add(c, &Slot::new(card_id(2)), 1).unwrap();
+        let bulk = groups::create(c, "Bulk", Kind::Owned).unwrap();
+        groups::add(c, &bulk.id, &Slot::new(card_id(2)), 1).unwrap();
+        groups::create(c, "Wishes", Kind::Wanted).unwrap();
+    });
+    ui.click("buildable-search");
+    ui.sees("2 of 2 cards · nothing to buy");
+    ui.pick("buildable-from", 2);
+    ui.sees("Which decks can you build?");
+    ui.click("buildable-search");
+    ui.sees("Found 2 more decks");
+    ui.sees("1 of 2 cards · nothing to buy");
+    ui.click("buildable-1");
+    ui.sees("You have 1 of 2 cards (50%), and 1 more in your collection");
+    ui.click("deck-back");
+
+    ui.edit(|c| {
+        let bulk = groups::list(c).unwrap()[0].group.id.clone();
+        groups::delete(c, &bulk).unwrap();
+    });
+    ui.sees("2 of 2 cards · nothing to buy");
+}
+
+#[gpui_kit::test]
+fn decks_can_be_of_one_commander(cx: &mut TestAppContext) {
+    let site = Arc::new(Decks::default());
+    let mut ui = building(cx, site.clone());
+    ui.sees("Any commander");
+    ui.sees_no("Card A");
+    ui.click("buildable-commander");
+    ui.sees("Card A");
+    ui.input("nobody");
+    ui.sees("No commander by that name");
+    ui.press("escape");
+    ui.sees("Any commander");
+
+    ui.click("buildable-commander");
+    ui.input("card a");
+    ui.press("enter");
+    ui.sees("No decks led by Card A yet");
+    ui.click("buildable-search");
+    ui.sees("Found 2 more decks");
+    assert_eq!(site.0.lock().unwrap()[0], r#"Commander("Card A")"#);
+
+    // Without the card there's no picking it, whoever leads the decks.
+    ui.edit(|c| {
+        collection::add(c, &Slot::new(card_id(2)), 1).unwrap();
+        add_cards(c, -1);
+    });
+    ui.sees("Any commander");
+    ui.sees("Far Off");
+    ui.click("buildable-commander");
+    ui.input("card a");
+    ui.sees("No commander by that name");
+}
+
+#[gpui_kit::test]
+fn decks_for_an_old_collection_are_not_shown(cx: &mut TestAppContext) {
+    let site = Arc::new(Decks::default());
+    let mut ui = building(cx, site.clone());
+    ui.click("buildable-search");
+    ui.sees("Far Off");
+    // As many others at once as in an import.
+    ui.edit(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO collection_cards (id, card_id, oracle_id, quantity, created_at, updated_at)
+             SELECT 'new ' || i, 'new ' || i, 'new ' || i, 1, 0, 0 FROM n",
+        )
+        .unwrap();
+    });
+    ui.sees("Your collection has changed a lot since the last search");
+    ui.sees_no("Far Off");
+    let asked = site.0.lock().unwrap().len();
+    ui.click("buildable-search");
+    ui.sees("Far Off");
+    ui.sees_no("has changed a lot");
+    let asked = site.0.lock().unwrap()[asked..].to_vec();
+    assert_eq!(asked, [r#"Card("Card A")"#], "the decks were read before");
+}
+
+#[gpui_kit::test]
+fn a_search_without_new_decks_is_for_the_cards_there_are(cx: &mut TestAppContext) {
+    /// Has decks only the first time.
+    #[derive(Default)]
+    struct Once(Decks);
+    impl buildable::Site for Once {
+        fn popular(&self, having: &Having) -> Result<Vec<Listing>, deck_sites::Error> {
+            let first = self.0.0.lock().unwrap().is_empty();
+            let decks = self.0.popular(having)?;
+            Ok(if first { decks } else { Vec::new() })
+        }
+
+        fn deck(&self, id: i64) -> Result<SiteDeck, deck_sites::Error> {
+            self.0.deck(id)
+        }
+    }
+    let mut ui = building(cx, Arc::new(Once::default()));
+    let lead = |ui: &mut Ui| {
+        ui.click("buildable-commander");
+        ui.input("card a");
+        ui.press("enter");
+    };
+    lead(&mut ui);
+    ui.click("buildable-search");
+    ui.sees("Far Off");
+    ui.edit(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO collection_cards (id, card_id, oracle_id, quantity, created_at, updated_at)
+             SELECT 'new ' || i, 'new ' || i, 'new ' || i, 1, 0, 0 FROM n",
+        )
+        .unwrap();
+    });
+    ui.sees("has changed a lot");
+    ui.click("buildable-search");
+    ui.sees("No new decks this time");
+    ui.sees_no("has changed a lot");
+}
+
+/// A popular deck can come before one there's more of.
+#[gpui_kit::test]
+fn only_decks_there_is_enough_of_are_shown(cx: &mut TestAppContext) {
+    struct Popular(Decks);
+    impl buildable::Site for Popular {
+        fn popular(&self, having: &Having) -> Result<Vec<Listing>, deck_sites::Error> {
+            self.0.popular(having)
+        }
+
+        fn deck(&self, id: i64) -> Result<SiteDeck, deck_sites::Error> {
+            let mut deck = self.0.deck(id)?;
+            if id == 1 {
+                deck.likes = 1_000_000_000_000_000;
+            }
+            Ok(deck)
+        }
+    }
+    let mut ui = building(cx, Arc::new(Popular(Decks::default())));
+    ui.click("buildable-search");
+    ui.sees("2 decks");
+    let text = ui.text();
+    assert!(text.find("Far Off") < text.find("All There"), "{text}");
+    ui.click_id(("buildable-least", 3usize));
+    ui.sees("1 deck,");
+    ui.sees("All There");
+    ui.sees_no("Far Off");
+}
+
+#[gpui_kit::test]
+fn a_search_for_decks_can_fail(cx: &mut TestAppContext) {
+    struct Busy;
+    impl buildable::Site for Busy {
+        fn popular(&self, _: &Having) -> Result<Vec<Listing>, deck_sites::Error> {
+            Err(deck_sites::Error::Busy("Archidekt"))
+        }
+
+        fn deck(&self, _: i64) -> Result<SiteDeck, deck_sites::Error> {
+            unreachable!()
+        }
+    }
+    let mut ui = building(cx, Arc::new(Busy));
+    ui.click("buildable-search");
+    ui.sees("Archidekt is getting too many requests");
+    assert!(ui.has("buildable-search"), "to try again");
+}
+
+// ---------------------------------------------------------------------------
+// Public decks
+
+/// The buttons for these parts of a deck.
+const PRIMER: (&str, usize) = ("deck-pane", 2);
+const COMMENTS: (&str, usize) = ("deck-pane", 3);
+
+fn stats(views: u64, likes: u64, comments: u64) -> DeckStats {
+    DeckStats {
+        views,
+        likes,
+        comments,
+    }
+}
+
+/// Signed in as "myname", with the empty deck Burn open.
+fn with_named_deck(cx: &mut TestAppContext) -> (Ui<'_>, String) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
+    // What a sync brings along.
+    ui.wait(60.);
+    ui.fake.take();
+    ui.fake.take_social();
+    (ui, deck)
+}
+
+fn is_public(ui: &Ui, deck: &str) -> bool {
+    ui.db(|c| decks::deck(c, deck).unwrap().unwrap().deck.public)
+}
+
+#[gpui_kit::test]
+fn signed_out_there_is_nothing_about_public_decks(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let deck = ui.db(|c| decks::create_deck(c, "Burn", None).unwrap().id);
+    // Left over from when there was an account.
+    ui.db(|c| {
+        let update = DeckUpdate {
+            public: Some(true),
+            ..DeckUpdate::default()
+        };
+        decks::update_deck(c, &deck, &update).unwrap();
+    });
+    ui.edit(|_| {});
+    assert_eq!(ui.decks(), ["Burn"]);
+    assert!(!ui.has("public-decks"));
+    assert!(!ui.has(&format!("deck-public-{deck}")));
+    ui.open_deck(&deck);
+    assert!(!ui.has("deck-visibility"));
+    assert!(ui.has_id(PRIMER) && !ui.has_id(COMMENTS));
+}
+
+#[gpui_kit::test]
+fn a_deck_is_made_public_and_private_again(cx: &mut TestAppContext) {
+    let (mut ui, deck) = with_named_deck(cx);
+    ui.sees("Private");
+    assert!(!ui.has_id(COMMENTS));
+    // It says what that means first, and can be left at that.
+    ui.pick("deck-visibility", 2);
+    ui.click("cancel");
+    assert!(!is_public(&ui, &deck));
+
+    ui.pick("deck-visibility", 2);
+    ui.click("ok");
+    assert!(is_public(&ui, &deck));
+    ui.sees("Public");
+    assert!(ui.has_id(COMMENTS));
+    ui.fake.publishes("myname", &deck, &[], stats(12, 3, 0));
+    ui.wait(5.);
+    assert_eq!(ui.fake.take(), ["sync"]);
+    let other = Other::new(&ui.fake);
+    let there = |c: &Connection| decks::deck(c, &deck).unwrap().unwrap().deck.public;
+    assert!(there(&other.conn), "the server knows");
+    // Its numbers come with the friends.
+    ui.sees("12 views · 3 likes");
+
+    // Private needs no thinking over. The comments go with it.
+    ui.click_id(COMMENTS);
+    ui.sees("No comments yet.");
+    ui.pick("deck-visibility", 1);
+    assert!(!is_public(&ui, &deck));
+    assert!(!ui.has_id(COMMENTS));
+    ui.sees_no("No comments yet.");
+    ui.sees_no("12 views");
+    ui.wait(5.);
+    other.sync();
+    assert!(!there(&other.conn));
+}
+
+#[gpui_kit::test]
+fn a_public_deck_needs_a_username(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.fake.person("bob");
+    ui.pick("deck-visibility", 2);
+    assert!(!ui.has("ok"));
+    ui.input("bob");
+    ui.press("enter");
+    // Taken: asked again, with what was typed.
+    assert_eq!(ui.notifications(), 1);
+    assert!(ui.has("name-form-ok") && !ui.has("ok"));
+    ui.input("by");
+    ui.press("enter");
+    let mut name = None;
+    ui.fake.world(|w| name = w.profile.username.clone());
+    assert_eq!(name.as_deref(), Some("bobby"));
+    assert!(!is_public(&ui, &deck));
+    ui.click("ok");
+    assert!(is_public(&ui, &deck));
+}
+
+#[gpui_kit::test]
+fn whether_a_deck_is_public_comes_from_other_devices(cx: &mut TestAppContext) {
+    let (mut ui, other, deck) = with_deck(cx);
+    ui.sees("Private");
+    other.edit(|c| {
+        let update = DeckUpdate {
+            public: Some(true),
+            ..DeckUpdate::default()
+        };
+        decks::update_deck(c, &deck, &update).unwrap();
+    });
+    ui.fake.publishes("myname", &deck, &[], stats(1, 0, 0));
+    ui.wait(60.);
+    ui.sees("Public");
+    ui.sees("1 view");
+    // On its tile too.
+    ui.click("deck-back");
+    assert!(ui.has(&format!("deck-public-{deck}")));
+}
+
+/// The public decks of three people, on the page that lists them. Bob is a
+/// friend.
+fn with_public_decks(cx: &mut TestAppContext) -> Ui<'_> {
+    let mut ui = with_username(cx, |fake| {
+        fake.befriend("bob");
+        fake.person("carol");
+        fake.publishes("bob", "Elves", &[(0, 4), (2, 1)], stats(5, 1, 0));
+        fake.publishes("carol", "Dredge", &[(4, 4)], stats(9, 0, 0));
+        fake.publishes("carol", "Affinity", &[(4, 2)], stats(1, 7, 0));
+        fake.publishes("myname", "Mine", &[], stats(0, 0, 0));
+    });
+    ui.click_id(("tabs", 2usize));
+    ui.click("public-decks");
+    ui
+}
+
+fn listed(ui: &mut Ui) -> Vec<String> {
+    ui.frame();
+    let app = ui.app.clone();
+    (ui.cx).update(|cx| app.read(cx).public_decks().read(cx).names())
+}
+
+fn tile(ui: &Ui, username: &str, deck: &str) -> String {
+    let mut owner = the_account().id;
+    ui.fake.world(|w| {
+        if let Some(person) = w.people.iter().find(|p| p.username == username) {
+            owner = person.id.clone();
+        }
+    });
+    format!("public-{owner}-{deck}")
+}
+
+#[gpui_kit::test]
+fn public_decks_are_listed(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    assert_eq!(ui.fake.take_social(), ["decks 0"]);
+    assert_eq!(listed(&mut ui), ["Mine", "Affinity", "Dredge"]);
+    ui.sees("By you");
+    ui.sees("By carol");
+    ui.sees("Modern · 4 cards");
+    ui.click("public-more");
+    assert_eq!(listed(&mut ui), ["Mine", "Affinity", "Dredge", "Elves"]);
+    assert_eq!(ui.fake.take_social(), ["decks 3"]);
+    assert!(!ui.has("public-more"));
+
+    ui.click_id(("public-sort", 1usize));
+    assert_eq!(listed(&mut ui), ["Affinity", "Elves", "Dredge"]);
+    ui.click_id(("public-sort", 2usize));
+    assert_eq!(listed(&mut ui), ["Dredge", "Elves", "Affinity"]);
+    ui.click_id(("public-whose", 1usize));
+    assert_eq!(listed(&mut ui), ["Elves"]);
+    ui.click_id(("public-whose", 0usize));
+
+    // Typing doesn't ask for every letter.
+    ui.fake.take_social();
+    let app = ui.app.clone();
+    ui.window
+        .update(ui.cx, |_, window, cx| {
+            let search = app.read(cx).public_decks().read(cx).search_box();
+            search.update(cx, |i, cx| i.focus(window, cx));
+        })
+        .unwrap();
+    ui.input("ca");
+    ui.input("rol");
+    ui.wait(1.);
+    assert_eq!(ui.fake.take_social(), ["decks 0 like carol"]);
+    assert_eq!(listed(&mut ui), ["Dredge", "Affinity"]);
+    ui.input("ine");
+    ui.wait(1.);
+    ui.sees("No public decks for “caroline”");
+}
+
+#[gpui_kit::test]
+fn a_public_deck_is_looked_at_liked_and_copied(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    let affinity = tile(&ui, "carol", "Affinity");
+    ui.click(&affinity);
+    assert_eq!(ui.deck(), Some(("Affinity".into(), 2)));
+    ui.sees("By carol · Modern · 2 cards");
+    // This look is one of them.
+    ui.sees("2 views · 7 likes");
+    // It isn't the user's.
+    assert!(!ui.has("deck-visibility"));
+    assert!(!ui.has("deck-more"));
+    assert_eq!(ui.decks(), [""; 0]);
+
+    ui.fake.take_social();
+    ui.click("deck-like");
+    ui.sees("2 views · 8 likes");
+    ui.click("deck-like");
+    ui.sees("2 views · 7 likes");
+    ui.click("deck-like");
+    assert_eq!(
+        ui.fake.take_social(),
+        ["like Affinity", "unlike Affinity", "like Affinity"]
+    );
+    // The list knows what was seen here, without asking again.
+    ui.click("deck-back");
+    let stats = format!("{affinity}-stats");
+    assert!(ui.has(&stats));
+    let numbers = ui.text();
+    assert!(numbers.lines().any(|l| l == "8"), "{numbers}");
+
+    ui.click(&affinity);
+    ui.click("deck-save");
+    assert_eq!(ui.deck(), Some(("Affinity".into(), 2)));
+    ui.sees("Private");
+    assert_eq!(ui.decks(), ["Affinity"]);
+}
+
+#[gpui_kit::test]
+fn a_like_the_server_doesnt_hear_of_is_taken_back(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    let affinity = tile(&ui, "carol", "Affinity");
+    ui.click(&affinity);
+    ui.fake.set(|s| s.offline = true);
+    ui.click("deck-like");
+    ui.sees("2 views · 7 likes");
+    assert_eq!(ui.notifications(), 1);
+}
+
+#[gpui_kit::test]
+fn the_users_own_public_deck_opens_as_theirs(cx: &mut TestAppContext) {
+    let (mut ui, deck) = with_named_deck(cx);
+    ui.fake.publishes("myname", &deck, &[], stats(0, 0, 0));
+    ui.click("deck-back");
+    ui.click("public-decks");
+    ui.fake.take_social();
+    let tile = tile(&ui, "myname", &deck);
+    ui.click(&tile);
+    assert_eq!(ui.fake.take_social(), [""; 0], "not a view");
+    assert!(ui.has("deck-more"));
+}
+
+#[gpui_kit::test]
+fn a_deck_made_private_meanwhile_is_gone(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    let dredge = tile(&ui, "carol", "Dredge");
+    ui.fake
+        .world(|w| w.decks.retain(|(d, _)| d.deck.name != "Dredge"));
+    ui.click(&dredge);
+    assert_eq!(ui.notifications(), 1);
+    assert_eq!(listed(&mut ui), ["Mine", "Affinity", "Elves"]);
+}
+
+#[gpui_kit::test]
+fn comments_are_read_written_and_deleted(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    for text in ["first", "second", "third"] {
+        ui.fake.comments("bob", "Affinity", text);
+    }
+    let affinity = tile(&ui, "carol", "Affinity");
+    ui.click(&affinity);
+    ui.click_id(COMMENTS);
+    ui.sees("third");
+    ui.sees("second");
+    ui.sees_no("first");
+    ui.click("comments-older");
+    ui.sees("first");
+    assert!(!ui.has("comments-older"));
+
+    let write = |ui: &mut Ui, text: &str| {
+        let app = ui.app.clone();
+        ui.window
+            .update(ui.cx, |_, window, cx| {
+                let editor = app.read(cx).editor().unwrap();
+                let text_box = editor.read(cx).comments().read(cx).text_box();
+                text_box.update(cx, |t, cx| t.focus(window, cx));
+            })
+            .unwrap();
+        ui.input(text);
+    };
+    ui.fake.take_social();
+    ui.click("comment-post");
+    assert_eq!(ui.fake.take_social(), [""; 0], "nothing to say");
+    // What's written stays until it has arrived.
+    write(&mut ui, "Nice deck");
+    ui.fake.set(|s| s.offline = true);
+    ui.click("comment-post");
+    ui.sees("Can't reach the server");
+    ui.fake.set(|s| s.offline = false);
+    ui.click("comment-post");
+    ui.sees_no("Can't reach the server");
+    ui.sees("Nice deck");
+    ui.sees("myname");
+    ui.sees("4 comments");
+
+    // Deleting asks first. Other people's can't be, on their deck.
+    let mut mine = String::new();
+    ui.fake.world(|w| mine = w.decks[2].1[0].id.clone());
+    ui.pick(&format!("comment-menu-{mine}"), 1);
+    ui.click("ok");
+    ui.sees_no("Nice deck");
+    ui.sees("3 comments");
+
+    // Bob's go when he's blocked, and he with his decks.
+    ui.pick("comment-menu-c-third", 1);
+    ui.click("ok");
+    ui.sees_no("third");
+    ui.click("deck-back");
+    assert_eq!(listed(&mut ui), ["Mine", "Affinity", "Dredge"]);
+    assert!(!ui.has("public-more"));
+}
+
+#[gpui_kit::test]
+fn the_owner_can_delete_any_comment(cx: &mut TestAppContext) {
+    let (mut ui, deck) = with_named_deck(cx);
+    ui.edit(|c| {
+        let update = DeckUpdate {
+            public: Some(true),
+            ..DeckUpdate::default()
+        };
+        decks::update_deck(c, &deck, &update).unwrap();
+    });
+    ui.frame();
+    // The server hasn't heard of it.
+    ui.click_id(COMMENTS);
+    ui.sees("it goes public with the next sync");
+    ui.fake.person("bob");
+    ui.fake.publishes("myname", &deck, &[], stats(4, 0, 0));
+    ui.wait(5.);
+    ui.sees("No comments yet.");
+    // Someone writes: it's there after a sync.
+    ui.fake.comments("bob", &deck, "Boo");
+    ui.wait(60.);
+    ui.sees("Boo");
+    ui.sees("4 views · 1 comment");
+    ui.pick("comment-menu-c-Boo", 1);
+    ui.click("ok");
+    ui.sees_no("Boo");
+    ui.sees_no("1 comment");
+}
+
+#[gpui_kit::test]
+fn commenting_needs_a_username(cx: &mut TestAppContext) {
+    let mut ui = signed_in(cx);
+    ui.fake.person("bob");
+    ui.fake.publishes("bob", "Elves", &[], stats(0, 0, 0));
+    ui.wait(60.);
+    ui.click("public-decks");
+    let elves = tile(&ui, "bob", "Elves");
+    ui.click(&elves);
+    ui.click_id(COMMENTS);
+    assert!(!ui.has("comment-post"));
+    ui.click("comment-username");
+    ui.input("alice");
+    ui.press("enter");
+    assert!(ui.has("comment-post"));
+}
+
+#[gpui_kit::test]
+fn other_peoples_decks_go_with_the_account(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    let affinity = tile(&ui, "carol", "Affinity");
+    ui.click(&affinity);
+    ui.sees("By carol");
+    ui.fake.world(|w| w.refuse = Some(ErrorCode::Unauthorized));
+    ui.click("deck-like");
+    ui.wait(1.);
+    assert!(!ui.signed_in());
+    ui.sees_no("By carol");
+    assert_eq!(ui.decks(), [""; 0]);
+    assert!(ui.has("new-deck") && !ui.has("public-decks"));
+}
+
+// ---------------------------------------------------------------------------
+// Combos
+
+/// Commander Spellbook with a combo of Card A, and one of it and Card B. The
+/// first time it's asked, it can't be reached.
+#[derive(Default)]
+struct Spellbook(AtomicU32);
+
+impl combos::Source for Spellbook {
+    fn get(&self, _: Option<&str>) -> Result<Option<combos::Download>, combos::Error> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(combos::Error::Busy);
+        }
+        let combo = |id: &str, cards: &[usize]| {
+            let uses: Vec<_> = (cards.iter())
+                .map(|card| serde_json::json!({"card": {"oracleId": oracle_of(*card)}}))
+                .collect();
+            serde_json::json!({
+                "id": id, "uses": uses, "identity": "C", "popularity": 1,
+                "description": format!("Step of {id}."),
+                "produces": [{"feature": {"name": format!("Infinite {id}"), "status": "S"}}],
+            })
+        };
+        let file = serde_json::json!({
+            "timestamp": "2026-12-26T00:00:00",
+            "variants": [combo("one", &[0]), combo("two", &[0, 2])],
+        });
+        Ok(Some(combos::Download {
+            etag: None,
+            body: Box::new(std::io::Cursor::new(file.to_string().into_bytes())),
+        }))
+    }
+}
+
+#[gpui_kit::test]
+fn a_deck_lists_its_combos(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    let site = Arc::new(Spellbook::default());
+    let store = ui.dir.join("spellbook.sqlite");
+    ui.cx
+        .update(|cx| crate::combos::init(site.clone(), store, cx));
+    ui.open_deck(&deck);
+    ui.click_id(("deck-pane", 2usize));
+    ui.sees("Which combos are in this deck?");
+    assert_eq!(site.0.load(Ordering::SeqCst), 0, "not before it's asked");
+
+    ui.click("combos-update");
+    ui.sees("getting too many requests");
+    ui.click("combos-update");
+    ui.sees("In this deck · 1");
+    ui.sees("Infinite one");
+    ui.sees("2 known combos as of Dec 26, 2026");
+    assert!(!ui.has("combo-text-one"));
+    ui.click("combo-steps-one");
+    assert!(ui.has("combo-text-one"));
+    ui.click("combo-page-one");
+    assert_eq!(
+        ui.cx.opened_url().as_deref(),
+        Some("https://commanderspellbook.com/combo/one/")
+    );
+
+    // Adding the card that's missing.
+    ui.sees("One card away");
+    ui.sees("With Card A");
+    ui.sees("Not in your collection");
+    let missing = [2, 3].map(|i| format!("combo-add-{}", card_id(i)));
+    let add = missing.iter().find(|id| ui.has(id)).unwrap().clone();
+    ui.click(&add);
+    ui.sees("In this deck · 2");
+    ui.sees_no("One card away");
+    assert_eq!(site.0.load(Ordering::SeqCst), 2, "without asking again");
 }

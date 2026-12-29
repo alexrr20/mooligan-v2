@@ -372,6 +372,7 @@ fn duplicate_copies_live_cards() {
             description: Some("desc".into()),
             banner_card_id: Some(Some("cs".into())),
             banner_position: Some(Some(400)),
+            public: Some(true),
             ..Default::default()
         },
     )
@@ -388,6 +389,7 @@ fn duplicate_copies_live_cards() {
     assert_eq!(copy.description, "desc");
     assert_eq!(copy.banner_card_id.as_deref(), Some("cs"));
     assert_eq!(copy.banner_position, Some(400));
+    assert!(!copy.public, "nobody asked for that");
     assert_eq!(slots(&conn, &copy.id), slots(&conn, &d.id));
     // Only live slots, with fresh row ids.
     assert_eq!(raw_rows(&conn, &copy.id).len(), 2);
@@ -1315,6 +1317,86 @@ Deck
 Sideboard
 2 Counterspell
 ";
+
+#[test]
+fn someones_public_deck_is_looked_at_or_copied() {
+    use crate::sync::protocol::{DeckCardRow, DeckRow, DeckStats, Person};
+
+    let conn = catalog();
+    let card = |board: &str, id: &str, oracle: &str, quantity| DeckCardRow {
+        deck_id: "theirs".into(),
+        board: board.into(),
+        card_id: id.into(),
+        finish: "foil".into(),
+        oracle_id: oracle.into(),
+        quantity,
+        updated_at: 1,
+    };
+    let shared = PublicDeck {
+        owner: Person::default(),
+        deck: DeckRow {
+            id: "theirs".into(),
+            name: "Burn".into(),
+            // From a version that knows more than this one.
+            format: Some("newformat".into()),
+            description: "Win.".into(),
+            banner_card_id: Some("cs".into()),
+            banner_position: Some(400),
+            public: true,
+            deleted: false,
+            created_at: 1,
+            updated_at: 2,
+        },
+        cards: vec![
+            card("main", "bolt-m10", "o-bolt", 4),
+            card("newboard", "guide", "o-guide", 1),
+            card("side", "left-the-catalog", "o-bolt", 2),
+        ],
+        stats: DeckStats::default(),
+        liked: false,
+    };
+    let look = |c: &Connection, id: &str| Ok::<_, Error>(deck(c, id)?.unwrap());
+    let seen = preview_public(&conn, &shared, look).unwrap();
+    assert!(list_decks(&conn).unwrap().is_empty(), "nothing is kept");
+    assert_ne!(seen.deck.id, "theirs");
+    assert_eq!(seen.deck.name, "Burn");
+    assert_eq!(seen.deck.format.as_deref(), Some("newformat"));
+    assert_eq!(seen.deck.description, "Win.");
+    assert_eq!(seen.deck.banner_position, Some(400));
+    let cards: Vec<_> = (seen.cards.iter())
+        .map(|c| (c.board, c.card_id.as_str(), c.finish, c.quantity))
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            (Board::Main, "bolt-m10", Finish::Foil, 4),
+            (Board::Sideboard, "left-the-catalog", Finish::Foil, 2),
+        ]
+    );
+
+    let copy = copy_public(&conn, &shared).unwrap();
+    assert!(!copy.public);
+    assert_eq!(look(&conn, &copy.id).unwrap().cards.len(), 2);
+    assert_eq!(list_decks(&conn).unwrap().len(), 1);
+}
+
+#[test]
+fn a_preview_leaves_no_deck() {
+    let conn = catalog();
+    let main = preview(&conn, None, BURN, Some("Modern"), |c, id| {
+        let list = deck(c, id)?.unwrap();
+        Ok::<_, Error>((list.deck.name.clone(), list.count(Board::Main)))
+    })
+    .unwrap();
+    assert_eq!(main, ("Mono-Red Burn".to_string(), 29));
+    let decks: i64 = conn
+        .query_row("SELECT count(*) FROM decks", [], |r| r.get(0))
+        .unwrap();
+    let slots: i64 = conn
+        .query_row("SELECT count(*) FROM deck_cards", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((decks, slots), (0, 0));
+}
 
 #[test]
 fn import_text_creates_a_deck() {

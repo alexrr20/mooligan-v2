@@ -10,6 +10,7 @@ use mooligan_protocol::{
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::decks;
 use crate::error::{ApiError, ApiResult};
 
 /// A page ends early when its text gets this large: 5,000 decks with the
@@ -261,9 +262,12 @@ impl Writer<'_> {
             .map(Option::transpose)
             .collect::<ApiResult<Vec<Option<Uuid>>>>()?;
         // The user's lock keeps `old` from changing under us.
+        //
+        // `published_at` is set the first time a deck is public, and stays.
         let done = sqlx::query(
             "INSERT INTO decks (user_id, id, name, format, description, banner_card_id,
-                                banner_position, deleted, created_at, updated_at, version)
+                                banner_position, public, published_at, deleted, created_at,
+                                updated_at, version)
              SELECT $1, c.id,
                     -- A deleted deck only needs to be known as deleted.
                     CASE WHEN c.deleted THEN '' ELSE coalesce(c.name, old.name, '') END,
@@ -274,20 +278,25 @@ impl Writer<'_> {
                          WHEN c.sets_banner THEN c.banner ELSE old.banner_card_id END,
                     CASE WHEN c.deleted THEN NULL
                          WHEN c.sets_position THEN c.position ELSE old.banner_position END,
+                    NOT c.deleted AND coalesce(c.public, old.public, false),
+                    CASE WHEN c.deleted THEN NULL
+                         WHEN c.public THEN coalesce(old.published_at, $3)
+                         ELSE old.published_at END,
                     c.deleted, c.created_at, $3, $2 + row_number() OVER (ORDER BY c.n)
              FROM unnest($4::uuid[], $5::text[], $6::boolean[], $7::text[], $8::text[],
                          $9::boolean[], $10::uuid[], $11::boolean[], $12::bigint[],
-                         $13::boolean[], $14::bigint[])
+                         $13::boolean[], $14::bigint[], $15::boolean[])
                   WITH ORDINALITY
                   AS c (id, name, sets_format, format, description, sets_banner, banner,
-                        deleted, created_at, sets_position, position, n)
+                        deleted, created_at, sets_position, position, public, n)
              LEFT JOIN decks old ON old.user_id = $1 AND old.id = c.id
              WHERE old.deleted IS NOT TRUE
              ON CONFLICT (user_id, id) DO UPDATE SET
                  name = excluded.name, format = excluded.format,
                  description = excluded.description,
                  banner_card_id = excluded.banner_card_id,
-                 banner_position = excluded.banner_position, deleted = excluded.deleted,
+                 banner_position = excluded.banner_position, public = excluded.public,
+                 published_at = excluded.published_at, deleted = excluded.deleted,
                  updated_at = excluded.updated_at, version = excluded.version",
         )
         .bind(self.user_id)
@@ -304,6 +313,7 @@ impl Writer<'_> {
         .bind(column(changes, |c| c.created_at))
         .bind(column(changes, |c| c.banner_position.is_some()))
         .bind(column(changes, |c| c.banner_position.flatten()))
+        .bind(column(changes, |c| c.public))
         .execute(&mut *self.db)
         .await?;
         self.version += done.rows_affected().cast_signed();
@@ -311,15 +321,17 @@ impl Writer<'_> {
         // to them are ignored from now on: nobody needs them.
         let deleted = changes.iter().filter(|c| c.deleted).collect::<Vec<_>>();
         if !deleted.is_empty() {
+            let deleted = uuids(&deleted, |c| &c.id)?;
             sqlx::query(
                 "DELETE FROM deck_cards d USING decks k
                  WHERE d.user_id = $1 AND d.deck_id = ANY($2)
                    AND k.user_id = d.user_id AND k.id = d.deck_id AND k.deleted",
             )
             .bind(self.user_id)
-            .bind(uuids(&deleted, |c| &c.id)?)
+            .bind(&deleted)
             .execute(&mut *self.db)
             .await?;
+            decks::forget_decks(self.db, self.user_id, &deleted).await?;
         }
         Ok(())
     }
@@ -660,20 +672,9 @@ pub(crate) async fn page(
     }
 
     if rows == Rows::All {
-        type Deck = (
-            Uuid,
-            String,
-            Option<String>,
-            String,
-            Option<Uuid>,
-            Option<i64>,
-            bool,
-            i64,
-            i64,
-        );
         let decks: Vec<Deck> = sqlx::query_as(
-            "SELECT id, name, format, description, banner_card_id, banner_position, deleted,
-                created_at, updated_at
+            "SELECT id, name, format, description, banner_card_id, banner_position, public,
+                deleted, created_at, updated_at
          FROM decks WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
         )
         .bind(user_id)
@@ -681,22 +682,9 @@ pub(crate) async fn page(
         .bind(page.cursor)
         .fetch_all(&mut *db)
         .await?;
-        page.decks = decks
-            .into_iter()
-            .map(|r| DeckRow {
-                id: r.0.to_string(),
-                name: r.1,
-                format: r.2,
-                description: r.3,
-                banner_card_id: r.4.map(|id| id.to_string()),
-                banner_position: r.5,
-                deleted: r.6,
-                created_at: r.7,
-                updated_at: r.8,
-            })
-            .collect();
+        page.decks = decks.into_iter().map(deck_row).collect();
 
-        let deck_cards: Vec<(Uuid, String, Uuid, String, Uuid, i64, i64)> = sqlx::query_as(
+        let deck_cards: Vec<DeckCard> = sqlx::query_as(
             "SELECT deck_id, board, card_id, finish, oracle_id, quantity, updated_at
          FROM deck_cards WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
         )
@@ -705,18 +693,7 @@ pub(crate) async fn page(
         .bind(page.cursor)
         .fetch_all(&mut *db)
         .await?;
-        page.deck_cards = deck_cards
-            .into_iter()
-            .map(|r| DeckCardRow {
-                deck_id: r.0.to_string(),
-                board: r.1,
-                card_id: r.2.to_string(),
-                finish: r.3,
-                oracle_id: r.4.to_string(),
-                quantity: r.5,
-                updated_at: r.6,
-            })
-            .collect();
+        page.deck_cards = deck_cards.into_iter().map(deck_card_row).collect();
     }
 
     let collection: Vec<(Uuid, String, String, String, Uuid, i64, i64)> = sqlx::query_as(
@@ -774,6 +751,51 @@ pub(crate) async fn page(
     .await?;
     page.group_cards = group_cards.into_iter().map(group_card_row).collect();
     Ok(page)
+}
+
+/// Id, name, format, description, banner, its position, public, deleted,
+/// created at, updated at.
+pub(crate) type Deck = (
+    Uuid,
+    String,
+    Option<String>,
+    String,
+    Option<Uuid>,
+    Option<i64>,
+    bool,
+    bool,
+    i64,
+    i64,
+);
+
+pub(crate) fn deck_row(r: Deck) -> DeckRow {
+    DeckRow {
+        id: r.0.to_string(),
+        name: r.1,
+        format: r.2,
+        description: r.3,
+        banner_card_id: r.4.map(|id| id.to_string()),
+        banner_position: r.5,
+        public: r.6,
+        deleted: r.7,
+        created_at: r.8,
+        updated_at: r.9,
+    }
+}
+
+/// Deck, board, card, finish, Oracle id, quantity, updated at.
+pub(crate) type DeckCard = (Uuid, String, Uuid, String, Uuid, i64, i64);
+
+pub(crate) fn deck_card_row(r: DeckCard) -> DeckCardRow {
+    DeckCardRow {
+        deck_id: r.0.to_string(),
+        board: r.1,
+        card_id: r.2.to_string(),
+        finish: r.3,
+        oracle_id: r.4.to_string(),
+        quantity: r.5,
+        updated_at: r.6,
+    }
 }
 
 /// Group, card, finish, condition, language, Oracle id, quantity, updated at.

@@ -18,6 +18,7 @@ use gpui_kit::{
 use mooligan_core::model::CardSummary;
 
 use crate::catalog::{Catalog, RESULT_LIMIT, SearchError, SearchResults};
+use crate::query_box;
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -57,10 +58,7 @@ impl EventEmitter<SearchEvent> for SearchView {}
 
 impl SearchView {
     pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search by card name or Scryfall syntax, e.g.  t:creature cmc<=3")
-        });
+        let input = query_box::state("Search by card name or Scryfall syntax", window, cx);
         let subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
         input.update(cx, |input, cx| input.focus(window, cx));
         Self {
@@ -77,7 +75,7 @@ impl SearchView {
     /// Replace the query and search right away.
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_value(query.to_string(), window, cx)
+            query_box::set_query(input, query, window, cx)
         });
         self.debounce = None;
         self.run_search(cx);
@@ -90,7 +88,7 @@ impl SearchView {
     /// Replace the query as if it was typed: the search waits for a pause.
     pub fn type_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_value(query.to_string(), window, cx)
+            query_box::set_query(input, query, window, cx)
         });
         self.search_soon(cx);
     }
@@ -179,7 +177,7 @@ impl SearchView {
 
     /// The search box.
     pub fn render_input(&self) -> impl IntoElement {
-        crate::ui::text_box(&self.input).cleanable(true)
+        query_box::query_box(&self.input)
     }
 
     /// A one-line summary of the last search (count and time, or that one is

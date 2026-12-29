@@ -15,22 +15,33 @@ use gpui_kit::{
 };
 use mooligan_core::decks::DeckSummary;
 
+use crate::buildable_view::DeckSource;
 use crate::deck_name::DeckNameEdit;
+use crate::deck_stats;
 use crate::dialogs::{self, FormEvent, ImportTarget};
+use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
 use crate::preferences::Preferences;
 use crate::ui;
 use crate::user_data::{Revision, UserData, run, run_in};
 
+/// The least width of a deck.
 const TILE_WIDTH: f32 = 260.;
+const TILE_GAP: f32 = 16.;
+/// On either side of the decks.
+const PADDING: f32 = 20.;
 /// Scryfall art crops are about 626×457.
-const ART_ASPECT: f32 = 457. / 626.;
+pub(crate) const ART_ASPECT: f32 = 457. / 626.;
 /// The deck's name, on its tile.
 const NAME_SIZE: Rems = rems(0.875);
 
 pub enum DecksEvent {
     Open(String),
+    /// Look for decks to build.
+    Build,
+    /// Look at public decks.
+    Public,
 }
 
 enum State {
@@ -41,11 +52,14 @@ enum State {
 
 pub struct DecksView {
     user: UserData,
+    /// For how the public ones are doing.
+    friends: Entity<Friends>,
     state: State,
     revision: u64,
     load: Option<Task<()>>,
     /// The name of a deck, while it's being changed.
     renaming: Option<Entity<DeckNameEdit>>,
+    width: Pixels,
     images: Entity<ImageStore>,
     decoded: Entity<LruImageCache>,
 }
@@ -53,9 +67,15 @@ pub struct DecksView {
 impl EventEmitter<DecksEvent> for DecksView {}
 
 impl DecksView {
-    pub fn new(user: UserData, decoded: Entity<LruImageCache>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        user: UserData,
+        friends: Entity<Friends>,
+        decoded: Entity<LruImageCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let images = ImageStore::global(cx);
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.observe(&friends, |_, _, cx| cx.notify()).detach();
         cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
             let decks = revision.read(cx).decks;
             if decks != this.revision {
@@ -66,15 +86,22 @@ impl DecksView {
         .detach();
         let mut this = Self {
             user,
+            friends,
             state: State::Loading,
             revision: Revision::current(cx).decks,
             load: None,
             renaming: None,
+            width: px(0.),
             images,
             decoded,
         };
         this.reload(cx);
         this
+    }
+
+    /// The width the page gets, which decides its columns.
+    pub fn set_width(&mut self, width: Pixels) {
+        self.width = width;
     }
 
     #[cfg(test)]
@@ -220,11 +247,24 @@ impl DecksView {
         );
     }
 
-    fn render_tile(&mut self, deck: &DeckSummary, cx: &mut Context<Self>) -> AnyElement {
-        let width = px(TILE_WIDTH);
+    fn render_tile(
+        &mut self,
+        deck: &DeckSummary,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let art_height = width * ART_ASPECT;
         let id = deck.deck.id.clone();
-        let cover = cover(deck, &self.images, &self.decoded, cx);
+        let cover = deck_cover(deck, &self.images, &self.decoded, cx);
+        let friends = self.friends.read(cx);
+        let public = (deck.deck.public && friends.signed_in()).then(|| {
+            let stats = friends.snapshot().and_then(|s| s.decks.get(&id)).copied();
+            deck_stats::on_art(
+                ElementId::Name(format!("deck-public-{id}").into()),
+                true,
+                stats,
+            )
+        });
         let theme = cx.theme();
         let open =
             |id: String| cx.listener(move |_, _, _, cx| cx.emit(DecksEvent::Open(id.clone())));
@@ -232,8 +272,7 @@ impl DecksView {
         let menu_deck = deck.clone();
         let this = cx.entity().downgrade();
         v_flex()
-            .w(width)
-            .flex_none()
+            .min_w_0()
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
@@ -243,11 +282,13 @@ impl DecksView {
             .child(
                 div()
                     .id(ElementId::Name(format!("deck-art-{id}").into()))
-                    .w(width)
+                    .relative()
+                    .w_full()
                     .h(art_height)
                     .cursor_pointer()
                     .on_click(open(id.clone()))
-                    .child(cover),
+                    .child(cover)
+                    .children(public),
             )
             .child(
                 h_flex()
@@ -337,7 +378,7 @@ pub fn small_tile(
     decoded: &Entity<LruImageCache>,
     cx: &mut App,
 ) -> Stateful<Div> {
-    let cover = cover(deck, images, decoded, cx);
+    let cover = deck_cover(deck, images, decoded, cx);
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     v_flex()
@@ -373,15 +414,29 @@ pub fn small_tile(
         )
 }
 
-/// The top of a deck's tile: its art and colors. Fills its container, which
-/// should have the proportions [`ART_ASPECT`].
-fn cover(
+fn deck_cover(
     deck: &DeckSummary,
     images: &Entity<ImageStore>,
     decoded: &Entity<LruImageCache>,
     cx: &mut App,
 ) -> impl IntoElement + use<> {
-    let image = deck.cover_image.as_deref().map(|url| {
+    let art = deck.cover_image.as_deref();
+    let colors = Some(deck.color_identity);
+    cover(art, colors, "Empty deck", images, decoded, cx)
+}
+
+/// The top of a deck's tile: its art, or `none` if it has none, and its colors if
+/// they're known.
+/// Fills its container, which should have the proportions [`ART_ASPECT`].
+pub(crate) fn cover(
+    art: Option<&str>,
+    color_identity: Option<u8>,
+    none: &'static str,
+    images: &Entity<ImageStore>,
+    decoded: &Entity<LruImageCache>,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    let image = art.map(|url| {
         let key = ImageKey::new(&art_key(url), 0, ImageSize::ArtCrop);
         images.update(cx, |store, _| store.request(&key, url))
     });
@@ -411,14 +466,10 @@ fn cover(
                 .justify_center()
                 .text_color(theme.muted_foreground)
                 .text_sm()
-                .child(if deck.cover_image.is_some() {
-                    ""
-                } else {
-                    "Empty deck"
-                }),
+                .child(if art.is_some() { "" } else { none }),
         )
         .children(picture)
-        .child(
+        .children(color_identity.map(|colors| {
             div()
                 .absolute()
                 .bottom_2()
@@ -427,8 +478,8 @@ fn cover(
                 .py(px(3.))
                 .rounded_full()
                 .bg(gpui_kit::black().opacity(0.45))
-                .child(mana::color_pips(deck.color_identity, 15.)),
-        )
+                .child(mana::color_pips(colors, 15.))
+        }))
 }
 
 /// Run a write in the background, then refresh deck views or say why it
@@ -484,17 +535,31 @@ impl Render for DecksView {
                 _ => None,
             })
             .child(div().flex_1())
+            .when(self.friends.read(cx).signed_in(), |bar| {
+                bar.child(
+                    ui::button("public-decks")
+                        .outline()
+                        .label("Public decks")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DecksEvent::Public))),
+                )
+            })
+            .when(cx.has_global::<DeckSource>(), |bar| {
+                bar.child(
+                    ui::button("build-deck")
+                        .outline()
+                        .label("Find decks to build")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DecksEvent::Build))),
+                )
+            })
             .child(
-                Button::new("import-deck")
+                ui::button("import-deck")
                     .outline()
-                    .small()
                     .label("Import…")
                     .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
             )
             .child(
-                Button::new("new-deck")
+                ui::button("new-deck")
                     .primary()
-                    .small()
                     .icon(IconName::Plus)
                     .label("New deck")
                     .on_click(cx.listener(|this, _, window, cx| this.new_deck(window, cx))),
@@ -518,19 +583,19 @@ impl Render for DecksView {
                 .into_any_element(),
             State::Loaded(decks) => {
                 let decks = decks.clone();
-                let tiles: Vec<AnyElement> = decks.iter().map(|d| self.render_tile(d, cx)).collect();
+                let (columns, width) = columns(self.width);
+                let tiles: Vec<AnyElement> = (decks.iter())
+                    .map(|d| self.render_tile(d, width, cx))
+                    .collect();
                 div()
                     .id("deck-grid")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(
-                        div()
-                            .px_5()
+                        grid(columns)
+                            .px(px(PADDING))
                             .pb_5()
-                            .flex()
-                            .flex_wrap()
-                            .gap_4()
                             .children(tiles),
                     )
                     .into_any_element()
@@ -538,6 +603,19 @@ impl Render for DecksView {
         };
         v_flex().size_full().child(header).child(body)
     }
+}
+
+/// How many decks go next to each other on a page this wide, and how wide each is
+/// for them to fill it.
+pub(crate) fn columns(page: Pixels) -> (usize, Pixels) {
+    let width = f32::from(page) - 2. * PADDING;
+    let columns = ui::columns(width, TILE_WIDTH, TILE_GAP);
+    (columns, px(ui::column_width(width, columns, TILE_GAP)))
+}
+
+/// For decks in that many columns.
+pub(crate) fn grid(columns: usize) -> Div {
+    div().grid().grid_cols(columns as u16).gap(px(TILE_GAP))
 }
 
 fn message(text: impl Into<SharedString>, cx: &App) -> AnyElement {

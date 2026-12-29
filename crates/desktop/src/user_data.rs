@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task, Window};
 use mooligan_core::art::{self, Art};
+use mooligan_core::buildable::{self, Found, Pool, Search, Site, Store};
 use mooligan_core::collection::{
     self, CollectionEntry, CollectionPage, ImportMode, ListOptions, Slot, Stats,
 };
+use mooligan_core::combos;
 use mooligan_core::db;
 use mooligan_core::decklist::{Exported, ImportReport, Style};
 use mooligan_core::decks::price::{self, DeckPrice};
@@ -29,8 +31,10 @@ use mooligan_core::legality::Issue;
 use mooligan_core::model::{Board, Finish, Marketplace};
 use mooligan_core::settings;
 use mooligan_core::sync::Db;
+use mooligan_core::sync::protocol::PublicDeck;
 use rusqlite::Connection;
 
+use crate::buildable_view::Cards;
 use crate::catalog::guard;
 
 #[derive(Clone)]
@@ -55,6 +59,45 @@ pub struct DeckPage {
     pub primer: Primer,
     /// A primer too long to save, as it was left.
     pub primer_draft: Option<String>,
+}
+
+/// See [`UserData::deck_page`].
+fn deck_page(
+    c: &Connection,
+    id: &str,
+    market: Marketplace,
+) -> std::result::Result<Option<DeckPage>, decks::Error> {
+    let Some(list) = decks::deck(c, id)? else {
+        return Ok(None);
+    };
+    let issues = decks::check_legality(c, id)?;
+    let owned = decks::owned_counts(c, id)?;
+    let price = price::price(c, &list, &owned, market)?;
+    let tokens = tokens::tokens(c, id)?;
+    let primer = Primer::new(&list.deck.description);
+    let primer_draft = settings::get(c, &draft_setting(id))?;
+    let banner = decks::banner(c, &list)?;
+    Ok(Some(DeckPage {
+        list,
+        banner,
+        issues,
+        owned,
+        price,
+        tokens,
+        primer,
+        primer_draft,
+    }))
+}
+
+/// See [`UserData::missing_cards`].
+fn missing_cards(
+    c: &Connection,
+    id: &str,
+    market: Marketplace,
+) -> std::result::Result<Vec<Missing>, decks::Error> {
+    let list = decks::deck(c, id)?.ok_or_else(|| decks::Error::NotFound(id.into()))?;
+    let owned = decks::owned_counts(c, id)?;
+    Ok(shopping::missing(c, &list, &owned, market)?)
 }
 
 /// The setting with a deck's [`DeckPage::primer_draft`].
@@ -246,27 +289,22 @@ impl UserData {
     /// The deck with its legality issues and owned counts, or `None` if it
     /// was deleted. `market`: whose prices.
     pub fn deck_page(&self, id: &str, market: Marketplace) -> Result<Option<DeckPage>> {
+        call!(self, |c| deck_page(c, id, market))
+    }
+
+    /// The combos in a deck, by those in the file `store`, and what these are.
+    /// `None` until some were downloaded.
+    pub fn combos(
+        &self,
+        store: &Path,
+        list: &DeckList,
+    ) -> Result<Option<(combos::Found, combos::Info)>> {
         call!(self, |c| {
-            let Some(list) = decks::deck(c, id)? else {
+            let store = combos::Store::open(store)?;
+            let Some(info) = store.info()? else {
                 return Ok(None);
             };
-            let issues = decks::check_legality(c, id)?;
-            let owned = decks::owned_counts(c, id)?;
-            let price = price::price(c, &list, &owned, market)?;
-            let tokens = tokens::tokens(c, id)?;
-            let primer = Primer::new(&list.deck.description);
-            let primer_draft = settings::get(c, &draft_setting(id))?;
-            let banner = decks::banner(c, &list)?;
-            Ok::<_, decks::Error>(Some(DeckPage {
-                list,
-                banner,
-                issues,
-                owned,
-                price,
-                tokens,
-                primer,
-                primer_draft,
-            }))
+            Ok::<_, combos::Error>(Some((combos::find(c, &store, list)?, info)))
         })
     }
 
@@ -374,11 +412,146 @@ impl UserData {
     /// The copies of a deck's cards that aren't in the collection. `market`:
     /// whose prices.
     pub fn missing_cards(&self, id: &str, market: Marketplace) -> Result<Vec<Missing>> {
+        call!(self, |c| missing_cards(c, id, market))
+    }
+
+    /// Let everyone with an account see the deck, or only the user.
+    pub fn set_deck_public(&self, id: &str, public: bool) -> Result<()> {
+        let update = DeckUpdate {
+            public: Some(public),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, id, &update).map(drop))
+    }
+
+    // Other people's public decks, as the server sent them.
+
+    /// One, shown as if it were the user's, without making it one.
+    pub fn preview_public(&self, deck: &PublicDeck, market: Marketplace) -> Result<DeckPage> {
         call!(self, |c| {
-            let list = decks::deck(c, id)?.ok_or_else(|| decks::Error::NotFound(id.into()))?;
-            let owned = decks::owned_counts(c, id)?;
-            Ok::<_, decks::Error>(shopping::missing(c, &list, &owned, market)?)
+            decks::preview_public(c, deck, |c, id| {
+                deck_page(c, id, market)?.ok_or_else(|| decks::Error::NotFound(id.into()))
+            })
         })
+    }
+
+    /// The copies of its cards that aren't in the collection.
+    pub fn missing_from_public(
+        &self,
+        deck: &PublicDeck,
+        market: Marketplace,
+    ) -> Result<Vec<Missing>> {
+        call!(self, |c| {
+            decks::preview_public(c, deck, |c, id| missing_cards(c, id, market))
+        })
+    }
+
+    /// Make a copy of it one of the user's decks.
+    pub fn save_public(&self, deck: &PublicDeck) -> Result<Deck> {
+        call!(self, |c| decks::copy_public(c, deck))
+    }
+
+    // Decks to build, see [`buildable`].
+
+    /// What there is to build with: the group `group`, or the collection.
+    /// `None` if the group was deleted.
+    pub fn cards_to_build_with(&self, group: Option<&str>) -> Result<Option<Cards>> {
+        call!(self, |c| {
+            let pool = match Pool::load(c, group) {
+                Err(buildable::Error::Group(groups::Error::NotFound(_))) => return Ok(None),
+                pool => pool?,
+            };
+            Ok::<_, buildable::Error>(Some(Cards {
+                groups: groups::list(c)?,
+                commanders: buildable::commanders(c, &pool)?,
+                empty: pool.is_empty(),
+            }))
+        })
+    }
+
+    /// The decks found so far, see [`buildable::matches`]. `store` is the file they're in.
+    pub fn buildable_decks(
+        &self,
+        store: &Path,
+        group: Option<&str>,
+        market: Marketplace,
+    ) -> Result<Found> {
+        call!(self, |c| {
+            let pool = Pool::load(c, group)?;
+            buildable::matches(c, &Store::open(store)?, &pool, market)
+        })
+    }
+
+    /// The copies of one of those decks that aren't in the collection.
+    pub fn missing_to_build(
+        &self,
+        store: &Path,
+        id: i64,
+        group: Option<&str>,
+        market: Marketplace,
+    ) -> Result<Vec<Missing>> {
+        call!(self, |c| {
+            let pool = Pool::load(c, group)?;
+            buildable::missing(c, &Store::open(store)?, &pool, id, market)
+        })
+    }
+
+    /// Make one of those decks the user's.
+    pub fn save_buildable(&self, store: &Path, id: i64, name: &str) -> Result<Deck> {
+        let text = guard(|| {
+            Store::open(store)?
+                .text(id)?
+                .ok_or(buildable::Error::NoDeck)
+        })
+        .map_err(|e| e.to_string())?;
+        let (deck, _) = self.import_deck(Some(name), &text, Some(buildable::FORMAT))?;
+        Ok(deck)
+    }
+
+    /// One of those decks, shown as if it were the user's, without making it
+    /// one.
+    pub fn preview_buildable(
+        &self,
+        store: &Path,
+        id: i64,
+        name: &str,
+        market: Marketplace,
+    ) -> Result<DeckPage> {
+        let text = guard(|| {
+            Store::open(store)?
+                .text(id)?
+                .ok_or(buildable::Error::NoDeck)
+        })
+        .map_err(|e| e.to_string())?;
+        let format = Some(buildable::FORMAT);
+        call!(self, |c| {
+            decks::preview(c, Some(name), &text, format, |c, id| {
+                deck_page(c, id, market)?.ok_or_else(|| decks::Error::NotFound(id.into()))
+            })
+        })
+    }
+
+    /// Get ready to look for more of those decks: led by `commander`, or by any.
+    pub fn search_decks<S: Site>(
+        &self,
+        site: S,
+        store: &Path,
+        group: Option<&str>,
+        commander: Option<&str>,
+    ) -> Result<Search<S>> {
+        call!(self, |c| {
+            let (pool, store) = (Pool::load(c, group)?, Store::open(store)?);
+            match commander {
+                Some(name) => Search::led_by(site, store, c, pool, name),
+                None => Search::new(site, store, c, pool),
+            }
+        })
+    }
+
+    /// The next request of a search for decks, see [`Search::step`]. Waits for
+    /// it without keeping the database.
+    pub fn search_step<S: Site>(&self, search: &mut Search<S>) -> Result<bool> {
+        guard(|| search.step(self)).map_err(|e| e.to_string())
     }
 
     // Collection.
@@ -491,6 +664,19 @@ impl UserData {
     /// `None` if the catalog doesn't have it.
     pub fn art(&self, card_id: &str) -> Result<Option<Art>> {
         call!(self, |c| art::get(c, card_id))
+    }
+
+    /// The art of each of those the catalog has, by id.
+    pub fn arts(&self, card_ids: &[String]) -> Result<HashMap<String, Art>> {
+        call!(self, |c| {
+            let mut arts = HashMap::new();
+            for id in card_ids {
+                if let Some(art) = art::get(c, id)? {
+                    arts.insert(id.clone(), art);
+                }
+            }
+            Ok::<_, rusqlite::Error>(arts)
+        })
     }
 
     /// Art to pick from, see [`art::find`].

@@ -1,5 +1,5 @@
-//! Friends: the signed-in account's friends, requests and blocks, and local,
-//! read-only copies of the collections friends share, with their groups.
+//! Friends: the signed-in account's friends, requests and blocks, how its public
+//! decks are doing, and local, read-only copies of the collections friends share, with their groups.
 //!
 //! The server decides who sees what ([`mooligan_protocol`] has the rules);
 //! this keeps the last answer in the user database so the Friends views work
@@ -24,9 +24,9 @@ mod tests;
 use std::collections::HashMap;
 
 use mooligan_protocol::{
-    BlockedPerson, CollectionRow, ErrorCode, Friend, FriendCollectionPage, FriendCollectionRequest,
-    FriendRequest, GroupCardRow, GroupRow, MAX_QUANTITY, Profile, SharedCollection, Social,
-    Visibility,
+    BlockedPerson, CollectionRow, DeckStats, ErrorCode, Friend, FriendCollectionPage,
+    FriendCollectionRequest, FriendRequest, GroupCardRow, GroupRow, MAX_QUANTITY, OwnDeckStats,
+    Profile, SharedCollection, Social, Visibility,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -77,7 +77,8 @@ impl<T: SocialServer + ?Sized> SocialServer for &T {
 /// What a [`refresh`] changed here, so views know what to reload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Refreshed {
-    /// The profile, friends, requests or blocks changed.
+    /// The profile, friends, requests, blocks or numbers of the public decks
+    /// changed.
     pub social_changed: bool,
     /// Friends whose local collection, or its groups, changed: updated, replaced or deleted.
     pub collections_changed: Vec<String>,
@@ -92,6 +93,8 @@ pub struct Snapshot {
     pub incoming: Vec<FriendRequest>,
     pub outgoing: Vec<FriendRequest>,
     pub blocked: Vec<BlockedPerson>,
+    /// How the account's public decks are doing, by deck id.
+    pub decks: HashMap<String, DeckStats>,
     /// Unix ms, by this device's clock.
     pub refreshed_at: i64,
 }
@@ -222,6 +225,9 @@ pub fn snapshot(conn: &Connection) -> rusqlite::Result<Option<Snapshot>> {
         incoming: requests(conn, INCOMING)?,
         outgoing: requests(conn, OUTGOING)?,
         blocked: blocked(conn)?,
+        decks: (deck_stats(conn)?.into_iter())
+            .map(|d| (d.deck_id, d.stats))
+            .collect(),
         refreshed_at,
     }))
 }
@@ -302,8 +308,8 @@ pub fn owners(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Vec<Owner>
     .collect()
 }
 
-/// Delete every friends row: the profile, friends, requests, blocks and
-/// friends' collections. For signing out; inside the caller's transaction.
+/// Delete every friends row: the profile, friends, requests, blocks, how the
+/// public decks are doing and friends' collections. For signing out; inside the caller's transaction.
 pub(crate) fn delete_all(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM friend_collection;
@@ -312,6 +318,7 @@ pub(crate) fn delete_all(conn: &Connection) -> rusqlite::Result<()> {
          DELETE FROM friends;
          DELETE FROM friend_requests;
          DELETE FROM friend_blocks;
+         DELETE FROM social_decks;
          DELETE FROM social_profile;",
     )
 }
@@ -400,7 +407,9 @@ fn store_social(
         social.profile.avatar_card_id,
         social.profile.banner_card_id
     ])?;
-    tx.execute_batch("DELETE FROM friend_requests; DELETE FROM friend_blocks;")?;
+    tx.execute_batch(
+        "DELETE FROM friend_requests; DELETE FROM friend_blocks; DELETE FROM social_decks;",
+    )?;
     for (direction, list) in [(INCOMING, &social.incoming), (OUTGOING, &social.outgoing)] {
         let mut insert = tx.prepare_cached(
             "INSERT OR REPLACE INTO friend_requests (direction, id, username, created_at)
@@ -415,6 +424,15 @@ fn store_social(
     )?;
     for b in &social.blocked {
         insert.execute(params![b.id, b.username, b.created_at])?;
+    }
+    drop(insert);
+    let mut insert = tx.prepare_cached(
+        "INSERT OR REPLACE INTO social_decks (deck_id, views, likes, comments)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for d in &social.decks {
+        let n = [d.stats.views, d.stats.likes, d.stats.comments].map(u64::cast_signed);
+        insert.execute(params![d.deck_id, n[0], n[1], n[2]])?;
     }
     drop(insert);
 
@@ -789,6 +807,7 @@ fn shape(social: &Social) -> Social {
     }
     s.blocked
         .sort_by(|a, b| (&a.username, &a.id).cmp(&(&b.username, &b.id)));
+    s.decks.sort_by(|a, b| a.deck_id.cmp(&b.deck_id));
     s
 }
 
@@ -821,6 +840,7 @@ fn cached_social(conn: &Connection) -> rusqlite::Result<Option<Social>> {
         incoming: requests(conn, INCOMING)?,
         outgoing: requests(conn, OUTGOING)?,
         blocked: blocked(conn)?,
+        decks: deck_stats(conn)?,
     }))
 }
 
@@ -877,6 +897,23 @@ fn blocked(conn: &Connection) -> rusqlite::Result<Vec<BlockedPerson>> {
             })
         })?
         .collect()
+}
+
+fn deck_stats(conn: &Connection) -> rusqlite::Result<Vec<OwnDeckStats>> {
+    conn.prepare_cached(
+        "SELECT deck_id, views, likes, comments FROM social_decks ORDER BY deck_id",
+    )?
+    .query_map([], |r| {
+        Ok(OwnDeckStats {
+            deck_id: r.get(0)?,
+            stats: DeckStats {
+                views: r.get::<_, i64>(1)?.cast_unsigned(),
+                likes: r.get::<_, i64>(2)?.cast_unsigned(),
+                comments: r.get::<_, i64>(3)?.cast_unsigned(),
+            },
+        })
+    })?
+    .collect()
 }
 
 fn visibility_key(v: Visibility) -> &'static str {

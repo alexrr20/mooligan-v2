@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 
-use super::SiteDeck;
+use super::{Listing, SiteDeck};
 use crate::decklist::header_board;
-use crate::model::Board;
+use crate::model::{Board, color};
 
 /// What the sites say about a card of a deck.
 struct Line<'a> {
@@ -45,6 +45,7 @@ fn deck(name: Option<String>, format: Option<&'static str>, lines: &[Line]) -> S
         name: name.filter(|n| !n.trim().is_empty()),
         format,
         text: sections.join("\n"),
+        likes: 0,
     }
 }
 
@@ -56,6 +57,7 @@ fn deck(name: Option<String>, format: Option<&'static str>, lines: &[Line]) -> S
 struct Archidekt {
     name: Option<String>,
     deck_format: Option<u32>,
+    points: Option<i64>,
     #[serde(default)]
     categories: Vec<ArchidektCategory>,
     cards: Vec<ArchidektCard>,
@@ -129,7 +131,65 @@ pub(super) fn archidekt(json: &str) -> serde_json::Result<SiteDeck> {
         })
         .collect();
     let format = from.deck_format.and_then(archidekt_format);
-    Ok(deck(from.name.clone(), format, &lines))
+    Ok(SiteDeck {
+        likes: from.points.unwrap_or(0),
+        ..deck(from.name.clone(), format, &lines)
+    })
+}
+
+#[derive(Deserialize)]
+struct ArchidektSearch {
+    results: Vec<ArchidektListing>,
+}
+
+#[derive(Deserialize)]
+struct ArchidektListing {
+    id: i64,
+    name: String,
+    size: Option<u32>,
+    #[serde(rename = "viewCount", default)]
+    views: i64,
+    #[serde(default)]
+    comments: i64,
+    /// Symbols of each color in the costs.
+    colors: Option<BTreeMap<String, u32>>,
+    tags: Option<Vec<ArchidektTag>>,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    unlisted: bool,
+    owner: ArchidektOwner,
+}
+
+#[derive(Deserialize)]
+struct ArchidektTag {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ArchidektOwner {
+    username: String,
+}
+
+pub(super) fn archidekt_search(json: &str) -> serde_json::Result<Vec<Listing>> {
+    let from: ArchidektSearch = serde_json::from_str(json)?;
+    Ok((from.results.into_iter())
+        .filter(|d| !d.private && !d.unlisted)
+        .map(|d| Listing {
+            id: d.id,
+            name: d.name,
+            owner: d.owner.username,
+            views: d.views,
+            comments: d.comments,
+            size: d.size.unwrap_or(0),
+            // Should it stop saying, the deck may be of any.
+            colors: d.colors.map_or(color::ALL, |colors| {
+                let has = colors.iter().filter(|(_, n)| **n > 0);
+                color::from_letters(has.map(|(letter, _)| letter.as_str()))
+            }),
+            tags: (d.tags.into_iter().flatten()).map(|t| t.name).collect(),
+        })
+        .collect())
 }
 
 /// Its numbers for the formats there are here.

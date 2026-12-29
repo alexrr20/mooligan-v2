@@ -31,6 +31,7 @@ use crate::legality;
 use crate::model::{Board, CardSummary, Finish, Marketplace, format, text};
 use crate::search;
 pub use crate::sync::protocol::MAX_BANNER_POSITION;
+use crate::sync::protocol::PublicDeck;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -75,6 +76,9 @@ pub struct Deck {
     /// What part of the banner's art shows: 0 for its top to
     /// [`MAX_BANNER_POSITION`] for its bottom. `None` for the usual.
     pub banner_position: Option<i64>,
+    /// Whether everyone with an account can see it, once it's synced. Means
+    /// nothing without an account.
+    pub public: bool,
     /// Unix ms.
     pub created_at: i64,
     pub updated_at: i64,
@@ -184,6 +188,7 @@ pub struct DeckUpdate {
     pub banner_card_id: Option<Option<String>>,
     /// `Some(None)` goes back to the usual one, and so does another banner.
     pub banner_position: Option<Option<i64>>,
+    pub public: Option<bool>,
 }
 
 /// Create an empty deck. `format` must be a key of
@@ -216,10 +221,13 @@ pub fn update_deck(conn: &Connection, id: &str, update: &DeckUpdate) -> Result<D
     if let Some(p) = update.banner_position {
         deck.banner_position = p.map(|p| p.clamp(0, MAX_BANNER_POSITION));
     }
+    if let Some(public) = update.public {
+        deck.public = public;
+    }
     deck.updated_at = next_updated_at(deck.updated_at);
     conn.execute(
         "UPDATE decks SET name = ?2, format = ?3, description = ?4, banner_card_id = ?5,
-                banner_position = ?6, updated_at = ?7
+                banner_position = ?6, public = ?7, updated_at = ?8
          WHERE id = ?1",
         params![
             deck.id,
@@ -228,6 +236,7 @@ pub fn update_deck(conn: &Connection, id: &str, update: &DeckUpdate) -> Result<D
             deck.description,
             deck.banner_card_id,
             deck.banner_position,
+            deck.public,
             deck.updated_at
         ],
     )?;
@@ -252,7 +261,7 @@ pub fn delete_deck(conn: &Connection, id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Copy a deck and its cards under a new name.
+/// Copy a deck and its cards under a new name. The copy is private.
 pub fn duplicate_deck(conn: &Connection, id: &str, name: &str) -> Result<Deck, Error> {
     let tx = conn.unchecked_transaction()?;
     let source = live_deck(&tx, id)?;
@@ -492,21 +501,97 @@ pub fn import_text(
     text: &str,
     format: Option<&str>,
 ) -> Result<(Deck, ImportReport), Error> {
+    let tx = conn.unchecked_transaction()?;
+    let imported = import_in(&tx, name, text, format)?;
+    tx.commit()?;
+    Ok(imported)
+}
+
+/// Look at a text deck list as if it were one of the user's decks, without
+/// keeping it: `read` gets the connection with it imported, and its id, and
+/// none of it is left afterwards. Takes the arguments of [`import_text`].
+pub fn preview<T, E: From<Error>>(
+    conn: &Connection,
+    name: Option<&str>,
+    text: &str,
+    format: Option<&str>,
+    read: impl FnOnce(&Connection, &str) -> Result<T, E>,
+) -> Result<T, E> {
+    let tx = conn.unchecked_transaction().map_err(Error::from)?;
+    let (deck, _) = import_in(&tx, name, text, format)?;
+    let read = read(&tx, &deck.id);
+    tx.rollback().map_err(Error::from)?;
+    read
+}
+
+/// Keep a copy of someone's public deck as one of the user's own, a private
+/// one.
+pub fn copy_public(conn: &Connection, shared: &PublicDeck) -> Result<Deck, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let deck = copy_public_in(&tx, shared)?;
+    tx.commit()?;
+    Ok(deck)
+}
+
+/// Look at someone's public deck without keeping it, as [`preview`] does.
+pub fn preview_public<T, E: From<Error>>(
+    conn: &Connection,
+    shared: &PublicDeck,
+    read: impl FnOnce(&Connection, &str) -> Result<T, E>,
+) -> Result<T, E> {
+    let tx = conn.unchecked_transaction().map_err(Error::from)?;
+    let deck = copy_public_in(&tx, shared)?;
+    let read = read(&tx, &deck.id);
+    tx.rollback().map_err(Error::from)?;
+    read
+}
+
+/// [`copy_public`], in a transaction that's already there. The server checked
+/// the fields and the cards, but by the rules of its version: what this one
+/// doesn't know (a format, a board) is left as it is, as when syncing.
+fn copy_public_in(tx: &Connection, shared: &PublicDeck) -> Result<Deck, Error> {
+    let row = &shared.deck;
+    let deck = Deck {
+        banner_card_id: row.banner_card_id.clone(),
+        banner_position: row.banner_position,
+        ..new_deck(&row.name, row.format.clone(), row.description.clone())
+    };
+    insert_deck(tx, &deck)?;
+    for c in &shared.cards {
+        let key = Key {
+            board: c.board.clone(),
+            card_id: c.card_id.clone(),
+            finish: c.finish.clone(),
+        };
+        let quantity = u32::try_from(c.quantity).unwrap_or(0);
+        if quantity > 0 {
+            insert_slot(tx, &deck.id, &key, &c.oracle_id, quantity, deck.created_at)?;
+        }
+    }
+    Ok(deck)
+}
+
+/// [`import_text`], in a transaction that's already there.
+fn import_in(
+    tx: &Connection,
+    name: Option<&str>,
+    text: &str,
+    format: Option<&str>,
+) -> Result<(Deck, ImportReport), Error> {
     let format = format.map(normalize_format).transpose()?;
     let list = decklist::parse(text);
-    let mut resolved = decklist::resolve(conn, &list)?;
-    promote_commanders(conn, format.as_deref(), &mut resolved.entries)?;
-    let slots = merge_slots(conn, &resolved.entries)?;
+    let mut resolved = decklist::resolve(tx, &list)?;
+    promote_commanders(tx, format.as_deref(), &mut resolved.entries)?;
+    let slots = merge_slots(tx, &resolved.entries)?;
     let name = non_blank(name)
         .or_else(|| non_blank(list.name.as_deref()))
         .unwrap_or("Imported deck");
 
-    let tx = conn.unchecked_transaction()?;
     let deck = new_deck(name, format, String::new());
-    insert_deck(&tx, &deck)?;
+    insert_deck(tx, &deck)?;
     for s in &slots {
         insert_slot(
-            &tx,
+            tx,
             &deck.id,
             &s.key,
             &s.oracle_id,
@@ -514,7 +599,6 @@ pub fn import_text(
             deck.created_at,
         )?;
     }
-    tx.commit()?;
     Ok((deck, import_report(list, resolved)))
 }
 
@@ -645,7 +729,8 @@ pub fn owned_counts(conn: &Connection, deck_id: &str) -> Result<HashMap<String, 
 // Decks
 
 const DECK_COLUMNS: &str =
-    "id, name, format, description, banner_card_id, banner_position, created_at, updated_at";
+    "id, name, format, description, banner_card_id, banner_position, public, created_at,
+     updated_at";
 
 fn deck_row(r: &Row) -> rusqlite::Result<Deck> {
     Ok(Deck {
@@ -655,8 +740,9 @@ fn deck_row(r: &Row) -> rusqlite::Result<Deck> {
         description: r.get(3)?,
         banner_card_id: r.get(4)?,
         banner_position: r.get(5)?,
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
+        public: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
     })
 }
 
@@ -682,6 +768,7 @@ fn new_deck(name: &str, format: Option<String>, description: String) -> Deck {
         description,
         banner_card_id: None,
         banner_position: None,
+        public: false,
         created_at: now,
         updated_at: now,
     }
@@ -690,8 +777,9 @@ fn new_deck(name: &str, format: Option<String>, description: String) -> Deck {
 fn insert_deck(conn: &Connection, deck: &Deck) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO decks
-             (id, name, format, description, banner_card_id, banner_position, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, name, format, description, banner_card_id, banner_position, public,
+              created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         deck.id,
@@ -700,6 +788,7 @@ fn insert_deck(conn: &Connection, deck: &Deck) -> rusqlite::Result<()> {
         deck.description,
         deck.banner_card_id,
         deck.banner_position,
+        deck.public,
         deck.created_at,
         deck.updated_at
     ])?;

@@ -27,7 +27,8 @@ enum State {
     Failed(SharedString),
 }
 
-struct ShoppingList {
+/// The cards to buy, and the ways to: the content of a dialog.
+pub struct ShoppingList {
     market: Marketplace,
     state: State,
     /// Most people have plenty of these that aren't in their collection.
@@ -36,23 +37,24 @@ struct ShoppingList {
 }
 
 impl ShoppingList {
-    fn new(user: UserData, deck_id: String, cx: &mut Context<Self>) -> Self {
+    /// `load` has what's missing, with prices of the store picked in the
+    /// settings. It runs in the background.
+    pub fn new(
+        load: impl FnOnce() -> Result<Vec<Missing>, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let market = Preferences::current(cx).marketplace;
         Self {
             market,
             state: State::Loading,
             basic_lands: false,
-            _load: run(
-                cx,
-                move || user.missing_cards(&deck_id, market),
-                |this, result, cx| {
-                    this.state = match result {
-                        Ok(cards) => State::Loaded(cards),
-                        Err(e) => State::Failed(e.into()),
-                    };
-                    cx.notify();
-                },
-            ),
+            _load: run(cx, load, |this, result, cx| {
+                this.state = match result {
+                    Ok(cards) => State::Loaded(cards),
+                    Err(e) => State::Failed(e.into()),
+                };
+                cx.notify();
+            }),
         }
     }
 
@@ -232,7 +234,17 @@ impl Render for ShoppingList {
 
 /// Show what's missing from a deck.
 pub fn open(user: UserData, deck_id: String, window: &mut Window, cx: &mut App) {
-    let list = cx.new(|cx| ShoppingList::new(user, deck_id, cx));
+    let market = Preferences::current(cx).marketplace;
+    open_with(move || user.missing_cards(&deck_id, market), window, cx);
+}
+
+/// Show the copies `load` says are missing.
+pub fn open_with(
+    load: impl FnOnce() -> Result<Vec<Missing>, String> + Send + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let list = cx.new(|cx| ShoppingList::new(load, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title("Missing cards")

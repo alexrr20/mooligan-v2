@@ -135,6 +135,7 @@ impl State {
                     description: String::new(),
                     banner_card_id: None,
                     banner_position: None,
+                    public: false,
                     deleted: false,
                     created_at: c.created_at,
                     updated_at: now,
@@ -154,6 +155,9 @@ impl State {
             }
             if let Some(position) = c.banner_position {
                 row.banner_position = position;
+            }
+            if let Some(public) = c.public {
+                row.public = public;
             }
             row.deleted = c.deleted;
             row.updated_at = now;
@@ -435,7 +439,8 @@ pub fn decks_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     add(
         "SELECT id, name || '|' || coalesce(format, '-') || '|' || description
                 || '|' || coalesce(banner_card_id, '-')
-                || '|' || coalesce(banner_position, '-') FROM decks
+                || '|' || coalesce(banner_position, '-')
+                || '|' || iif(public, 'public', 'private') FROM decks
          WHERE deleted_at IS NULL",
     );
     add(
@@ -556,6 +561,7 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
                 banner_card_id: rng.chance(50).then(|| rng.chance(50).then(|| card.clone())),
                 banner_position: (rng.chance(50))
                     .then(|| rng.chance(50).then(|| rng.below(1000) as i64)),
+                public: rng.chance(50).then(|| rng.chance(50)),
             };
             decks::update_deck(conn, &d, &update).unwrap();
         }

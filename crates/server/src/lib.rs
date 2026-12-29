@@ -1,6 +1,6 @@
 //! The account server: sign-in with emailed codes, sync of decks and
-//! collections, and friends (usernames, requests, blocks, and reading the
-//! collections friends share). [`mooligan_protocol`] describes what it does
+//! collections, friends (usernames, requests, blocks, and reading the
+//! collections friends share), and public decks (views, likes and comments). [`mooligan_protocol`] describes what it does
 //! for a client.
 //!
 //! It keeps nothing in memory between requests. Any number of instances can
@@ -8,6 +8,7 @@
 
 mod auth;
 pub mod config;
+mod decks;
 mod error;
 mod export;
 mod friends;

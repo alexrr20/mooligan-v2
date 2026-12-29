@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     div, px,
 };
@@ -221,6 +221,14 @@ impl FriendsView {
         });
         self.sync_open(friend, window, cx);
         cx.notify();
+    }
+
+    /// Called by the parent while it renders.
+    pub fn set_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if let Some(collection) = self.open.as_ref().and_then(|o| o.collection.as_ref()) {
+            let width = width - px(SIDEBAR_WIDTH);
+            collection.update(cx, |collection, _| collection.set_width(width));
+        }
     }
 
     /// Make the open friend's collection view, or drop it, as they share or
@@ -1153,7 +1161,7 @@ impl Render for FriendsView {
 }
 
 /// The sign-in is over; the account says so, not the row.
-fn lost(failure: &Failure) -> bool {
+pub(crate) fn lost(failure: &Failure) -> bool {
     matches!(failure.kind, FailureKind::Expired | FailureKind::SignedOut)
 }
 
@@ -1162,7 +1170,7 @@ fn username_rule() -> String {
 }
 
 /// Worded as the server's refusal is.
-fn invalid_username() -> String {
+pub(crate) fn invalid_username() -> String {
     format!(
         "Usernames are {MIN_USERNAME} to {MAX_USERNAME} letters, digits or _, starting with a \
          letter"
