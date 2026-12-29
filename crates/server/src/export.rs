@@ -1,11 +1,11 @@
 //! `GET /v1/export`: everything the server keeps for an account.
 
-use mooligan_protocol::{CollectionRow, DeckCardRow, DeckRow, Export, GroupRow};
+use mooligan_protocol::{CollectionRow, Export, GivenLike, GroupRow, WrittenComment};
 use uuid::Uuid;
 
 use crate::auth::{self, Session};
 use crate::error::ApiResult;
-use crate::sync::{GroupCard, group_card_row};
+use crate::sync::{Deck, DeckCard, GroupCard, deck_card_row, deck_row, group_card_row};
 use crate::{App, friends};
 
 pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
@@ -23,25 +23,15 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
     .fetch_one(&mut *tx)
     .await?;
 
-    type Deck = (
-        Uuid,
-        String,
-        Option<String>,
-        String,
-        Option<Uuid>,
-        Option<i64>,
-        i64,
-        i64,
-    );
     let decks: Vec<Deck> = sqlx::query_as(
-        "SELECT id, name, format, description, banner_card_id, banner_position, created_at,
-                updated_at
+        "SELECT id, name, format, description, banner_card_id, banner_position, public,
+                deleted, created_at, updated_at
          FROM decks WHERE user_id = $1 AND NOT deleted ORDER BY created_at, id",
     )
     .bind(user_id)
     .fetch_all(&mut *tx)
     .await?;
-    let deck_cards: Vec<(Uuid, String, Uuid, String, Uuid, i64, i64)> = sqlx::query_as(
+    let deck_cards: Vec<DeckCard> = sqlx::query_as(
         "SELECT c.deck_id, c.board, c.card_id, c.finish, c.oracle_id, c.quantity, c.updated_at
          FROM deck_cards c JOIN decks d ON d.user_id = c.user_id AND d.id = c.deck_id
          WHERE c.user_id = $1 AND c.quantity > 0 AND NOT d.deleted
@@ -77,38 +67,28 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
     let social = friends::read_social(&mut tx, user_id, false)
         .await?
         .unwrap_or_default();
+    let comments: Vec<(Uuid, Uuid, String, i64)> = sqlx::query_as(
+        "SELECT owner_id, deck_id, text, (extract(epoch FROM created_at) * 1000)::bigint
+         FROM deck_comments WHERE author_id = $1 ORDER BY seq DESC",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let likes: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+        "SELECT owner_id, deck_id, (extract(epoch FROM created_at) * 1000)::bigint
+         FROM deck_likes WHERE user_id = $1 ORDER BY created_at DESC, owner_id, deck_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     Ok(Export {
         account,
         created_at,
         devices: auth::devices(app, session).await?,
-        decks: decks
-            .into_iter()
-            .map(|r| DeckRow {
-                id: r.0.to_string(),
-                name: r.1,
-                format: r.2,
-                description: r.3,
-                banner_card_id: r.4.map(|id| id.to_string()),
-                banner_position: r.5,
-                deleted: false,
-                created_at: r.6,
-                updated_at: r.7,
-            })
-            .collect(),
-        deck_cards: deck_cards
-            .into_iter()
-            .map(|r| DeckCardRow {
-                deck_id: r.0.to_string(),
-                board: r.1,
-                card_id: r.2.to_string(),
-                finish: r.3,
-                oracle_id: r.4.to_string(),
-                quantity: r.5,
-                updated_at: r.6,
-            })
-            .collect(),
+        decks: decks.into_iter().map(deck_row).collect(),
+        deck_cards: deck_cards.into_iter().map(deck_card_row).collect(),
         collection: collection
             .into_iter()
             .map(|r| CollectionRow {
@@ -134,5 +114,22 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
             .collect(),
         group_cards: group_cards.into_iter().map(group_card_row).collect(),
         social,
+        comments: comments
+            .into_iter()
+            .map(|r| WrittenComment {
+                owner_id: r.0.to_string(),
+                deck_id: r.1.to_string(),
+                text: r.2,
+                created_at: r.3,
+            })
+            .collect(),
+        likes: likes
+            .into_iter()
+            .map(|r| GivenLike {
+                owner_id: r.0.to_string(),
+                deck_id: r.1.to_string(),
+                created_at: r.2,
+            })
+            .collect(),
     })
 }

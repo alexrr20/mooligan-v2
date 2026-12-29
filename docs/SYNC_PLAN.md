@@ -53,7 +53,7 @@ Two offline devices can add the same card and create two different row ids for o
 |---|---|---|
 | Collection quantity | Differences add up, never below 0 | Laptop adds 2, desktop adds 1: total 3 |
 | Deck card quantity | Last write to reach the server wins, per slot | Both set 4 copies: 4, not 8 |
-| Deck name, format, description, banner with its position | Last write to reach the server wins, per field (a banner and its position are one) | Rename on one, change format on the other: both kept |
+| Deck name, format, description, banner with its position, whether it's public | Last write to reach the server wins, per field (a banner and its position are one) | Rename on one, change format on the other: both kept |
 | Group name, quantity in a group | As for decks | |
 | Deleted deck or group | Delete wins over edits | |
 
@@ -119,6 +119,7 @@ New crates: `crates/protocol` (request and response types shared by client and s
 | `rate_limits` | counters per address and IP, as hashes |
 | `applied_batches` | batch ids already applied, per user |
 | `decks`, `deck_cards`, `collection_cards`, `card_groups`, `group_cards` | user data with `user_id` and `version` |
+| `deck_views`, `deck_likes`, `deck_comments` | what others did with a public deck; not synced |
 
 - Removed cards stay as rows marked deleted, so other devices learn about the removal. Cards that were never there leave no row.
 - The server has no card catalog. It checks shape and limits (valid ids, known finishes and boards, maximum quantity and batch size), not whether a card exists. Clients already cope with cards missing from their catalog.
@@ -128,7 +129,7 @@ New crates: `crates/protocol` (request and response types shared by client and s
 
 ### Account data
 
-- `GET /v1/export`: the account, its devices, decks, collection and groups, as JSON.
+- `GET /v1/export`: the account, its devices, decks, collection and groups, and the comments and likes it gave, as JSON.
 - `DELETE /v1/account`: removes every row of the account in one transaction. Devices are signed out and keep their local data. The log records the account id, so that a restore from an older backup can delete it again.
 
 ### Sign-in

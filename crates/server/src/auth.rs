@@ -58,7 +58,7 @@ pub async fn request_code(app: &App, email: &str, ip: IpAddr) -> ApiResult<()> {
         );
         return Err(rate_limited());
     }
-    // Requests for codes are the only thing that leaves rows to clean up.
+    // Codes and most counters come from here (the rest from `decks.rs`).
     if let Err(e) = limits::clean_up(&app.db).await {
         tracing::warn!("cleaning up failed: {e}");
     }
@@ -224,7 +224,7 @@ pub async fn devices(app: &App, session: &Session) -> sqlx::Result<Vec<Device>> 
 }
 
 /// Delete the account and everything in it: devices, decks, collection,
-/// friends, requests and blocks. Waits for a sync under way to finish.
+/// friends, requests and blocks, and what it wrote on others' decks. Waits for a sync under way to finish.
 pub async fn delete_account(app: &App, session: &Session) -> sqlx::Result<()> {
     let mut tx = app.db.begin().await?;
     // The code first, then the user, as `verify` takes them: the other way
@@ -238,6 +238,7 @@ pub async fn delete_account(app: &App, session: &Session) -> sqlx::Result<()> {
         .execute(&mut *tx)
         .await?;
     crate::friends::forget(&mut tx, session.user_id).await?;
+    crate::decks::forget(&mut tx, session.user_id).await?;
     // The rest goes with it (`ON DELETE CASCADE`).
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(session.user_id)

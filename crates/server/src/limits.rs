@@ -58,6 +58,21 @@ pub const FRIEND_REQUESTS_PER_USER: Limit = Limit {
     seconds: DAY,
 };
 
+/// Comments one account writes. A retry counts too.
+pub const COMMENTS_PER_USER: Limit = Limit {
+    name: "comments/user",
+    max: 200,
+    seconds: DAY,
+};
+
+/// Views one person adds to one deck. As the counters expire, so does the
+/// trace of who looked at what.
+pub const DECK_VIEWS: Limit = Limit {
+    name: "deck-views/user/deck",
+    max: 1,
+    seconds: DAY,
+};
+
 /// Emails to anyone, per day.
 pub fn emails_per_day(max: i32) -> Limit {
     Limit {

@@ -13,6 +13,12 @@
 
 UPDATE server_epoch SET epoch = gen_random_uuid();
 
+-- Decks made private after the backup was made are public again, and their
+-- owners aren't told. To make every deck private instead, for their owners to
+-- make public again:
+--
+-- UPDATE decks SET public = FALSE WHERE public;
+
 -- Accounts deleted after the backup was made are back. Their ids are in the
 -- server's log, in lines like "deleted account <id>". Delete them again:
 --

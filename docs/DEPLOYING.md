@@ -91,7 +91,7 @@ Render keeps the database restorable to any point in the last 3 days (7 on a Pro
 
 1. In the database's **Recovery** page, restore to a time. This makes a new database; the old one keeps running.
 2. Let your computer reach the new one: add your address to its **Access Control**, and use its external URL.
-3. Run `psql "<external URL>" -f tools/after-restore.sql`. Devices then sync from the start: what the backup has wins, decks and entries it doesn't know come back from the devices that have them, and edits not yet synced are kept.
+3. Run `psql "<external URL>" -f tools/after-restore.sql`. Devices then sync from the start: what the backup has wins, decks and entries it doesn't know come back from the devices that have them, and edits not yet synced are kept. That goes for who can see a deck too: one made private since the backup is public again. The script shows how to make them all private instead.
 4. Delete again the accounts deleted after the restore point. The log has their ids (`deleted account <id>`); the script shows how.
 5. Point the service's `DATABASE_URL` at the new database (its internal URL), and remove your address from its access list.
 6. Once all is well, suspend or delete the old database.
