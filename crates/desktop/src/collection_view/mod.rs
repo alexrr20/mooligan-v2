@@ -1,11 +1,14 @@
 //! The Collection tab: totals, a filter box (search syntax), sort and paging
 //! over the owned cards, with +/− per entry, import and export. The same for
 //! each group (binder, wishlist…), picked from a strip of chips: +/− change
-//! what's in the group there, and leave the collection alone.
+//! what's in the group there, and leave the collection alone. The cards are a
+//! list, a table or a grid ([`cards::Layout`]).
 //!
 //! The same view shows a friend's shared collection in the Friends tab
 //! ([`Source::Friend`]) and its groups: read-only, without the editing
 //! controls.
+
+mod cards;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -13,35 +16,30 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, label::Label, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, UniformListScrollHandle, Window, div, img, px, uniform_list,
+    AnyElement, App, Context, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, div, px,
 };
 use mooligan_core::collection::{CollectionEntry, ListOptions, Slot, Sort};
 use mooligan_core::decklist::Style;
 use mooligan_core::groups::{Added, Group, GroupSummary, Kind};
-use mooligan_core::model::Finish;
 
-use crate::card_grid::CARD_ASPECT;
+use self::cards::Layout;
 use crate::dialogs::{self, ImportTarget};
 use crate::friends::Friends;
-use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
-use crate::mana;
+use crate::image_cache::{ImageStore, LruImageCache};
 use crate::preferences::{self, Preferences};
 use crate::ui;
 use crate::user_data::{CollectionView as Data, Groups, Revision, UserData, run, run_in, write_in};
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const PAGE_SIZE: usize = 100;
-const ROW_HEIGHT: f32 = 60.;
-const THUMB_WIDTH: f32 = 38.;
 /// The strip of groups scrolls past this height (three lines of them).
 const GROUPS_HEIGHT: f32 = 92.;
 
@@ -117,7 +115,13 @@ pub struct CollectionView {
     revision: u64,
     load: Option<Task<()>>,
     debounce: Option<Task<()>>,
+    /// Read with the first page; the usual one until then.
+    layout: Option<Layout>,
+    /// The width it gets, set by the parent.
+    width: Pixels,
     selected: Option<String>,
+    /// The id of the pile whose row the pointer is on.
+    hovered: Option<String>,
     scroll: UniformListScrollHandle,
     images: Entity<ImageStore>,
     decoded: Entity<LruImageCache>,
@@ -134,14 +138,18 @@ impl CollectionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter with search syntax, e.g. t:creature c:g r:mythic")
-        });
+        let filter = crate::query_box::state(
+            "Filter with search syntax, e.g. t:creature c:g r:mythic",
+            window,
+            cx,
+        );
         let images = ImageStore::global(cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&filter, window, Self::on_filter_event),
             cx.observe(&images, |_, _, cx| cx.notify()),
+            cx.on_release(|this, cx| {
+                this.decoded.update(cx, |decoded, _| decoded.reserve(0));
+            }),
             preferences::on_marketplace(cx, |this: &mut Self, cx| this.reload(cx)),
         ];
         let revision = match &source {
@@ -181,7 +189,10 @@ impl CollectionView {
             revision,
             load: None,
             debounce: None,
+            layout: None,
+            width: px(800.),
             selected: None,
+            hovered: None,
             scroll: UniformListScrollHandle::new(),
             images,
             decoded,
@@ -203,6 +214,45 @@ impl CollectionView {
 
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected = id;
+        cx.notify();
+    }
+
+    /// Called by the parent while it renders, so this view is about to
+    /// render too; no notify needed.
+    pub fn set_width(&mut self, width: Pixels) {
+        self.width = width;
+    }
+
+    fn set_hovered(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.hovered != id {
+            self.hovered = id;
+            cx.notify();
+        }
+    }
+
+    /// Show the cards this way from now on.
+    fn set_layout(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout == Some(layout) {
+            return;
+        }
+        self.layout = Some(layout);
+        self.hovered = None;
+        self.scroll = UniformListScrollHandle::new();
+        self.decoded.update(cx, |decoded, _| decoded.reserve(0));
+        layout.queue(&self.user, self.layout_setting());
+        let user = self.user.clone();
+        // Not stopped by leaving a friend's collection.
+        run_in(
+            window,
+            cx,
+            move || user.save_settings(),
+            |_, result, window, cx| {
+                if let Err(e) = result {
+                    ui::notify_error(e, window, cx);
+                }
+            },
+        )
+        .detach();
         cx.notify();
     }
 
@@ -299,11 +349,13 @@ impl CollectionView {
             Source::Friend { id, .. } => Some(id.clone()),
         };
         let group = self.group.clone();
+        let (layout, setting) = (self.layout, self.layout_setting());
         self.load = Some(run(
             cx,
             move || {
+                let layout = layout.unwrap_or_else(|| Layout::load(&user, setting));
                 let group = group.as_deref();
-                match friend {
+                let page = match friend {
                     None => user.collection(group, &opts),
                     Some(id) => user.friend_collection(&id, group, &opts),
                 }
@@ -312,9 +364,12 @@ impl CollectionView {
                     query: opts.query,
                     group,
                     groups,
-                })
+                });
+                (page, layout)
             },
-            |this, result, cx| {
+            |this, (result, layout), cx| {
+                // Unless one was picked meanwhile.
+                this.layout.get_or_insert(layout);
                 match result {
                     Ok(page) => {
                         this.filter_error = None;
@@ -672,9 +727,8 @@ impl CollectionView {
             .when(editable, |header| {
                 header
                     .child(
-                        Button::new("collection-import")
+                        ui::button("collection-import")
                             .outline()
-                            .small()
                             .label("Import…")
                             .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
                     )
@@ -927,6 +981,21 @@ impl CollectionView {
                 }
                 menu
             });
+        let this = cx.entity().downgrade();
+        let layout = self.layout.map(|layout| {
+            ui::segmented(
+                match self.source {
+                    Source::Own => "collection-layout",
+                    Source::Friend { .. } => "friend-collection-layout",
+                },
+                &Layout::ALL.map(Layout::label),
+                (Layout::ALL.iter().position(|l| *l == layout)).unwrap_or(0),
+                move |i, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_layout(Layout::ALL[i], window, cx));
+                },
+                cx,
+            )
+        });
         let total = match &self.state {
             State::Loaded(page) => page.data.page.total,
             _ => 0,
@@ -958,251 +1027,39 @@ impl CollectionView {
                     .flex_1()
                     .min_w(px(140.))
                     .max_w(px(520.))
-                    .child(ui::text_box(&self.filter).cleanable(true)),
+                    .child(crate::query_box::query_box(&self.filter)),
             )
             .child(sort_button)
+            .children(layout)
             .children(add_all)
             .child(
-                div()
+                h_flex()
                     .ml_auto()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(range),
-            )
-            .child(
-                ui::icon_button(self.element_id("prev"), IconName::ChevronLeft)
-                    .disabled(self.offset == 0)
-                    .on_click(cx.listener(|this, _, _, cx| this.page(false, cx))),
-            )
-            .child(
-                ui::icon_button(self.element_id("next"), IconName::ChevronRight)
-                    .disabled(self.offset + shown >= total)
-                    .on_click(cx.listener(|this, _, _, cx| this.page(true, cx))),
-            )
-            .into_any_element()
-    }
-
-    fn render_rows(
-        &mut self,
-        range: std::ops::Range<usize>,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let State::Loaded(page) = &self.state else {
-            return Vec::new();
-        };
-        let entries = &page.data.page.entries;
-        let entries: Vec<CollectionEntry> =
-            entries[range.start.min(entries.len())..range.end.min(entries.len())].to_vec();
-        entries.iter().map(|e| self.render_row(e, cx)).collect()
-    }
-
-    fn render_row(&mut self, entry: &CollectionEntry, cx: &mut Context<Self>) -> AnyElement {
-        let thumb_h = px(THUMB_WIDTH) * CARD_ASPECT;
-        let image = entry.card.as_ref().and_then(|c| {
-            let url = c.image_normal.as_deref()?;
-            let key = ImageKey::new(&c.id, 0, ImageSize::Normal);
-            Some(self.images.update(cx, |store, _| store.request(&key, url)))
-        });
-        let picture = match image {
-            Some(ImageState::Ready(path)) => Some(
-                img(path)
-                    .image_cache(&self.decoded)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .rounded(px(3.)),
-            ),
-            _ => None,
-        };
-        let (name, set_line, cost) = match &entry.card {
-            Some(c) => (
-                c.name.clone(),
-                format!(
-                    "{} · {} #{}",
-                    c.set_name,
-                    c.set_code.to_uppercase(),
-                    c.collector_number
-                ),
-                c.mana_cost.clone(),
-            ),
-            None => ("Unknown printing".to_string(), entry.card_id.clone(), None),
-        };
-        let unit = entry.unit_price(Preferences::current(cx).marketplace);
-        let selected = self.selected.as_deref() == Some(entry.card_id.as_str());
-        let open_id = entry.card_id.clone();
-        let (dec, inc) = (entry.clone(), entry.clone());
-        let row_id = entry.id.clone();
-        let editable = self.editable();
-        // Copies there are to put in the group shown, if that's limited.
-        let (groups, limit) = match &self.state {
-            State::Loaded(page) if editable => (
-                Some(self.render_row_groups(page, entry, cx)),
-                (page.group.as_ref())
-                    .filter(|g| g.kind == Kind::Owned)
-                    .map(|_| page.groups.owned(&entry.slot())),
-            ),
-            _ => (None, None),
-        };
-        let theme = cx.theme();
-        let tag = |text: String, fg: gpui_kit::Hsla, bg: gpui_kit::Hsla| {
-            div()
-                .px(px(6.))
-                .rounded(px(4.))
-                .text_xs()
-                .bg(bg)
-                .text_color(fg)
-                .child(text)
-        };
-        let finish = match entry.finish {
-            Finish::Nonfoil => None,
-            Finish::Foil => Some(tag("Foil".into(), theme.info, theme.info.opacity(0.14))),
-            Finish::Etched => Some(tag("Etched".into(), theme.info, theme.info.opacity(0.14))),
-        };
-        h_flex()
-            .id(self.element_id(&format!("entry-{row_id}")))
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .px_5()
-            .gap_3()
-            .border_b_1()
-            .border_color(theme.border.opacity(0.6))
-            .when(selected, |s| s.bg(theme.secondary))
-            .hover(|s| s.bg(theme.secondary_hover))
-            .cursor_pointer()
-            .on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(CollectionEvent::OpenCard(open_id.clone()))),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w(px(THUMB_WIDTH))
-                    .h(thumb_h)
                     .flex_none()
-                    .rounded(px(3.))
-                    .bg(theme.muted)
-                    .children(picture),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .child(name),
-                            )
-                            .children(
-                                cost.filter(|c| !c.is_empty())
-                                    .map(|c| mana::mana_cost(&c, cx)),
-                            ),
-                    )
+                    .gap_2()
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(set_line),
+                            .child(range),
+                    )
+                    .child(
+                        ui::icon_button(self.element_id("prev"), IconName::ChevronLeft)
+                            .disabled(self.offset == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.page(false, cx))),
+                    )
+                    .child(
+                        ui::icon_button(self.element_id("next"), IconName::ChevronRight)
+                            .disabled(self.offset + shown >= total)
+                            .on_click(cx.listener(|this, _, _, cx| this.page(true, cx))),
                     ),
             )
-            .child(
-                h_flex()
-                    .w(px(150.))
-                    .flex_none()
-                    .gap_1()
-                    .children(finish)
-                    .child(tag(
-                        entry.condition.label().into(),
-                        theme.muted_foreground,
-                        theme.muted,
-                    ))
-                    .when(entry.lang != "en", |s| {
-                        s.child(tag(
-                            entry.lang.to_uppercase(),
-                            theme.muted_foreground,
-                            theme.muted,
-                        ))
-                    }),
-            )
-            .children(groups.map(|g| h_flex().w(px(44.)).flex_none().justify_end().child(g)))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_1()
-                    .items_center()
-                    .when(editable, |s| {
-                        s.child(
-                            ui::icon_button(
-                                ElementId::Name(format!("entry-dec-{row_id}").into()),
-                                IconName::Minus,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.change(&dec, -1, window, cx)
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .w(px(32.))
-                            .items_center()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                                if editable {
-                                    entry.quantity.to_string()
-                                } else {
-                                    format!("×{}", entry.quantity)
-                                },
-                            ))
-                            .children(limit.map(|owned| {
-                                Label::new(format!("of {}", ui::count(owned)))
-                                    .id(ElementId::Name(format!("entry-owned-{row_id}").into()))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                            })),
-                    )
-                    .when(editable, |s| {
-                        s.child(
-                            ui::icon_button(
-                                ElementId::Name(format!("entry-inc-{row_id}").into()),
-                                IconName::Plus,
-                            )
-                            .disabled(limit.is_some_and(|owned| entry.quantity >= owned))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.change(&inc, 1, window, cx)
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .w(px(84.))
-                    .flex_none()
-                    .items_end()
-                    .child(div().text_sm().child(unit.map_or("—".to_string(), |u| {
-                        ui::price(u * f64::from(entry.quantity), cx)
-                    })))
-                    .when(entry.quantity > 1, |s| {
-                        s.child(div().text_xs().text_color(theme.muted_foreground).child(
-                            unit.map_or(String::new(), |u| format!("{} each", ui::price(u, cx))),
-                        ))
-                    }),
-            )
-            .test_support()
             .into_any_element()
     }
 }
 
 impl Render for CollectionView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let problem = self.filter_error.clone().map(|e| {
             div()
@@ -1272,24 +1129,7 @@ impl Render for CollectionView {
             State::Loaded(page) if page.data.page.entries.is_empty() => {
                 message("No cards in this collection match this filter.", cx)
             }
-            State::Loaded(page) => {
-                let count = page.data.page.entries.len();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        uniform_list(
-                            self.element_id("rows"),
-                            count,
-                            cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
-                        )
-                        .track_scroll(&self.scroll)
-                        .size_full(),
-                    )
-                    .vertical_scrollbar(&self.scroll)
-                    .into_any_element()
-            }
+            State::Loaded(page) => self.render_cards(page, window, cx),
         };
         v_flex()
             .size_full()

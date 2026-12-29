@@ -8,7 +8,8 @@
 //! interrupts: problems are a state to look at, not a dialog.
 //!
 //! Friends ([`crate::friends`]) go through the same session: the [`Server`]
-//! has their calls, and [`Backend`] refreshes them and runs their actions.
+//! has their calls, and [`Backend`] refreshes them and runs their actions. So do
+//! public decks, which nothing is kept of here: [`Backend::ask`].
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,8 +21,10 @@ use gpui_kit::{AppContext as _, BackgroundExecutor, Context, EventEmitter, Share
 use mooligan_core::friends::{self, Refreshed, SocialServer};
 use mooligan_core::sync::account::{self, Conflict, Identity, Link};
 use mooligan_core::sync::protocol::{
-    Device, ErrorCode, Export, FriendCollectionPage, FriendCollectionRequest, Profile,
-    ProfileUpdate, RequestOutcome, Social, SyncRequest, SyncResponse, VerifyResponse, Visibility,
+    Comment, CommentsPage, DeckStats, Device, ErrorCode, Export, FriendCollectionPage,
+    FriendCollectionRequest, NewComment, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
+    PublicDecksRequest, RequestOutcome, Social, SyncRequest, SyncResponse, VerifyResponse,
+    Visibility,
 };
 use mooligan_core::sync::{
     self, ApiError, Client, CollectionChoice, Db as _, Outcome, SyncLock, TokenStore, Transport,
@@ -70,6 +73,25 @@ pub trait Server: Transport + Send + Sync {
         id: &str,
         request: &FriendCollectionRequest,
     ) -> Result<FriendCollectionPage, ApiError>;
+
+    // Public decks, likewise. `owner` is an account, `deck` one of its decks.
+    fn public_decks(&self, request: &PublicDecksRequest) -> Result<PublicDecksPage, ApiError>;
+    fn public_deck(&self, owner: &str, deck: &str) -> Result<PublicDeck, ApiError>;
+    /// Like it, or no longer. What the deck then has.
+    fn like_deck(&self, owner: &str, deck: &str, like: bool) -> Result<DeckStats, ApiError>;
+    fn deck_comments(
+        &self,
+        owner: &str,
+        deck: &str,
+        before: Option<i64>,
+    ) -> Result<CommentsPage, ApiError>;
+    fn add_deck_comment(
+        &self,
+        owner: &str,
+        deck: &str,
+        comment: &NewComment,
+    ) -> Result<Comment, ApiError>;
+    fn delete_deck_comment(&self, owner: &str, deck: &str, comment: &str) -> Result<(), ApiError>;
 }
 
 impl Server for Client {
@@ -139,6 +161,40 @@ impl Server for Client {
         request: &FriendCollectionRequest,
     ) -> Result<FriendCollectionPage, ApiError> {
         Client::friend_collection(self, id, request)
+    }
+
+    fn public_decks(&self, request: &PublicDecksRequest) -> Result<PublicDecksPage, ApiError> {
+        Client::public_decks(self, request)
+    }
+
+    fn public_deck(&self, owner: &str, deck: &str) -> Result<PublicDeck, ApiError> {
+        Client::public_deck(self, owner, deck)
+    }
+
+    fn like_deck(&self, owner: &str, deck: &str, like: bool) -> Result<DeckStats, ApiError> {
+        Client::like_deck(self, owner, deck, like)
+    }
+
+    fn deck_comments(
+        &self,
+        owner: &str,
+        deck: &str,
+        before: Option<i64>,
+    ) -> Result<CommentsPage, ApiError> {
+        Client::deck_comments(self, owner, deck, before)
+    }
+
+    fn add_deck_comment(
+        &self,
+        owner: &str,
+        deck: &str,
+        comment: &NewComment,
+    ) -> Result<Comment, ApiError> {
+        Client::add_deck_comment(self, owner, deck, comment)
+    }
+
+    fn delete_deck_comment(&self, owner: &str, deck: &str, comment: &str) -> Result<(), ApiError> {
+        Client::delete_deck_comment(self, owner, deck, comment)
     }
 }
 
@@ -568,6 +624,18 @@ impl Backend {
     pub fn refresh_friends(&self, identity: &Identity) -> Result<Refreshed, Failure> {
         let session = self.session_of(identity)?;
         let result = attempt(|| friends::refresh(&self.user, &&*session.server, &session.identity));
+        self.check_expired(&session, result)
+    }
+
+    /// Ask the server for something the database has no part in, as the
+    /// sign-in `identity`.
+    pub fn ask<T>(
+        &self,
+        identity: &Identity,
+        ask: impl FnOnce(&dyn Server) -> Result<T, ApiError>,
+    ) -> Result<T, Failure> {
+        let session = self.session_of(identity)?;
+        let result = attempt(|| Ok(ask(&*session.server)?));
         self.check_expired(&session, result)
     }
 

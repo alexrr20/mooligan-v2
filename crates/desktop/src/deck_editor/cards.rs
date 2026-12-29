@@ -12,37 +12,27 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, Div, Edges, ElementId, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, WeakEntity, anchored, deferred, div, linear_color_stop,
-    linear_gradient, px, rgb, size,
+    AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WeakEntity, div, px, size,
 };
 use mooligan_core::decks::DeckCard;
 use mooligan_core::decks::arrange::{Group, GroupBy, Section, Sort, SortBy, TypeGroup, arrange};
 use mooligan_core::model::{Board, CardSummary, Finish, text};
 
 use super::{DeckEditor, SIDEBAR_WIDTH, fading, type_symbol};
-use crate::card_grid::{self, CARD_ASPECT};
+use crate::card_grid::{self, CARD_ASPECT, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP, tiles};
 use crate::mana;
 use crate::preferences::Preferences;
 use crate::ui;
 use crate::user_data::{DeckPage, UserData};
 
-/// Width of the image shown next to a hovered card.
-const PREVIEW_WIDTH: f32 = 260.;
-/// Around the preview: to what it's beside, and to the window's edges.
-const PREVIEW_GAP: f32 = 12.;
 /// Around the cards.
 pub(super) const PADDING: f32 = 16.;
 const BOARD_TITLE_HEIGHT: f32 = 44.;
 const GROUP_TITLE_HEIGHT: f32 = 28.;
 /// Of the table.
 const ROW_HEIGHT: f32 = 30.;
-
-/// The grid's tiles are at least this wide, which fits their controls.
-pub(super) const TILE_MIN_WIDTH: f32 = 164.;
-pub(super) const TILE_GAP: f32 = 12.;
-const TILE_FOOTER: f32 = 28.;
 
 /// Left of a pile's cards, for how many copies there are.
 const GUTTER: f32 = 26.;
@@ -266,7 +256,7 @@ impl Column {
             .filter_map(|c| c.width())
             .map(|width| width + COLUMN_GAP)
             .sum();
-        room >= PREVIEW_GAP + PREVIEW_WIDTH
+        room >= PREVIEW_ROOM
     }
 
     /// The name takes what's left.
@@ -580,7 +570,10 @@ impl DeckEditor {
                             .text_color(color)
                             .child(card.quantity.to_string()),
                     )
-                    .dropdown_menu(card_menu(card, cx)),
+                    .map(|s| match self.editable() {
+                        true => s.dropdown_menu(card_menu(card, cx)).into_any_element(),
+                        false => s.into_any_element(),
+                    }),
             )
             .children(finish_dot(card))
             .into_any_element()
@@ -600,7 +593,7 @@ impl DeckEditor {
         let preview = (card.card.as_ref())
             .filter(|_| hovered && covered)
             .map(|card| self.render_preview(card, cx));
-        let steps = hovered.then(|| self.render_steps(card, cx));
+        let steps = (hovered && self.editable()).then(|| self.render_steps(card, cx));
         let ring = hovered || self.selected.as_deref() == Some(card.card_id.as_str());
         let face = self.render_face(card, width, cx);
         let theme = cx.theme();
@@ -629,24 +622,14 @@ impl DeckEditor {
             .children(steps)
             .children(preview)
             .test_support()
-            .context_menu(card_menu(card, cx))
-            .into_any_element()
+            .map(|s| self.with_menu(s, card, cx))
     }
 
     /// A card's image, or its name if the catalog doesn't have it.
     fn render_face(&self, card: &DeckCard, width: Pixels, cx: &mut App) -> Div {
         match &card.card {
             Some(summary) => card_grid::face(summary, width, &self.images, &self.decoded, cx),
-            None => div()
-                .w(width)
-                .h(width * CARD_ASPECT)
-                .p_3()
-                .rounded(width * 0.045)
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted)
-                .text_sm()
-                .child(card_name(card)),
+            None => card_grid::unknown(card_name(card), width, cx),
         }
     }
 
@@ -699,7 +682,7 @@ impl DeckEditor {
                 self.card_element("tile", card, cx)
                     .relative()
                     .child(face.when(ring, |s| s.border_color(ring_color)))
-                    .children(finish_chip(card).map(|chip| {
+                    .children(card_grid::finish_chip(card.finish).map(|chip| {
                         div()
                             .absolute()
                             .bottom(px(8.))
@@ -707,7 +690,7 @@ impl DeckEditor {
                             .child(chip.shadow_sm())
                     }))
                     .test_support()
-                    .context_menu(card_menu(card, cx)),
+                    .map(|s| self.with_menu(s, card, cx)),
             )
             .child(
                 h_flex()
@@ -718,7 +701,7 @@ impl DeckEditor {
                     .child(div().flex_1())
                     .children(checks.render_problems(card, cx))
                     .child(checks.render_owned(card, page, cx))
-                    .child(self.render_menu(card, cx)),
+                    .children(self.render_menu(card, cx)),
             )
             .into_any_element()
     }
@@ -759,7 +742,7 @@ impl DeckEditor {
                     .when(problems.is_some(), |s| s.text_color(cx.theme().danger))
                     .child(card_name(card)),
             )
-            .children(finish_chip(card))
+            .children(card_grid::finish_chip(card.finish))
             .child(div().flex_1())
             .children(problems)
     }
@@ -866,40 +849,26 @@ impl DeckEditor {
                     .w(px(MENU_WIDTH))
                     .flex_none()
                     .justify_end()
-                    .child(self.render_menu(card, cx)),
+                    .children(self.render_menu(card, cx)),
             )
             .test_support()
-            .context_menu(card_menu(card, cx))
-            .into_any_element()
+            .map(|s| self.with_menu(s, card, cx))
     }
 
     /// The hovered card, to the right of what it's put in, and inside the
     /// window. Beside a row it's over the sidebar rather than other rows.
     fn render_preview(&self, card: &CardSummary, cx: &mut App) -> AnyElement {
-        let width = px(PREVIEW_WIDTH);
-        let picture = card_grid::face(card, width, &self.images, &self.decoded, cx);
-        div()
-            .absolute()
+        card_grid::preview(card, &self.images, &self.decoded, cx)
             .left_full()
-            .top_1_2()
-            .child(deferred(
-                anchored()
-                    .anchor(Anchor::LeftCenter)
-                    .snap_to_window_with_margin(Edges::all(px(PREVIEW_GAP)))
-                    .child(
-                        div()
-                            .id("card-preview")
-                            .flex_none()
-                            .pl(px(PREVIEW_GAP))
-                            .child(picture.flex_none().shadow_lg())
-                            .test_support(),
-                    ),
-            ))
             .into_any_element()
     }
 
-    /// The buttons that remove and add a copy.
+    /// The buttons that remove and add a copy, none in a deck that can't be
+    /// changed.
     fn render_steps(&self, card: &DeckCard, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        if !self.editable() {
+            return [(); 2].map(|_| div().into_any_element());
+        }
         [
             ("dec", IconName::Minus, "Remove one", -1),
             ("inc", IconName::Plus, "Add one", 1),
@@ -919,21 +888,31 @@ impl DeckEditor {
         })
     }
 
-    fn render_menu(&self, card: &DeckCard, cx: &mut Context<Self>) -> AnyElement {
-        ui::icon_button(
+    /// A card's element, with its menu on a right click if the deck can be
+    /// changed.
+    fn with_menu<E>(&self, element: E, card: &DeckCard, cx: &Context<Self>) -> AnyElement
+    where
+        E: gpui_kit::InteractiveElement
+            + gpui_kit::ParentElement
+            + gpui_kit::Styled
+            + IntoElement
+            + 'static,
+    {
+        match self.editable() {
+            true => element.context_menu(card_menu(card, cx)).into_any_element(),
+            false => element.into_any_element(),
+        }
+    }
+
+    /// `None` in a deck that can't be changed.
+    fn render_menu(&self, card: &DeckCard, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = ui::icon_button(
             ElementId::Name(format!("menu-{}", row_id(card)).into()),
             IconName::Ellipsis,
         )
-        .dropdown_menu(card_menu(card, cx))
-        .into_any_element()
+        .dropdown_menu(card_menu(card, cx));
+        self.editable().then(|| menu.into_any_element())
     }
-}
-
-/// How many tiles fit side by side in `width`, and how wide they are.
-pub(super) fn tiles(width: f32) -> (usize, Pixels) {
-    let width = width.max(TILE_MIN_WIDTH);
-    let columns = ui::columns(width, TILE_MIN_WIDTH, TILE_GAP);
-    (columns, px(ui::column_width(width, columns, TILE_GAP)))
 }
 
 /// `card` is how wide a card is.
@@ -988,39 +967,9 @@ fn render_cost(card: &DeckCard, cx: &App) -> Option<impl IntoElement + use<>> {
     (!cost.is_empty()).then(|| mana::mana_cost(cost, cx))
 }
 
-/// The colors of a foil's shine, and the ink on it.
-fn finish_colors(card: &DeckCard) -> Option<(gpui_kit::Background, gpui_kit::Rgba)> {
-    let (from, to) = match card.finish {
-        Finish::Nonfoil => return None,
-        Finish::Foil => (rgb(0xa5e3f0), rgb(0xf0b8dc)),
-        Finish::Etched => (rgb(0xf0dda5), rgb(0xd3b98c)),
-    };
-    let shine = linear_gradient(110., linear_color_stop(from, 0.), linear_color_stop(to, 1.));
-    Some((shine, rgb(0x2b2435)))
-}
-
-/// Says that a card is foil or etched.
-fn finish_chip(card: &DeckCard) -> Option<Div> {
-    let (shine, ink) = finish_colors(card)?;
-    let label = match card.finish {
-        Finish::Etched => "Etched",
-        _ => "Foil",
-    };
-    let chip = div()
-        .flex_none()
-        .px(px(5.))
-        .rounded(px(4.))
-        .bg(shine)
-        .text_size(px(10.))
-        .line_height(px(15.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(Label::new(label).text_color(ink));
-    Some(chip)
-}
-
 /// [`finish_chip`] where there's no room for words.
 fn finish_dot(card: &DeckCard) -> Option<AnyElement> {
-    let (shine, _) = finish_colors(card)?;
+    let (shine, _) = card_grid::finish_colors(card.finish)?;
     let name = card.finish.display_name();
     let dot = div()
         .id(ElementId::Name(format!("finish-{}", row_id(card)).into()))

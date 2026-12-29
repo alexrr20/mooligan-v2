@@ -1,11 +1,16 @@
 //! One deck: its cards in one of several views ([`cards`]), the tokens they
-//! need ([`tokens`]) and its primer ([`primer`]), under a [`banner`] and beside
+//! need ([`tokens`]), its combos ([`combos`]) and its primer ([`primer`]), under a [`banner`] and beside
 //! its mana curve, legality issues and a search box to add cards ([`sidebar`]).
+//! With an account, it can be made public, for others to like and comment on
+//! ([`social`], [`comments`]).
 
 mod banner;
 mod cards;
+mod combos;
+mod comments;
 mod primer;
 mod sidebar;
+mod social;
 mod tokens;
 
 use std::collections::BTreeMap;
@@ -31,16 +36,23 @@ use gpui_kit::{
 use mooligan_core::decklist::Style;
 use mooligan_core::decks::arrange::{GroupBy, Sort, SortBy, TypeGroup};
 use mooligan_core::decks::price::DeckPrice;
-use mooligan_core::decks::shopping::missing_copies;
-use mooligan_core::decks::{DeckCard, Slot};
-use mooligan_core::model::{Board, CardSummary, Finish};
+use mooligan_core::decks::shopping::{Missing, missing_copies};
+use mooligan_core::decks::{Deck, DeckCard, Slot};
+use mooligan_core::model::{Board, CardSummary, Finish, Marketplace};
+use mooligan_core::sync::protocol::PublicDeck;
 
 use self::banner::Reposition;
 use self::cards::{Layout, View};
+use self::combos::ComboPane;
+use self::comments::Comments;
 use self::primer::Draft;
+use self::social::Standing;
 use crate::catalog::{Catalog, SearchError};
+use crate::combos::Combos;
 use crate::deck_name::DeckNameEdit;
+use crate::deck_stats;
 use crate::dialogs::{self, ImportTarget};
+use crate::friends::Friends;
 use crate::image_cache::{ImageStore, LruImageCache};
 use crate::preferences::{self, Preferences};
 use crate::shopping_dialog;
@@ -68,23 +80,68 @@ const RENAME_WIDTH: f32 = 480.;
 enum Pane {
     Cards,
     Tokens,
+    /// If there's somewhere to get them from.
+    Combos,
     Primer,
+    /// Of a public deck.
+    Comments,
 }
 
 impl Pane {
-    const ALL: [Pane; 3] = [Pane::Cards, Pane::Tokens, Pane::Primer];
+    const ALL: [Pane; 5] = [
+        Pane::Cards,
+        Pane::Tokens,
+        Pane::Combos,
+        Pane::Primer,
+        Pane::Comments,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Pane::Cards => "Cards",
             Pane::Tokens => "Tokens",
+            Pane::Combos => "Combos",
             Pane::Primer => "Primer",
+            Pane::Comments => "Comments",
         }
     }
 }
 
+/// Work on the user's data with an argument, run in the background.
+pub type Shared<A, T> = Arc<dyn Fn(&UserData, A) -> Result<T, String> + Send + Sync>;
+
+/// A deck that isn't the user's: shown like theirs, but there's no changing it,
+/// only making it one of theirs.
+#[derive(Clone)]
+pub struct Preview {
+    /// Its page, with the prices of a marketplace.
+    pub load: Shared<Marketplace, DeckPage>,
+    /// The copies to buy to build it.
+    pub missing: Shared<Marketplace, Vec<Missing>>,
+    /// Make it one of the user's decks.
+    pub save: Shared<(), Deck>,
+    pub origin: Origin,
+}
+
+/// Where a deck that isn't the user's is from.
+#[derive(Clone)]
+pub enum Origin {
+    /// A deck site.
+    Site {
+        name: &'static str,
+        /// The deck, there.
+        url: String,
+        /// What else there is to know of it, a line each.
+        about: Vec<SharedString>,
+    },
+    /// Someone who made it public.
+    Person(Arc<PublicDeck>),
+}
+
 pub enum EditorEvent {
     Back,
+    /// Open the user's deck with this id: the preview was made one.
+    Open(String),
     /// Show a card in the detail panel; `slot` is the deck slot it came from.
     OpenCard {
         card_id: String,
@@ -107,8 +164,17 @@ enum Results {
 
 pub struct DeckEditor {
     user: UserData,
+    friends: Entity<Friends>,
     catalog: Catalog,
     deck_id: String,
+    /// Instead of the user's deck with that id.
+    preview: Option<Arc<Preview>>,
+    /// While the preview is being made one of the user's decks.
+    saving: bool,
+    /// Of someone's public deck.
+    standing: Option<Standing>,
+    /// Since they were first looked at.
+    comments: Option<Entity<Comments>>,
     state: State,
     revision: Revision,
     load: Option<Task<()>>,
@@ -120,6 +186,8 @@ pub struct DeckEditor {
     add_board: Board,
     selected: Option<String>,
     pane: Pane,
+    combos: ComboPane,
+    combos_task: Option<Task<()>>,
     view: View,
     /// The primer, while it's being written.
     draft: Option<Draft>,
@@ -142,19 +210,46 @@ impl EventEmitter<EditorEvent> for DeckEditor {}
 impl DeckEditor {
     pub fn new(
         user: UserData,
+        friends: Entity<Friends>,
         catalog: Catalog,
         deck_id: String,
         decoded: Entity<LruImageCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with((user, friends), catalog, deck_id, None, decoded, window, cx)
+    }
+
+    /// A deck that isn't the user's.
+    pub fn preview(
+        user: UserData,
+        friends: Entity<Friends>,
+        catalog: Catalog,
+        preview: Preview,
+        decoded: Entity<LruImageCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (data, preview) = ((user, friends), Some(Arc::new(preview)));
+        Self::with(data, catalog, String::new(), preview, decoded, window, cx)
+    }
+
+    fn with(
+        (user, friends): (UserData, Entity<Friends>),
+        catalog: Catalog,
+        deck_id: String,
+        preview: Option<Arc<Preview>>,
+        decoded: Entity<LruImageCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let images = ImageStore::global(cx);
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Add cards: name or search, e.g. t:goblin c:r")
-        });
-        let subscriptions = vec![
+        let search =
+            crate::query_box::state("Add cards: name or search, e.g. t:goblin c:r", window, cx);
+        let mut subscriptions = vec![
             cx.subscribe_in(&search, window, Self::on_search_event),
             cx.observe(&images, |_, _, cx| cx.notify()),
+            cx.observe(&friends, |_, _, cx| cx.notify()),
             cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
                 let current = *revision.read(cx);
                 if current != this.revision {
@@ -172,10 +267,21 @@ impl DeckEditor {
                 async {}
             }),
         ];
+        if let Some(combos) = Combos::global(cx) {
+            subscriptions.push(cx.observe(&combos, |this: &mut Self, combos, cx| {
+                let version = combos.read(cx).version;
+                this.combos_changed(version, cx)
+            }));
+        }
         let mut this = Self {
             user,
+            friends,
             catalog,
             deck_id,
+            preview,
+            saving: false,
+            standing: None,
+            comments: None,
             state: State::Loading,
             revision: Revision::current(cx),
             load: None,
@@ -186,6 +292,8 @@ impl DeckEditor {
             add_board: Board::Main,
             selected: None,
             pane: Pane::Cards,
+            combos: ComboPane::default(),
+            combos_task: None,
             view: View::default(),
             draft: None,
             renaming: None,
@@ -197,12 +305,18 @@ impl DeckEditor {
             decoded,
             _subscriptions: subscriptions,
         };
+        this.standing = this.someones().map(|deck| Standing::of(deck));
         this.reload(cx);
         this
     }
 
     pub fn deck_id(&self) -> &str {
         &self.deck_id
+    }
+
+    /// Whether it's the user's deck, to be changed.
+    fn editable(&self) -> bool {
+        self.preview.is_none()
     }
 
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
@@ -241,9 +355,16 @@ impl DeckEditor {
         cx.notify();
     }
 
-    fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
+    fn set_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == Pane::Comments {
+            self.open_comments(window, cx);
+        }
         self.pane = pane;
         self.hovered = None;
+        self.decoded.update(cx, |decoded, _| decoded.reserve(0));
+        if pane == Pane::Combos {
+            self.load_combos(cx);
+        }
         cx.notify();
     }
 
@@ -285,10 +406,17 @@ impl DeckEditor {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let user = self.user.clone();
         let id = self.deck_id.clone();
+        let preview = self.preview.clone();
         let market = Preferences::current(cx).marketplace;
         self.load = Some(run(
             cx,
-            move || (user.deck_page(&id, market), View::load(&user)),
+            move || {
+                let page = match &preview {
+                    Some(preview) => (preview.load)(&user, market).map(Some),
+                    None => user.deck_page(&id, market),
+                };
+                (page, View::load(&user))
+            },
             |this, (result, view), cx| {
                 // Later it's what was picked here.
                 if !matches!(this.state, State::Loaded(_)) {
@@ -324,6 +452,9 @@ impl DeckEditor {
                     Ok(None) => State::Deleted,
                     Err(e) => State::Failed(e.into()),
                 };
+                if this.pane == Pane::Combos {
+                    this.load_combos(cx);
+                }
                 cx.notify();
             },
         ));
@@ -570,7 +701,48 @@ impl DeckEditor {
         );
     }
 
+    /// Make the preview one of the user's decks, and open that.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.clone().filter(|_| !self.saving) else {
+            return;
+        };
+        let user = self.user.clone();
+        self.saving = true;
+        cx.notify();
+        run_in(
+            window,
+            cx,
+            move || (preview.save)(&user, ()),
+            |this, result, window, cx| {
+                this.saving = false;
+                cx.notify();
+                match result {
+                    Ok(deck) => {
+                        Revision::decks_changed(cx);
+                        cx.emit(EditorEvent::Open(deck.id));
+                    }
+                    Err(e) => ui::notify_error(e, window, cx),
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn open_missing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let user = self.user.clone();
+        match self.preview.clone() {
+            Some(preview) => {
+                let market = Preferences::current(cx).marketplace;
+                let load = move || (preview.missing)(&user, market);
+                shopping_dialog::open_with(load, window, cx);
+            }
+            None => shopping_dialog::open(user, self.deck_id.clone(), window, cx),
+        }
+    }
+
     fn open_card(&mut self, card_id: String, slot: Option<Slot>, cx: &mut Context<Self>) {
+        // A slot is for changing it.
+        let slot = slot.filter(|_| self.editable());
         self.selected = Some(card_id.clone());
         cx.emit(EditorEvent::OpenCard { card_id, slot });
         cx.notify();
@@ -585,6 +757,9 @@ impl DeckEditor {
         let main = list.count(Board::Main) + list.count(Board::Commander);
         let side = list.count(Board::Sideboard);
         let mut counts = Vec::new();
+        if let Some(deck) = self.someones() {
+            counts.push(format!("By {}", deck.owner.username));
+        }
         if format.is_some() {
             counts.push(ui::format_name(format.as_deref()).to_string());
         }
@@ -641,10 +816,15 @@ impl DeckEditor {
                     "Buy the {} you're missing",
                     ui::plural(missing, "card", "cards")
                 ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    shopping_dialog::open(this.user.clone(), this.deck_id.clone(), window, cx)
-                }))
+                .on_click(cx.listener(|this, _, window, cx| this.open_missing(window, cx)))
         });
+        let stats = self.stats(&list.deck, cx).map(|stats| {
+            Label::new(format!("\u{a0}· {}", deck_stats::text(stats)))
+                .text_color(theme.muted_foreground)
+                .flex_none()
+        });
+        let visibility = self.render_visibility(&list.deck, cx);
+        let theme = cx.theme();
         let this = cx.entity().downgrade();
         let has_banner = page.banner.is_some();
         let more = Button::new("deck-more")
@@ -720,11 +900,16 @@ impl DeckEditor {
                                 .text_size(TITLE_SIZE)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
-                                .cursor_pointer()
-                                .tooltip(|window, cx| Tooltip::new("Rename").build(window, cx))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.rename(window, cx)),
-                                )
+                                .when(self.editable(), |title| {
+                                    title
+                                        .cursor_pointer()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Rename").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.rename(window, cx)
+                                        }))
+                                })
                                 .child(list.deck.name.clone())
                                 .test_support()
                                 .into_any_element(),
@@ -738,7 +923,8 @@ impl DeckEditor {
                                     .text_color(theme.muted_foreground)
                                     .truncate(),
                             )
-                            .child(price_label(page.price, side > 0, cx)),
+                            .child(price_label(page.price, side > 0, cx))
+                            .children(stats),
                     )
                     .children(
                         self.render_types(page, cx)
@@ -753,11 +939,41 @@ impl DeckEditor {
                         // Readable on any art.
                         .bg(theme.background.opacity(0.6))
                         .children(buy)
-                        .child(export)
-                        .child(more),
+                        .map(|actions| match &self.preview {
+                            Some(preview) => {
+                                actions.children(self.render_preview_actions(preview, cx))
+                            }
+                            None => actions.children(visibility).child(export).child(more),
+                        }),
                 ),
             )
             .into_any_element()
+    }
+
+    /// For a deck that isn't the user's: making it theirs, and seeing it
+    /// where it is, or liking it.
+    fn render_preview_actions(&self, preview: &Preview, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let first = match &preview.origin {
+            Origin::Site { name, url, .. } => {
+                let url = url.clone();
+                let open = Button::new("deck-site")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .tooltip(format!("Open on {name}"))
+                    .on_click(move |_, _, cx| cx.open_url(&url));
+                Some(open.into_any_element())
+            }
+            Origin::Person(_) => self.render_like(cx),
+        };
+        let save = Button::new("deck-save")
+            .primary()
+            .small()
+            .icon(IconName::Plus)
+            .label("Add to my decks")
+            .loading(self.saving)
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        first.into_iter().chain([save.into_any_element()]).collect()
     }
 
     /// How many cards of each type are in the deck, `None` without cards.
@@ -799,19 +1015,26 @@ impl DeckEditor {
     /// What to show of the deck, and how.
     fn render_toolbar(&self, page: &DeckPage, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity().downgrade();
+        let shown = self.shown_pane(cx);
+        let has_combos = Combos::global(cx).is_some();
+        let panes: Vec<Pane> = (self.panes(cx).iter().copied())
+            .filter(|p| *p != Pane::Combos || has_combos)
+            .collect();
+        let labels: Vec<&'static str> = panes.iter().map(|p| p.label()).collect();
         let pane = ui::segmented(
             "deck-pane",
-            &Pane::ALL.map(Pane::label),
-            (Pane::ALL.iter().position(|p| *p == self.pane)).unwrap_or(0),
-            move |i, _, cx| {
-                let _ = this.update(cx, |this, cx| this.set_pane(Pane::ALL[i], cx));
+            &labels,
+            (panes.iter().position(|p| *p == shown)).unwrap_or(0),
+            move |i, window, cx| {
+                let _ = this.update(cx, |this, cx| this.set_pane(panes[i], window, cx));
             },
             cx,
         );
-        let actions = match self.pane {
+        let actions = match shown {
             Pane::Cards => self.render_view_menus(cx),
-            Pane::Tokens => Vec::new(),
-            Pane::Primer => self.render_primer_actions(page, cx),
+            Pane::Tokens | Pane::Combos => Vec::new(),
+            Pane::Primer if self.editable() => self.render_primer_actions(page, cx),
+            Pane::Primer | Pane::Comments => Vec::new(),
         };
         h_flex()
             .flex_none()
@@ -1035,10 +1258,15 @@ impl Render for DeckEditor {
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(match self.pane {
+                    .child(match self.shown_pane(cx) {
                         Pane::Cards => self.render_cards(&page, cx),
                         Pane::Tokens => fading(self.render_tokens(&page, cx), cx),
+                        Pane::Combos => fading(self.render_combos(cx), cx),
                         Pane::Primer => fading(self.render_primer(&page, cx), cx),
+                        Pane::Comments => {
+                            let comments = div().size_full().children(self.comments.clone());
+                            fading(comments.into_any_element(), cx)
+                        }
                     })
                     .child(self.render_sidebar(&page, window, cx)),
             )

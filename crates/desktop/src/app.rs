@@ -20,11 +20,12 @@ use mooligan_core::news::Feed;
 use mooligan_core::sets::CardSet;
 
 use crate::account_dialog;
+use crate::buildable_view::{BuildableEvent, BuildableView, DeckSource};
 use crate::card_detail::{CardDetailView, DeckSlot, DetailEvent, PANEL_WIDTH};
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
 use crate::collection_view::{CollectionEvent, CollectionView, Source};
-use crate::deck_editor::{DeckEditor, EditorEvent};
+use crate::deck_editor::{DeckEditor, EditorEvent, Preview};
 use crate::decks_view::{DecksEvent, DecksView};
 use crate::filter_bar::FilterBar;
 use crate::friends::Friends;
@@ -33,6 +34,7 @@ use crate::home_view::{HomeEvent, HomeView};
 use crate::image_cache::LruImageCache;
 use crate::preferences::{self, Preferences};
 use crate::profile_view::{ProfileEvent, ProfileView};
+use crate::public_view::{PublicDecksView, PublicEvent};
 use crate::search_view::{SearchEvent, SearchView};
 use crate::set_page::{SetPage, SetPageEvent};
 use crate::sets_view::{SetsEvent, SetsView};
@@ -232,12 +234,29 @@ enum Content {
     NoCatalog(OpenError),
 }
 
+/// The pages of the Decks tab, besides that of a deck.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecksPage {
+    /// The user's.
+    Own,
+    /// Those there are cards for.
+    Buildable,
+    /// Those people let everyone see.
+    Public,
+}
+
 /// The tabs of the user's own data, when the user database opened.
 struct UserViews {
     user: UserData,
     decks: Entity<DecksView>,
     collection: Entity<CollectionView>,
     editor: Option<Entity<DeckEditor>>,
+    /// Made when it's first opened. A search goes on behind other pages.
+    buildable: Option<Entity<BuildableView>>,
+    /// Likewise. It goes when the user signs out.
+    public: Option<Entity<PublicDecksView>>,
+    /// What the Decks tab shows, below the editor.
+    decks_page: DecksPage,
     account: Entity<AccountSync>,
     friends: Entity<Friends>,
     friends_view: Entity<FriendsView>,
@@ -423,7 +442,10 @@ impl MooliganApp {
     fn show_list(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ready) = self.ready() {
             match (tab, &mut ready.user) {
-                (Tab::Decks, Ok(views)) => views.editor = None,
+                (Tab::Decks, Ok(views)) => {
+                    views.editor = None;
+                    views.decks_page = DecksPage::Own;
+                }
                 (Tab::Sets, _) => ready.set_page = None,
                 _ => {}
             }
@@ -451,7 +473,9 @@ impl MooliganApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> UserViews {
-        let decks = cx.new(|cx| DecksView::new(user.clone(), decoded.clone(), cx));
+        let account = cx.new(|cx| AccountSync::new(user.clone(), account, cx));
+        let friends = cx.new(|cx| Friends::new(account.clone(), user.clone(), cx));
+        let decks = cx.new(|cx| DecksView::new(user.clone(), friends.clone(), decoded.clone(), cx));
         let collection = cx
             .new(|cx| CollectionView::new(user.clone(), Source::Own, decoded.clone(), window, cx));
         subscriptions.push(cx.subscribe_in(
@@ -459,21 +483,35 @@ impl MooliganApp {
             window,
             |this, _, event, window, cx| match event {
                 DecksEvent::Open(id) => this.open_deck(id.clone(), window, cx),
+                DecksEvent::Build => this.open_buildable(window, cx),
+                DecksEvent::Public => this.open_public(window, cx),
             },
         ));
         subscriptions.push(cx.subscribe(&collection, |this, _, event, cx| match event {
             CollectionEvent::OpenCard(id) => this.open_card(id, None, cx),
         }));
-        let account = cx.new(|cx| AccountSync::new(user.clone(), account, cx));
         subscriptions.push(cx.observe(&account, |this, account, cx| {
-            // A profile is an account's, so its page goes with the sign-in.
+            // A profile is an account's, so its page goes with the sign-in, and
+            // so do other people's decks.
             // The focus stays: this may come from the account dialog.
             if account.read(cx).link().is_none()
                 && let Some(ready) = this.ready()
-                && ready.tab == Tab::Profile
             {
-                ready.tab = Tab::Home;
-                ready.home.update(cx, |home, cx| home.show(cx));
+                if ready.tab == Tab::Profile {
+                    ready.tab = Tab::Home;
+                    ready.home.update(cx, |home, cx| home.show(cx));
+                }
+                if let Ok(views) = &mut ready.user {
+                    views.public = None;
+                    if views.decks_page == DecksPage::Public {
+                        views.decks_page = DecksPage::Own;
+                    }
+                    let someones = |e: &Entity<DeckEditor>| e.read(cx).standing().is_some();
+                    if views.editor.as_ref().is_some_and(someones) {
+                        views.editor = None;
+                        ready.detail = None;
+                    }
+                }
             }
             cx.notify();
         }));
@@ -485,7 +523,6 @@ impl MooliganApp {
                 }
             }
         }));
-        let friends = cx.new(|cx| Friends::new(account.clone(), user.clone(), cx));
         let friends_view = cx
             .new(|cx| FriendsView::new(friends.clone(), user.clone(), decoded.clone(), window, cx));
         subscriptions.push(
@@ -511,6 +548,9 @@ impl MooliganApp {
             decks,
             collection,
             editor: None,
+            buildable: None,
+            public: None,
+            decks_page: DecksPage::Own,
             account,
             friends,
             friends_view,
@@ -565,6 +605,11 @@ impl MooliganApp {
     }
 
     #[cfg(test)]
+    pub fn public_decks(&self) -> Entity<PublicDecksView> {
+        self.user_views_for_test().public.clone().unwrap()
+    }
+
+    #[cfg(test)]
     pub fn detail(&self) -> Option<Entity<CardDetailView>> {
         match &self.content {
             Content::Ready(ready) => ready.detail.clone(),
@@ -589,6 +634,7 @@ impl MooliganApp {
                 && let Ok(user) = &mut ready.user
             {
                 user.editor = None;
+                user.decks_page = DecksPage::Own;
             }
             // Likewise for Sets.
             if tab == Tab::Sets {
@@ -662,19 +708,103 @@ impl MooliganApp {
         let Some(ready) = self.ready() else { return };
         let (catalog, decoded) = (ready.catalog.clone(), ready.decoded.clone());
         let Ok(views) = &mut ready.user else { return };
-        let user = views.user.clone();
-        let editor = cx.new(|cx| DeckEditor::new(user, catalog, id, decoded, window, cx));
-        cx.subscribe(&editor, |this, editor, event, cx| match event {
-            EditorEvent::Back => this.close_deck(&editor, cx),
-            EditorEvent::OpenCard { card_id, slot } => {
-                let deck_id = editor.read(cx).deck_id().to_string();
-                let slot = slot.clone().map(|slot| DeckSlot { deck_id, slot });
-                this.open_card(card_id, slot, cx);
-            }
-        })
+        let (user, friends) = (views.user.clone(), views.friends.clone());
+        let editor = cx.new(|cx| DeckEditor::new(user, friends, catalog, id, decoded, window, cx));
+        self.show_editor(editor, window, cx);
+    }
+
+    /// A deck that isn't the user's, in the same page as theirs.
+    fn open_preview(&mut self, preview: Preview, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let (catalog, decoded) = (ready.catalog.clone(), ready.decoded.clone());
+        let Ok(views) = &mut ready.user else { return };
+        let (user, friends) = (views.user.clone(), views.friends.clone());
+        let editor =
+            cx.new(|cx| DeckEditor::preview(user, friends, catalog, preview, decoded, window, cx));
+        self.show_editor(editor, window, cx);
+    }
+
+    fn show_editor(
+        &mut self,
+        editor: Entity<DeckEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event, window, cx| match event {
+                EditorEvent::Back => this.close_deck(editor, cx),
+                EditorEvent::Open(id) => this.open_deck(id.clone(), window, cx),
+                EditorEvent::OpenCard { card_id, slot } => {
+                    let deck_id = editor.read(cx).deck_id().to_string();
+                    let slot = slot.clone().map(|slot| DeckSlot { deck_id, slot });
+                    this.open_card(card_id, slot, cx);
+                }
+            },
+        )
         .detach();
+        let Some(ready) = self.ready() else { return };
+        let Ok(views) = &mut ready.user else { return };
         views.editor = Some(editor);
         ready.tab = Tab::Decks;
+        cx.notify();
+    }
+
+    fn open_buildable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = cx.try_global::<DeckSource>().cloned() else {
+            return;
+        };
+        let Some(ready) = self.ready() else { return };
+        let decoded = ready.decoded.clone();
+        let Ok(views) = &mut ready.user else { return };
+        views.decks_page = DecksPage::Buildable;
+        if views.buildable.is_none() {
+            let user = views.user.clone();
+            let view = cx.new(|cx| BuildableView::new(user, source, decoded, window, cx));
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                BuildableEvent::Preview(preview) => this.open_preview(preview.clone(), window, cx),
+                BuildableEvent::Back => {
+                    if let Some(ready) = this.ready()
+                        && let Ok(views) = &mut ready.user
+                    {
+                        views.decks_page = DecksPage::Own;
+                        cx.notify();
+                    }
+                }
+            })
+            .detach();
+            views.buildable = Some(view);
+        }
+        cx.notify();
+    }
+
+    fn open_public(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let decoded = ready.decoded.clone();
+        let Ok(views) = &mut ready.user else { return };
+        views.decks_page = DecksPage::Public;
+        if let Some(view) = &views.public {
+            // As it was left, until what's new is there.
+            view.update(cx, |view, cx| view.reload(cx));
+        } else {
+            let (user, friends) = (views.user.clone(), views.friends.clone());
+            let view = cx.new(|cx| PublicDecksView::new(user, friends, decoded, window, cx));
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                PublicEvent::Open(id) => this.open_deck(id.clone(), window, cx),
+                PublicEvent::Preview(preview) => this.open_preview(preview.clone(), window, cx),
+                PublicEvent::Back => {
+                    if let Some(ready) = this.ready()
+                        && let Ok(views) = &mut ready.user
+                    {
+                        views.decks_page = DecksPage::Own;
+                        cx.notify();
+                    }
+                }
+            })
+            .detach();
+            views.public = Some(view);
+        }
         cx.notify();
     }
 
@@ -683,6 +813,12 @@ impl MooliganApp {
             && let Ok(views) = &mut ready.user
             && views.editor.as_ref() == Some(editor)
         {
+            if let Some(view) = views.public.clone()
+                && let Some((owner, deck, stats)) = editor.read(cx).standing()
+            {
+                let (owner, deck) = (owner.to_string(), deck.to_string());
+                view.update(cx, |view, cx| view.set_stats(&owner, &deck, stats, cx));
+            }
             views.editor = None;
             ready.detail = None;
             cx.notify();
@@ -792,6 +928,15 @@ impl Render for MooliganApp {
         }
         if let Ok(views) = &ready.user {
             (views.profile).update(cx, |profile, _| profile.set_width(grid_width));
+            (views.collection).update(cx, |collection, _| collection.set_width(grid_width));
+            (views.friends_view).update(cx, |friends, cx| friends.set_width(grid_width, cx));
+            (views.decks).update(cx, |decks, _| decks.set_width(grid_width));
+            if let Some(buildable) = &views.buildable {
+                buildable.update(cx, |buildable, _| buildable.set_width(grid_width));
+            }
+            if let Some(public) = &views.public {
+                public.update(cx, |public, _| public.set_width(grid_width));
+            }
             if let Some(editor) = &views.editor {
                 editor.update(cx, |editor, _| editor.set_width(grid_width));
             }
@@ -847,10 +992,17 @@ impl Render for MooliganApp {
                 Some(page) => page.clone().into_any_element(),
                 None => ready.sets.clone().into_any_element(),
             },
-            (Tab::Decks, Ok(views)) => match &views.editor {
-                Some(editor) => editor.clone().into_any_element(),
-                None => views.decks.clone().into_any_element(),
-            },
+            (Tab::Decks, Ok(views)) => {
+                let page = match views.decks_page {
+                    _ if views.editor.is_some() => {
+                        views.editor.clone().map(|e| e.into_any_element())
+                    }
+                    DecksPage::Own => None,
+                    DecksPage::Buildable => views.buildable.clone().map(|v| v.into_any_element()),
+                    DecksPage::Public => views.public.clone().map(|v| v.into_any_element()),
+                };
+                page.unwrap_or_else(|| views.decks.clone().into_any_element())
+            }
             (Tab::Collection, Ok(views)) => views.collection.clone().into_any_element(),
             (Tab::Friends, Ok(views)) => views.friends_view.clone().into_any_element(),
             (Tab::Profile, Ok(views)) => views.profile.clone().into_any_element(),

@@ -3,12 +3,15 @@
 mod account_dialog;
 mod app;
 mod art_picker;
+mod buildable_view;
 mod card_detail;
 mod card_grid;
 mod catalog;
 mod collection_view;
+mod combos;
 mod deck_editor;
 mod deck_name;
+mod deck_stats;
 mod decks_view;
 mod dialogs;
 mod filter_bar;
@@ -21,6 +24,8 @@ mod mana;
 mod preferences;
 mod price_chart;
 mod profile_view;
+mod public_view;
+mod query_box;
 mod search_view;
 mod set_page;
 mod sets_view;
@@ -31,18 +36,23 @@ mod sync;
 mod tests;
 mod ui;
 mod user_data;
+mod username_dialog;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
 use gpui_kit::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions,
     px, size,
 };
+use mooligan_core::buildable::{Archidekt, Store};
+use mooligan_core::combos::CommanderSpellbook;
 use mooligan_core::news::Feed;
 use mooligan_core::sync::{TokenStore, client};
 
 use crate::app::{MooliganApp, Startup, Tab};
+use crate::buildable_view::DeckSource;
 use crate::catalog::Catalog;
 use crate::user_data::UserData;
 
@@ -102,13 +112,18 @@ fn main() {
         .filter(|s| !s.trim().is_empty())
         .or_else(client::default_server);
     // The user database attaches the catalog, so it needs one.
+    let path = args.user_db.clone().unwrap_or_else(|| {
+        args.db.parent().map_or_else(
+            || PathBuf::from("user.sqlite"),
+            |dir| dir.join("user.sqlite"),
+        )
+    });
+    let source = DeckSource {
+        site: Arc::new(Archidekt),
+        store: path.with_file_name(Store::FILE),
+    };
+    let combos = path.with_file_name(mooligan_core::combos::Store::FILE);
     let user = catalog.is_ok().then(|| {
-        let path = args.user_db.clone().unwrap_or_else(|| {
-            args.db.parent().map_or_else(
-                || PathBuf::from("user.sqlite"),
-                |dir| dir.join("user.sqlite"),
-            )
-        });
         let user =
             UserData::open(&path, &args.db).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok((
@@ -149,6 +164,8 @@ fn main() {
             fonts::init(cx);
             image_cache::init(cx);
             user_data::init(cx);
+            cx.set_global(source);
+            combos::init(Arc::new(CommanderSpellbook), combos, cx);
 
             app::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

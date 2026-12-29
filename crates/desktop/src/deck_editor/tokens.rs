@@ -11,9 +11,9 @@ use gpui_kit::{
 };
 use mooligan_core::decks::tokens::Token;
 
-use super::cards::{PADDING, TILE_GAP, tiles};
+use super::cards::PADDING;
 use super::{DeckEditor, SIDEBAR_WIDTH};
-use crate::card_grid;
+use crate::card_grid::{self, TILE_GAP, tiles};
 use crate::user_data::DeckPage;
 
 impl DeckEditor {

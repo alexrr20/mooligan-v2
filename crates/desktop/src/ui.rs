@@ -208,15 +208,17 @@ pub fn notify_error(message: impl Into<SharedString>, window: &mut Window, cx: &
 /// open a menu, so the two line up wherever they sit side by side.
 pub const CONTROL_HEIGHT: Pixels = px(30.);
 
+/// A toolbar button, sized like a [`segmented`] control and a [`dropdown`]:
+/// same height, same label text, so they line up side by side.
+pub fn button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    use gpui_kit::component::Sizable as _;
+    Button::new(id).xsmall().h(CONTROL_HEIGHT).px(px(10.))
+}
+
 /// A button that opens a menu, sized like a [`segmented`] control: same
 /// height, same label text. Add the label, icon and menu.
 pub fn dropdown(id: impl Into<gpui_kit::ElementId>) -> Button {
-    use gpui_kit::component::Sizable as _;
-    Button::new(id)
-        .xsmall()
-        .h(CONTROL_HEIGHT)
-        .px(px(10.))
-        .dropdown_caret(true)
+    button(id).dropdown_caret(true)
 }
 
 /// A one-line text box, as tall as the other controls ([`CONTROL_HEIGHT`]).
@@ -224,9 +226,9 @@ pub fn text_box(
     state: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
 ) -> gpui_kit::component::input::Input {
     use gpui_kit::component::Sizable as _;
-    gpui_kit::component::input::Input::new(state)
-        .small()
-        .h(CONTROL_HEIGHT)
+    let input = gpui_kit::component::input::Input::new(state).small();
+    // `Input` has its own `h`, which one-line inputs ignore; this sets the style.
+    gpui_kit::Styled::h(input, CONTROL_HEIGHT)
 }
 
 /// Size of the icons in a segmented control. The bundled ones are drawn on a

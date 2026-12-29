@@ -7,13 +7,17 @@
 //! Refreshing happens after every sync that went through, when the Friends
 //! tab is opened, and after each action. The blocking work is
 //! [`Backend`](crate::sync::Backend)'s.
+//!
+//! Public decks are only looked at online: [`Friends::ask`] asks for them, and
+//! nothing is kept but how the account's own are doing, in the snapshot.
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Subscription, Task};
 use mooligan_core::friends::Snapshot;
+use mooligan_core::sync::ApiError;
 use mooligan_core::sync::account::{Identity, Link};
 use mooligan_core::sync::protocol::ErrorCode;
 
-use crate::sync::{AccountEvent, AccountSync, Acted, Failure, FailureKind, FriendAction};
+use crate::sync::{AccountEvent, AccountSync, Acted, Failure, FailureKind, FriendAction, Server};
 use crate::user_data::{UserData, run};
 
 pub struct Friends {
@@ -72,6 +76,16 @@ impl Friends {
 
     pub fn signed_in(&self) -> bool {
         self.identity.is_some()
+    }
+
+    /// The signed-in account's id.
+    pub fn me(&self) -> Option<&str> {
+        self.identity.as_ref().map(|i| i.account_id.as_str())
+    }
+
+    /// The signed-in account's username, once it has one and it's known here.
+    pub fn username(&self) -> Option<&str> {
+        self.snapshot()?.profile.username.as_deref()
     }
 
     /// What was last fetched; `None` while signed out or before the first
@@ -234,6 +248,41 @@ impl Friends {
                 this.refresh(cx);
             });
             result
+        })
+    }
+
+    /// Ask the server something about public decks. Once that sign-in is over,
+    /// so is what was asked for: the task fails then, whatever the answer.
+    pub fn ask<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&dyn Server) -> Result<T, ApiError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T, Failure>> {
+        let signed_out = || Failure::new(FailureKind::SignedOut, "you're signed out");
+        let Some(identity) = self.identity.clone() else {
+            return Task::ready(Err(signed_out()));
+        };
+        let backend = self.account.read(cx).backend();
+        let epoch = self.epoch;
+        let work = cx.background_spawn({
+            let identity = identity.clone();
+            async move { backend.ask(&identity, ask) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let current = this.update(cx, |this, cx| {
+                if epoch != this.epoch {
+                    return false;
+                }
+                if let Err(failure) = &result {
+                    this.lost(&identity, failure, cx);
+                }
+                true
+            });
+            match current {
+                Ok(true) => result,
+                _ => Err(signed_out()),
+            }
         })
     }
 

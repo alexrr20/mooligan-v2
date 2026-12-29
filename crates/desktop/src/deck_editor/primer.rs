@@ -19,7 +19,7 @@ use crate::ui;
 use crate::user_data::{DeckPage, Revision, run_in, write_in};
 
 /// The widest the text gets, to stay readable.
-const TEXT_WIDTH: f32 = 720.;
+pub(super) const TEXT_WIDTH: f32 = 720.;
 
 const EXAMPLE: &str = "How does the deck win? What's a good opening hand?\n\n\
     ## Mulligans\n\nKeep two lands and a [[Llanowar Elves]].";
@@ -229,6 +229,10 @@ impl DeckEditor {
                         .text_color(cx.theme().muted_foreground)
                         .child("Markdown works. Put a card's name in [[double brackets]] to link to it."),
                 )
+                .into_any_element();
+        }
+        if page.list.deck.description.trim().is_empty() && !self.editable() {
+            return super::empty("No primer", "Whoever made the deck didn't write one.", cx)
                 .into_any_element();
         }
         if page.list.deck.description.trim().is_empty() {

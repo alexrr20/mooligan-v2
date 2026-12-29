@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
@@ -1137,6 +1137,47 @@ pub fn confirm(
     cx: &mut App,
     on_ok: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    ask(
+        ButtonVariant::Danger,
+        title,
+        description,
+        ok,
+        window,
+        cx,
+        on_ok,
+    )
+}
+
+/// Ask before doing something that isn't destructive, but that the user should
+/// know the consequences of.
+pub fn propose(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    ok: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    ask(
+        ButtonVariant::Primary,
+        title,
+        description,
+        ok,
+        window,
+        cx,
+        on_ok,
+    )
+}
+
+fn ask(
+    button: ButtonVariant,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    ok: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
     let title = title.into();
     let description = description.into();
     let ok = ok.into();
@@ -1148,7 +1189,7 @@ pub fn confirm(
             .description(description.clone())
             .confirm()
             .ok_text(ok.clone())
-            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+            .ok_variant(button)
             .on_ok(move |_, window, cx| {
                 on_ok(window, cx);
                 true

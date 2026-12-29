@@ -61,8 +61,12 @@ getrandom = "0.4"
 [profile.dev]
 debug = "line-tables-only"
 
+# GPUI too: unoptimized, drawing a frame of the collection's grid takes about
+# 19 ms, and scrolling stutters. Optimized, it takes 4 ms. Higher levels don't
+# make it faster, only the first build slower.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
