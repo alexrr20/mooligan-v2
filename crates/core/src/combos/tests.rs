@@ -176,6 +176,68 @@ fn combos_need_cards_of_a_kind() {
 }
 
 #[test]
+fn combos_can_need_several_copies() {
+    let conn = catalog();
+    let id = deck(&conn, Some("commander"));
+    let two = |mut combo: Value| {
+        combo["uses"][0]["quantity"] = 2.into();
+        combo
+    };
+    let kinds = |id, n: u32, query| {
+        let mut combo = needing(combo(id, 1, &["o-guide"]), 1, "Scout", Some(query));
+        combo["requires"][0]["quantity"] = n.into();
+        combo
+    };
+    let look = |combo| {
+        let found = look(&conn, &store_with(vec![combo]), &id);
+        let near: Vec<String> = (found.near.iter())
+            .map(|n| n.lack.name().to_string())
+            .collect();
+        (found.included.len(), near)
+    };
+    let none = || Vec::<String>::new();
+    let guides = || two(combo("guides", 1, &["o-guide", "o-krenko"]));
+    let bolts = || two(combo("bolts", 1, &["o-bolt", "o-krenko"]));
+
+    assert_eq!(look(guides()), (0, vec!["Goblin Guide".into()]));
+    assert_eq!(look(bolts()), (0, none()), "two away");
+    // The only one is used by name.
+    assert_eq!(look(kinds("one", 1, "t:scout")), (0, vec!["Scout".into()]));
+    assert_eq!(look(kinds("two", 2, "t:scout")), (0, none()), "two away");
+
+    add_card(&conn, &id, &Slot::new(Board::Main, "guide"), 1).unwrap();
+    assert_eq!(look(guides()), (1, none()));
+    assert_eq!(look(kinds("one", 1, "t:scout")), (1, none()), "the other");
+    assert_eq!(look(kinds("two", 2, "t:scout")), (0, vec!["Scout".into()]));
+    assert_eq!(look(kinds("three", 3, "t:scout")), (0, none()));
+}
+
+#[test]
+fn a_snapshot_stays_as_it_is_during_an_update() {
+    let path = std::env::temp_dir().join(format!("mooligan-combos-{}", uuid::Uuid::now_v7()));
+    let first = Site(vec![combo("one", 1, &["o-guide"])], "a");
+    let mut writer = Store::open(&path).unwrap();
+    update(&mut writer, &first, |_| ()).unwrap();
+
+    let reader = Store::open(&path).unwrap();
+    let key = || reader.text(1).unwrap().key;
+    let snapshot = reader.snapshot().unwrap();
+    assert_eq!(key(), "one");
+    let second = needing(combo("two", 1, &["o-bolt"]), 1, "Goblin", None);
+    update(&mut writer, &Site(vec![second], "b"), |_| ()).unwrap();
+    assert_eq!(key(), "one");
+    assert!(reader.kinds().unwrap().is_empty());
+    assert!(reader.needs(1).unwrap().is_empty());
+    drop(snapshot);
+    assert_eq!(key(), "two");
+
+    drop((reader, writer));
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    }
+}
+
+#[test]
 fn an_empty_deck_has_none() {
     let conn = catalog();
     let id = create_deck(&conn, "Empty", None).unwrap().id;
@@ -237,4 +299,24 @@ fn a_file_can_be_gzipped() {
         assert_eq!(store.info().unwrap().unwrap().combos, 1);
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_gzipped_file_can_come_in_pieces() {
+    struct Bytewise(Cursor<Vec<u8>>);
+    impl std::io::Read for Bytewise {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    zip.write_all(b"{}").unwrap();
+    for bytes in [zip.finish().unwrap(), b"{}".to_vec()] {
+        let mut text = String::new();
+        (read::unzipped(Bytewise(Cursor::new(bytes))).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "{}");
+    }
 }

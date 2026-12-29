@@ -37,7 +37,7 @@ pub use store::Store;
 
 use crate::decks::price::cheapest;
 use crate::decks::shopping::{Missing, listed_name};
-use crate::groups::{self, Group};
+use crate::groups::{self, Group, Kind};
 use crate::model::Marketplace;
 use crate::model::format;
 use crate::search::commander_sql;
@@ -55,6 +55,9 @@ pub enum Error {
     Group(#[from] groups::Error),
     #[error(transparent)]
     Site(#[from] deck_sites::Error),
+    /// There's no building with the cards of a group of those to get.
+    #[error("{0} is for cards you want, not ones you have")]
+    Wanted(String),
     /// It said so not long ago, and asking again makes it last longer.
     #[error("Archidekt is getting too many requests; try again in {}", minutes(*.0))]
     Wait(u32),
@@ -82,7 +85,7 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// The collection, or a group of it.
+    /// The collection, or a group of owned cards.
     pub fn load(conn: &Connection, group: Option<&str>) -> Result<Pool, Error> {
         let collection = copies(
             conn,
@@ -99,6 +102,9 @@ impl Pool {
         };
         let group =
             groups::group(conn, id)?.ok_or_else(|| groups::Error::NotFound(id.to_string()))?;
+        if group.kind == Kind::Wanted {
+            return Err(Error::Wanted(group.name));
+        }
         let copies = copies(
             conn,
             "SELECT oracle_id, min(sum(quantity), ?1) FROM group_cards

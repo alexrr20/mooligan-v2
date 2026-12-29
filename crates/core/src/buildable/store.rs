@@ -341,11 +341,14 @@ impl Store {
         cards: &[Card],
     ) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        // Its cards go with it.
-        tx.execute("DELETE FROM decks WHERE id = ?1", [deck.id])?;
+        // One that was there stays, with the cards it was found for.
         tx.execute(
             "INSERT INTO decks (id, name, owner, views, likes, comments, text, read_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET
+                name = excluded.name, owner = excluded.owner, views = excluded.views,
+                likes = excluded.likes, comments = excluded.comments,
+                text = excluded.text, read_at = excluded.read_at",
             params![
                 deck.id,
                 deck.name,
@@ -357,6 +360,7 @@ impl Store {
                 ids::now_ms()
             ],
         )?;
+        tx.execute("DELETE FROM cards WHERE deck = ?1", [deck.id])?;
         for card in cards {
             tx.prepare_cached(
                 "INSERT INTO cards (deck, oracle_id, card_id, quantity, commander, basic)

@@ -292,13 +292,14 @@ fn without_sideboard(text: &str) -> String {
 /// The cards of a deck; none if it isn't one that can be built: it isn't legal,
 /// or has cards the catalog doesn't.
 fn cards(conn: &Connection, text: &str) -> Result<Vec<Card>, Error> {
-    let list = decklist::parse(text);
+    let mut list = decklist::parse(text);
+    // Those that aren't in the deck don't have to be in the catalog either.
+    (list.entries).retain(|e| e.board != Board::Maybe && e.quantity > 0);
     let resolved = decklist::resolve(conn, &list)?;
     if !list.errors.is_empty() || !resolved.unresolved.is_empty() {
         return Ok(Vec::new());
     }
     let entries: Vec<legality::Entry> = (resolved.entries.into_iter())
-        .filter(|e| e.entry.board != Board::Maybe && e.entry.quantity > 0)
         .map(|e| legality::Entry {
             board: e.entry.board,
             card_id: e.card_id,

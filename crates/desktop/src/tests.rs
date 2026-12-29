@@ -5257,6 +5257,73 @@ fn decks_for_an_old_collection_are_not_shown(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_search_without_new_decks_is_for_the_cards_there_are(cx: &mut TestAppContext) {
+    /// Has decks only the first time.
+    #[derive(Default)]
+    struct Once(Decks);
+    impl buildable::Site for Once {
+        fn popular(&self, having: &Having) -> Result<Vec<Listing>, deck_sites::Error> {
+            let first = self.0.0.lock().unwrap().is_empty();
+            let decks = self.0.popular(having)?;
+            Ok(if first { decks } else { Vec::new() })
+        }
+
+        fn deck(&self, id: i64) -> Result<SiteDeck, deck_sites::Error> {
+            self.0.deck(id)
+        }
+    }
+    let mut ui = building(cx, Arc::new(Once::default()));
+    let lead = |ui: &mut Ui| {
+        ui.click("buildable-commander");
+        ui.input("card a");
+        ui.press("enter");
+    };
+    lead(&mut ui);
+    ui.click("buildable-search");
+    ui.sees("Far Off");
+    ui.edit(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+             INSERT INTO collection_cards (id, card_id, oracle_id, quantity, created_at, updated_at)
+             SELECT 'new ' || i, 'new ' || i, 'new ' || i, 1, 0, 0 FROM n",
+        )
+        .unwrap();
+    });
+    ui.sees("has changed a lot");
+    ui.click("buildable-search");
+    ui.sees("No new decks this time");
+    ui.sees_no("has changed a lot");
+}
+
+/// A popular deck can come before one there's more of.
+#[gpui_kit::test]
+fn only_decks_there_is_enough_of_are_shown(cx: &mut TestAppContext) {
+    struct Popular(Decks);
+    impl buildable::Site for Popular {
+        fn popular(&self, having: &Having) -> Result<Vec<Listing>, deck_sites::Error> {
+            self.0.popular(having)
+        }
+
+        fn deck(&self, id: i64) -> Result<SiteDeck, deck_sites::Error> {
+            let mut deck = self.0.deck(id)?;
+            if id == 1 {
+                deck.likes = 1_000_000_000_000_000;
+            }
+            Ok(deck)
+        }
+    }
+    let mut ui = building(cx, Arc::new(Popular(Decks::default())));
+    ui.click("buildable-search");
+    ui.sees("2 decks");
+    let text = ui.text();
+    assert!(text.find("Far Off") < text.find("All There"), "{text}");
+    ui.click_id(("buildable-least", 3usize));
+    ui.sees("1 deck,");
+    ui.sees("All There");
+    ui.sees_no("Far Off");
+}
+
+#[gpui_kit::test]
 fn a_search_for_decks_can_fail(cx: &mut TestAppContext) {
     struct Busy;
     impl buildable::Site for Busy {

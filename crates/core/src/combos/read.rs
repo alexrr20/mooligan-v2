@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -75,9 +75,14 @@ pub fn open_file(path: &Path) -> Result<Download, Error> {
 }
 
 /// The file is gzipped, and so may be how it's sent.
-fn unzipped(body: impl Read + 'static) -> Result<Box<dyn Read>, Error> {
+pub(super) fn unzipped(body: impl Read + 'static) -> Result<Box<dyn Read>, Error> {
     let mut body = BufReader::with_capacity(BUF_SIZE, body);
-    Ok(match body.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+    // They may not come at once.
+    let mut start = Vec::new();
+    body.by_ref().take(2).read_to_end(&mut start)?;
+    let zipped = start == [0x1f, 0x8b];
+    let body = Cursor::new(start).chain(body);
+    Ok(match zipped {
         true => Box::new(MultiGzDecoder::new(body)),
         false => Box::new(body),
     })

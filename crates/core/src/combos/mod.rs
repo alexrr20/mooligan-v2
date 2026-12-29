@@ -176,6 +176,7 @@ enum Missing {
 /// connection to the user's database.
 pub fn find(conn: &Connection, store: &Store, list: &DeckList) -> Result<Found, Error> {
     let deck = Cards::new(list);
+    let _snapshot = store.snapshot()?;
     let kinds = store.kinds()?;
     let format = (list.deck.format.as_deref()).map_or(0, |f| format::bit(f).unwrap_or(0));
     // Commander Spellbook doesn't know every format.
@@ -191,16 +192,16 @@ pub fn find(conn: &Connection, store: &Store, list: &DeckList) -> Result<Found, 
             check: Vec::new(),
         };
         let mut missing = candidate.row.missing.take().map(Missing::Card);
-        let mut lacks = usize::from(missing.is_some());
+        let mut lacks = u32::from(missing.is_some());
         for need in store.needs(candidate.row.id)? {
             let kind = &kinds[&need.kind];
             let query = kind.query.as_deref();
             let name = kind.name.clone();
-            match has_kind.enough(need.kind, query, &need, &candidate.row.cards)? {
-                Some(true) => candidate.kinds.push(name),
+            match has_kind.short(need.kind, query, &need, &candidate.row.cards)? {
+                Some(0) => candidate.kinds.push(name),
                 None => candidate.check.push(name),
-                Some(false) => {
-                    lacks += 1;
+                Some(short) => {
+                    lacks += short;
                     missing = Some(Missing::Kind(name));
                 }
             }
@@ -230,7 +231,7 @@ pub fn find(conn: &Connection, store: &Store, list: &DeckList) -> Result<Found, 
         Ok(Combo {
             id: text.key,
             cards: (c.row.cards.iter())
-                .filter_map(|id| deck.shown.get(id.as_str()).map(|c| (*c).clone()))
+                .filter_map(|(id, _)| deck.shown.get(id.as_str()).map(|c| (*c).clone()))
                 .collect(),
             kinds: c.kinds,
             check: c.check,
@@ -354,15 +355,16 @@ impl<'a> Kinds<'a> {
         }
     }
 
-    /// Whether the deck has what a combo needs of a kind, besides the cards it
-    /// needs by name.
-    fn enough(
+    /// How many cards the deck lacks of what a combo needs of a kind, besides
+    /// the copies it needs by name, which are `used`. `None` if there's no
+    /// telling.
+    fn short(
         &mut self,
         kind: i64,
         query: Option<&str>,
         need: &store::Need,
-        used: &[String],
-    ) -> Result<Option<bool>, Error> {
+        used: &[(String, u32)],
+    ) -> Result<Option<u32>, Error> {
         if !self.known.contains_key(&kind) {
             let cards = match query {
                 Some(query) => self.search(query)?,
@@ -373,12 +375,15 @@ impl<'a> Kinds<'a> {
         let Some(cards) = &self.known[&kind] else {
             return Ok(None);
         };
+        let left = |id: &String| {
+            let used = used.iter().find(|(card, _)| card == id);
+            self.deck.copies[id.as_str()] - used.map_or(0, |(_, copies)| *copies)
+        };
         let copies: u32 = (cards.iter())
-            .filter(|id| !used.contains(id))
             .filter(|id| !need.commander || self.deck.commanders.contains(id.as_str()))
-            .map(|id| self.deck.copies[id.as_str()])
+            .map(left)
             .sum();
-        Ok(Some(copies >= need.quantity))
+        Ok(Some(need.quantity.saturating_sub(copies)))
     }
 
     /// The deck's cards a query finds; `None` for one that can't be run, such

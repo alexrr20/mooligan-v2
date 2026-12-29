@@ -275,6 +275,31 @@ fn a_group_is_built_from_but_the_collection_needs_no_buying() {
         Pool::load(&conn, Some(&bulk.id)),
         Err(Error::Group(groups::Error::NotFound(_)))
     ));
+
+    let wishes = groups::create(&conn, "Wishes", Kind::Wanted).unwrap();
+    assert!(matches!(
+        Pool::load(&conn, Some(&wishes.id)),
+        Err(Error::Wanted(_))
+    ));
+}
+
+/// Two searches can both be about to read a deck.
+#[test]
+fn a_deck_that_is_read_again_stays_found() {
+    let conn = user();
+    let temp = TempStore::new();
+    let site = Fake::default().with(KRENKO, 1, 5, krenko("1 Goblin Guide", 98));
+    assert_eq!(search_krenko(&site, &conn, &temp), 1);
+    let mut listing = site.listed[KRENKO][0].clone();
+    listing.views = 9;
+    let store = temp.open();
+    let cards = store.deck(1).unwrap().unwrap().cards;
+    store.put(&listing, 2, "", &cards[..1]).unwrap();
+    let pool = Pool::load(&conn, None).unwrap();
+    let decks = store.decks(&pool).unwrap();
+    assert_eq!(decks.len(), 1);
+    assert_eq!((decks[0].views, decks[0].likes), (9, 2));
+    assert_eq!(decks[0].cards, cards[..1]);
 }
 
 #[test]
@@ -304,7 +329,8 @@ fn decks_that_cannot_be_built_are_read_once() {
 fn a_sideboard_is_set_aside() {
     let conn = user();
     let temp = TempStore::new();
-    let text = krenko("", 99) + "\nSideboard\n1 Counterspell\n\nMaybeboard\n1 Llanowar Elves\n";
+    let text = krenko("", 99)
+        + "\nSideboard\n1 Counterspell\n1 Some New Card\n\nMaybeboard\n1 Llanowar Elves\n";
     let site = Fake::default().with(KRENKO, 1, 0, text);
     assert_eq!(search_krenko(&site, &conn, &temp), 1);
     let text = temp.open().text(1).unwrap().unwrap();
@@ -479,6 +505,30 @@ fn only_promising_decks_are_read() {
     let odds = odds::Odds::new(&conn, &Pool::load(&conn, None).unwrap()).unwrap();
     let deck = &site.listed[KRENKO][0];
     assert!(odds.promise(deck, 2) > odds.promise(deck, 1));
+}
+
+/// Both faces of a card can be Goblins.
+#[test]
+fn a_type_on_both_faces_counts_once() {
+    let promise = |type_line: &str| {
+        let conn = user();
+        goblins_and_an_elf(&conn);
+        conn.execute(
+            "UPDATE cards SET type_line = ?1 WHERE id = 'guide'",
+            [type_line],
+        )
+        .unwrap();
+        own(&conn, &[("guide", 1)]);
+        let mut site = Fake::default().with(KRENKO, 1, 5_000, "");
+        let mut deck = site.listed.remove(KRENKO).unwrap().remove(0);
+        deck.tags = vec!["Goblins".into()];
+        let pool = Pool::load(&conn, None).unwrap();
+        odds::Odds::new(&conn, &pool).unwrap().promise(&deck, 1)
+    };
+    assert_eq!(
+        promise("Creature — Goblin Scout // Creature — Goblin Scout"),
+        promise("Creature — Goblin Scout")
+    );
 }
 
 #[test]

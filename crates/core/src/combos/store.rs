@@ -9,14 +9,14 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
 use super::Error;
 use super::read::{self, Download, Variant};
 use crate::ids;
 use crate::model::{color, format};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const DROP: &str = "
 DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS cards; DROP TABLE IF EXISTS pieces;
@@ -35,6 +35,7 @@ CREATE TABLE pieces (
     commander INTEGER NOT NULL,
     PRIMARY KEY (card, combo)
 ) WITHOUT ROWID;
+CREATE INDEX pieces_by_combo ON pieces (combo);
 -- Kinds of cards, by Commander Spellbook's id. The query is Scryfall's.
 CREATE TABLE kinds (id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT);
 -- The kinds of cards the combos need besides.
@@ -80,9 +81,10 @@ pub(super) struct Row {
     pub identity: u8,
     pub formats: u32,
     pub popularity: u32,
-    /// Those that are, by Oracle id.
-    pub cards: Vec<String>,
-    /// The one that isn't.
+    /// Those that are, by Oracle id, with how many copies of the deck's it
+    /// takes.
+    pub cards: Vec<(String, u32)>,
+    /// The one that isn't, or not in enough copies: there's one too few.
     pub missing: Option<String>,
 }
 
@@ -135,6 +137,13 @@ impl Store {
             tx.commit()?;
         }
         Ok(Store { conn })
+    }
+
+    /// Until it's dropped, everything read is from one version of the file,
+    /// even if [`super::update`] replaces it meanwhile: ids are only good for
+    /// the version they're from.
+    pub(super) fn snapshot(&self) -> rusqlite::Result<Transaction<'_>> {
+        self.conn.unchecked_transaction()
     }
 
     /// `None` until something was downloaded.
@@ -209,8 +218,8 @@ impl Store {
         Ok(())
     }
 
-    /// The combos of which a deck has every card, or all but one, going by
-    /// Oracle ids. Not those that need another commander than the deck's.
+    /// The combos of which a deck has every card, or all but one copy of one,
+    /// going by Oracle ids. Not those that need another commander than the deck's.
     pub(super) fn candidates(
         &self,
         copies: &HashMap<&str, u32>,
@@ -225,7 +234,7 @@ impl Store {
             }
         }
 
-        let mut has: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        let mut has: BTreeMap<i64, Vec<(i64, u32)>> = BTreeMap::new();
         let mut stmt = (self.conn)
             .prepare_cached("SELECT combo, quantity, commander FROM pieces WHERE card = ?1")?;
         for (&card, oracle_id) in &cards {
@@ -233,7 +242,7 @@ impl Store {
             while let Some(r) = rows.next()? {
                 let (quantity, commander): (u32, bool) = (r.get(1)?, r.get(2)?);
                 if copies[oracle_id] >= quantity && (!commander || commanders.contains(oracle_id)) {
-                    has.entry(r.get(0)?).or_default().push(card);
+                    has.entry(r.get(0)?).or_default().push((card, quantity));
                 }
             }
         }
@@ -250,8 +259,13 @@ impl Store {
                 continue;
             }
             let missing = match has.len() < pieces {
-                true => match self.missing(id, &has, &cards)? {
-                    Some(card) => Some(card),
+                true => match self.missing(id, &has, &cards, copies)? {
+                    Some((card, oracle_id, copies)) => {
+                        if copies > 0 {
+                            has.push((card, copies));
+                        }
+                        Some(oracle_id)
+                    }
                     None => continue,
                 },
                 false => None,
@@ -262,36 +276,42 @@ impl Store {
                 identity: r.get(1)?,
                 formats: r.get(2)?,
                 popularity: r.get(3)?,
-                cards: has.iter().map(|c| cards[c].to_string()).collect(),
+                cards: has
+                    .iter()
+                    .map(|(c, n)| (cards[c].to_string(), *n))
+                    .collect(),
                 missing,
             });
         }
         Ok(found)
     }
 
-    /// The one card of a combo that isn't among `has`. `None` if adding a card
-    /// to the deck isn't what it takes: it's in there, but has to be the
-    /// commander.
+    /// The one card of a combo that isn't among `has`, with its Oracle id and
+    /// the copies there are in the deck. `None` if adding one isn't what it
+    /// takes: it needs more, or has to be the commander.
     fn missing(
         &self,
         combo: i64,
-        has: &[i64],
+        has: &[(i64, u32)],
         deck: &HashMap<i64, &str>,
-    ) -> rusqlite::Result<Option<String>> {
+        copies: &HashMap<&str, u32>,
+    ) -> rusqlite::Result<Option<(i64, String, u32)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT p.card, p.commander, c.oracle_id FROM pieces p JOIN cards c ON c.id = p.card
-             WHERE p.combo = ?1",
+            "SELECT p.card, p.quantity, p.commander, c.oracle_id
+             FROM pieces p JOIN cards c ON c.id = p.card WHERE p.combo = ?1",
         )?;
         let mut rows = stmt.query([combo])?;
         while let Some(r) = rows.next()? {
             let card: i64 = r.get(0)?;
-            if !has.contains(&card) {
-                let commander: bool = r.get(1)?;
-                return match commander || deck.contains_key(&card) {
-                    true => Ok(None),
-                    false => r.get(2).map(Some),
-                };
+            if has.iter().any(|(c, _)| *c == card) {
+                continue;
             }
+            let (quantity, commander): (u32, bool) = (r.get(1)?, r.get(2)?);
+            let there = deck.get(&card).map_or(0, |oracle_id| copies[oracle_id]);
+            return match commander || there + 1 < quantity {
+                true => Ok(None),
+                false => Ok(Some((card, r.get(3)?, there))),
+            };
         }
         Ok(None)
     }

@@ -371,18 +371,18 @@ fn remove(
     window: &mut Window,
     cx: &mut Context<InputState>,
 ) {
-    let removed = tags::removal(&state.value(), range);
+    let (removed, space) = tags::removal(&state.value(), range);
     let selected = state.selected_range();
     let moved = |at: usize| {
         if at >= removed.end {
-            at - removed.len()
+            at - removed.len() + space.len()
         } else {
             at.min(removed.start)
         }
     };
     let after = moved(selected.start)..moved(selected.end);
     state.set_selected_range(removed, cx);
-    state.replace("", window, cx);
+    state.replace(space, window, cx);
     state.set_selected_range(after, cx);
 }
 
@@ -546,6 +546,19 @@ mod tests {
         ui.press("cmd-z");
         assert_eq!(ui.query(), "bolt t:creature c:r");
         assert_eq!(ui.tags(), ["t:creature", "c:r"]);
+    }
+
+    #[gpui_kit::test]
+    fn removing_a_tag_keeps_words_apart(cx: &mut TestAppContext) {
+        let mut ui = open(cx);
+        ui.set("bolt(t:elf)ice");
+        ui.wait(200);
+        ui.click_label("Remove (t:elf)");
+        ui.wait(200);
+        assert_eq!(ui.query(), "bolt ice");
+        // The cursor is still at the end.
+        ui.input("s");
+        assert_eq!(ui.query(), "bolt ices");
     }
 
     fn width(ui: &mut Ui, label: &str) -> f32 {

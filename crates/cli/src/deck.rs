@@ -735,10 +735,14 @@ fn list_found(decks: &[Match], limit: usize, market: Marketplace) {
         n => format!("{n} {what}s"),
     };
     for d in decks.iter().take(limit) {
+        let but = match d.unpriced {
+            0 => String::new(),
+            n => format!(", not counting {n} without a price"),
+        };
         let rest = match d.to_buy() {
             0 => "nothing to buy".into(),
             n if n == d.unpriced => format!("{n} to buy"),
-            n => format!("{n} to buy, about {:.2} {currency}", d.cost),
+            n => format!("{n} to buy, about {:.2} {currency}{but}", d.cost),
         };
         let elsewhere = match d.elsewhere {
             0 => String::new(),
@@ -828,6 +832,9 @@ fn list_combos(
         println!("\n{} ({} {combos}{owned})", near.lack.name(), near.total);
         for combo in &near.combos {
             println!("  with {}: {}", with(combo), combo.results.join(", "));
+            if !combo.check.is_empty() {
+                println!("    check that you have: {}", combo.check.join(", "));
+            }
         }
     }
     eprintln!(

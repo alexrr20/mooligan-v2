@@ -123,10 +123,11 @@ pub fn tags(query: &str) -> Vec<Range<usize>> {
     found
 }
 
-/// What to delete from `query` to remove the tag at `tag` (one of [`tags`]):
+/// What to replace in `query` to remove the tag at `tag` (one of [`tags`]):
 /// the tag, the space after it, and an `and` or `or` that would be left
-/// without one of its sides.
-pub fn removal(query: &str, tag: Range<usize>) -> Range<usize> {
+/// without one of its sides. And what to replace it with: nothing, or a space
+/// if what's around it would become one word.
+pub fn removal(query: &str, tag: Range<usize>) -> (Range<usize>, &'static str) {
     let toks = tokens(query);
     let operator = |t: Option<&Token>| t.map(|t| (t.tok.clone(), t.span));
     let left = operator(toks.iter().rfind(|t| t.span.end <= tag.start));
@@ -141,7 +142,14 @@ pub fn removal(query: &str, tag: Range<usize>) -> Range<usize> {
     };
     let rest = &query[range.end..];
     range.end += rest.len() - rest.trim_start().len();
-    range
+    let apart = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '(' || c == ')');
+    let before = query[..range.start].chars().next_back();
+    let after = query[range.end..].chars().next();
+    let space = match apart(before) || apart(after) {
+        true => "",
+        false => " ",
+    };
+    (range, space)
 }
 
 fn tokens(query: &str) -> Vec<Token> {
@@ -224,10 +232,17 @@ mod tests {
             ("a and c:r or b", "c:r", "a or b"),
             ("c:r and b", "c:r", "b"),
             ("a -c:r b", "-c:r", "a b"),
+            ("bolt(t:elf)ice", "(t:elf)", "bolt ice"),
+            ("bolt(t:elf) ice", "(t:elf)", "bolt ice"),
+            ("bolt (t:elf)ice", "(t:elf)", "bolt ice"),
+            ("bolt(t:elf)and ice", "(t:elf)", "bolt ice"),
+            ("bolt(t:elf)(a b)", "(t:elf)", "bolt(a b)"),
+            ("bolt(t:elf)", "(t:elf)", "bolt"),
         ] {
             let at = query.find(tag).unwrap();
             let mut left = query.to_string();
-            left.replace_range(removal(query, at..at + tag.len()), "");
+            let (range, with) = removal(query, at..at + tag.len());
+            left.replace_range(range, with);
             assert_eq!(left, rest, "{query} without {tag}");
         }
     }

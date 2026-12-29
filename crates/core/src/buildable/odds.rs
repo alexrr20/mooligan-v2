@@ -265,7 +265,8 @@ fn candidates(
         let type_line: String = r.get(3)?;
         let rank: f64 = r.get(4)?;
         let owned = pool.has(&oracle_id);
-        let subtypes = subtypes(&type_line)
+        // Once, however many of its faces have it.
+        let subtypes: BTreeSet<usize> = subtypes(&type_line)
             .map(|t| {
                 let next = types.len();
                 *types.entry(t.to_string()).or_insert(next)
@@ -278,7 +279,7 @@ fn candidates(
             identity: r.get(2)?,
             // Flat at the top, or a dozen staples would decide everything.
             weight: 1. / (rank + 100.),
-            types: subtypes,
+            types: subtypes.into_iter().collect(),
             creature: type_line.contains("Creature"),
             text: if owned { r.get(5)? } else { String::new() },
             rank,

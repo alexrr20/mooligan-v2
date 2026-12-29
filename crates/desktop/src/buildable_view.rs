@@ -301,7 +301,9 @@ impl BuildableView {
             |this, (search, more), cx| {
                 let progress = search.progress().clone();
                 let found = progress.found;
-                if this.progress.as_ref().is_some_and(|p| p.found != found) {
+                // A list can be all it takes for them not to be outdated.
+                let changed = |p: &Progress| (p.found, p.nth) != (found, progress.nth);
+                if this.progress.as_ref().is_some_and(changed) {
                     this.reload_decks(cx);
                 }
                 this.progress = Some(progress);
@@ -639,8 +641,10 @@ impl BuildableView {
             );
         };
         let (label, least) = AT_LEAST[self.at_least];
-        let enough = picked.iter().filter(|d| d.percent() >= least).count();
-        if enough == 0 {
+        let enough: Vec<&Match> = (picked.iter().copied())
+            .filter(|d| d.percent() >= least)
+            .collect();
+        if enough.is_empty() {
             return message(
                 format!("No decks at {label} yet"),
                 format!(
@@ -652,12 +656,12 @@ impl BuildableView {
             );
         }
         let (columns, width) = columns(self.width);
-        let tiles: Vec<AnyElement> = (picked.iter().take(enough.min(SHOWN)))
+        let tiles: Vec<AnyElement> = (enough.iter().take(SHOWN))
             .map(|d| self.render_tile(d, width, cx))
             .collect();
-        let count = match enough > SHOWN {
-            true => format!("The closest {SHOWN} of {} decks", ui::count(enough as u64)),
-            false => ui::plural(enough as u32, "deck", "decks"),
+        let count = match enough.len() {
+            n if n > SHOWN => format!("The closest {SHOWN} of {} decks", ui::count(n as u64)),
+            n => ui::plural(n as u32, "deck", "decks"),
         };
         div()
             .id("buildable-grid")
@@ -705,6 +709,10 @@ fn to_buy(deck: &Match, currency: mooligan_core::model::Currency) -> String {
     match deck.to_buy() {
         0 => "nothing to buy".into(),
         n if n == deck.unpriced => format!("{n} to buy"),
+        // Some have no price.
+        n if deck.unpriced > 0 => {
+            format!("{n} to buy, at least {}", ui::money(currency, deck.cost))
+        }
         n => format!("{n} to buy, about {}", ui::money(currency, deck.cost)),
     }
 }
