@@ -213,11 +213,41 @@ fn combos_can_need_several_copies() {
 }
 
 #[test]
+fn combos_can_lack_their_only_named_card() {
+    let conn = catalog();
+    let id = deck(&conn, Some("commander"));
+    let with_bolt = |id, kind, name, query| needing(combo(id, 1, &["o-bolt"]), kind, name, query);
+    let mut two = combo("two", 1, &["o-guide"]);
+    two["uses"][0]["quantity"] = 2.into();
+    let store = store_with(vec![
+        with_bolt("has", 1, "Goblin", Some("t:goblin")),
+        two,
+        // Two cards away, and with nothing that's known to be in the deck.
+        with_bolt("has not", 2, "Dragon", Some("t:dragon")),
+        with_bolt("untold", 3, "Haste Enabler", None),
+        combo("alone", 1, &["o-bolt"]),
+        needing(
+            combo("led", 1, &["o-guide*"]),
+            1,
+            "Goblin",
+            Some("t:goblin"),
+        ),
+    ]);
+    let found = look(&conn, &store, &id);
+    assert_eq!(ids(&found.included), [""; 0]);
+    assert_eq!(lacks(&found), [("Lightning Bolt", 1), ("Goblin Guide", 1)]);
+    assert_eq!(ids(&found.near[0].combos), ["has"]);
+    assert_eq!(found.near[0].combos[0].kinds, ["Goblin"]);
+}
+
+#[test]
 fn a_snapshot_stays_as_it_is_during_an_update() {
     let path = std::env::temp_dir().join(format!("mooligan-combos-{}", uuid::Uuid::now_v7()));
     let first = Site(vec![combo("one", 1, &["o-guide"])], "a");
     let mut writer = Store::open(&path).unwrap();
     update(&mut writer, &first, |_| ()).unwrap();
+    // It would wait for the reader before it cleans up.
+    (writer.connection().busy_timeout(std::time::Duration::ZERO)).unwrap();
 
     let reader = Store::open(&path).unwrap();
     let key = || reader.text(1).unwrap().key;

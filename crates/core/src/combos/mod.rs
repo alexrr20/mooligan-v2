@@ -211,7 +211,9 @@ pub fn find(conn: &Connection, store: &Store, list: &DeckList) -> Result<Found, 
             Some(missing) => {
                 let fits = candidate.row.identity & !deck.identity == 0
                     && candidate.row.formats & format == format;
-                if lacks == 1 && fits {
+                // Or any deck would be one card away from some.
+                let begun = !candidate.row.cards.is_empty() || !candidate.kinds.is_empty();
+                if lacks == 1 && fits && begun {
                     near.entry(missing).or_default().push(candidate);
                 }
             }

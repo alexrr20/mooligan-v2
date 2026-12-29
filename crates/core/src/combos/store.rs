@@ -219,7 +219,9 @@ impl Store {
     }
 
     /// The combos of which a deck has every card, or all but one copy of one,
-    /// going by Oracle ids. Not those that need another commander than the deck's.
+    /// going by Oracle ids. Not those that need another commander than the
+    /// deck's. With those that need a single card, besides some of a kind, even
+    /// if the deck has nothing of them.
     pub(super) fn candidates(
         &self,
         copies: &HashMap<&str, u32>,
@@ -234,15 +236,23 @@ impl Store {
             }
         }
 
-        let mut has: BTreeMap<i64, Vec<(i64, u32)>> = BTreeMap::new();
+        // No card of the deck leads to one that lacks its only card.
+        let mut has: BTreeMap<i64, Vec<(i64, u32)>> = (self.conn)
+            .prepare_cached(
+                "SELECT DISTINCT n.combo FROM needs n JOIN combos c ON c.id = n.combo
+                 WHERE c.pieces = 1",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, Vec::new())))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut stmt = (self.conn)
             .prepare_cached("SELECT combo, quantity, commander FROM pieces WHERE card = ?1")?;
         for (&card, oracle_id) in &cards {
             let mut rows = stmt.query([card])?;
             while let Some(r) = rows.next()? {
                 let (quantity, commander): (u32, bool) = (r.get(1)?, r.get(2)?);
+                let has = has.entry(r.get(0)?).or_default();
                 if copies[oracle_id] >= quantity && (!commander || commanders.contains(oracle_id)) {
-                    has.entry(r.get(0)?).or_default().push((card, quantity));
+                    has.push((card, quantity));
                 }
             }
         }
@@ -348,6 +358,11 @@ impl Store {
             .prepare_cached("SELECT text FROM combos WHERE id = ?1")?
             .query_row([combo], |r| r.get(0))?;
         Ok(Text::unpack(&blob)?)
+    }
+
+    #[cfg(test)]
+    pub(super) fn connection(&self) -> &Connection {
+        &self.conn
     }
 }
 
