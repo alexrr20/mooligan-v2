@@ -1,6 +1,6 @@
 # Offline card scanner
 
-Plan for step 8 of the [roadmap](ARCHITECTURE.md#roadmap). **Status on 23 December 2026** — catalog and benchmark labels checked. Recognition, training and camera integration are still to do. The Mac experiments can start before the iOS app exists.
+Plan for step 8 of the [roadmap](ARCHITECTURE.md#roadmap). **Status on 25 December 2026** — [Phase A is complete](../tools/scanner/RESULTS.md). Phase B is underway with an [offline phone clip pilot](../tools/scanner/README.md#phase-b-phone-clip-pilot). Training and camera integration are still to do.
 
 ## What the first version should feel like
 
@@ -28,19 +28,23 @@ Record the source and permitted uses of each dataset, model and index before usi
 
 ## A. Establish a baseline on the Mac
 
-**First deliverable** — one command that can replay a fixed set of images offline and produce a report. No webcam, training run or changes to the app are needed for this step.
+[Run the benchmark](../tools/scanner/README.md) with one command that can replay a fixed set of images offline and produce a report. No webcam, training run or changes to the app are needed for this step.
 
-- [ ] Create the isolated Python project. Separate asset preparation from evaluation. Pin the dataset, model, preprocessing, reference index and catalog versions in each report.
-- [ ] Open `data/mooligan.sqlite` read-only. Use paper printings from `cards`. Score identity by `oracle_id` and exact printing by `cards.id`. Record missing IDs and images. Never open the user database for evaluation.
-- [ ] Replay HanClinto's [Sol Ring dataset](https://huggingface.co/datasets/HanClinto/solring-eval) against the full available MTG reference index using [CollectorVision](https://github.com/HanClinto/CollectorVision) as a baseline. Keep ground truth out of the candidate search. Confirm all 21 IDs are in the index and report any gaps.
-- [ ] Run first with the supplied corners, then with detected corners. Compare one frame against a rolling window of up to five frames in capture order. Reset between clips. Report failures to detect, top five candidates, exact hits and processing time per stage.
-- [ ] Save a short report with the reproduction command and the most common confusions. A second offline run should reproduce the same decisions.
+- [x] Create the isolated Python project. Separate asset preparation from evaluation. Pin the dataset, model, preprocessing, reference index and catalog versions in each report.
+- [x] Open `data/mooligan.sqlite` read-only. Use paper printings from `cards`. Score identity by `oracle_id` and exact printing by `cards.id`. Record missing IDs and images. Never open the user database for evaluation.
+- [x] Replay HanClinto's [Sol Ring dataset](https://huggingface.co/datasets/HanClinto/solring-eval) against the full available MTG reference index using [CollectorVision](https://github.com/HanClinto/CollectorVision) as a baseline. Keep ground truth out of the candidate search. Confirm all 21 IDs are in the index and report any gaps.
+- [x] Run first with the supplied corners, then with detected corners. Compare one frame against a rolling window of up to five frames in capture order. Reset between clips. Report failures to detect, top five candidates, exact hits and processing time per stage.
+- [x] Save a short report with the reproduction command and the most common confusions. A second offline run should reproduce the same decisions.
 
 **Checked against the December 7 default catalog.** Of 111,114 paper printings, 41 Sol Rings share one illustration. All 21 printing IDs in the [pinned benchmark metadata](https://huggingface.co/datasets/HanClinto/solring-eval/blob/11f4c7ba2201dfc67df88093ed49ca8013f23b14/corners.csv) resolve. The CSV labels 13 frames as MB1 and 19 as PHED. Their IDs resolve to PLST C18-222 and PLST C21-263 respectively. Join by ID, flag those differences and inspect the photos before attributing errors to the model.
 
 The 307 frames come from 21 printings of one card. This is a stress test for reprints. The frames are too sparse to measure live scanning speed or duplicate handling.
 
 ## B. Build a realistic test and improve recognition
+
+- [x] Compare corner ordering, crop alignment and a lower-left reprint stamp check on the [development frames](../tools/scanner/RESULTS.md#phase-b-development-replay).
+- [x] Add offline video replay, provisional tracking, review suggestions and optional time-based labels. Smoke-test repeated copies with blank gaps.
+- [ ] Validate the pilot on one short mixed stack of 8–10 physical cards before recording the larger sessions.
 
 - [ ] Record short, labeled phone clips of about 100 physical cards in two sessions. Include a normal stack plus a separate challenge set with shared art, older frames, alternate treatments, double-faced cards, sleeves, dim light and glare. Include empty scenes, card backs and printings absent from the index.
 - [ ] Record the expected sequence of physical copies. Include a card held still, a card briefly obscured, identical copies arriving in succession and a fast swap with no empty frame.
