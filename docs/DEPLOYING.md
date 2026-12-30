@@ -122,7 +122,7 @@ A change to the protocol that old apps can't follow means raising `PROTOCOL_VERS
 
 ### Limits
 
-Registration is open, so `EMAIL_DAILY_LIMIT` (90; 500 if unset) caps the emails sent per day, to anyone. When it's reached, sign-ins wait until it resets, and the log says `the daily limit of … emails is reached`. If real use gets near it, move to a paid plan and raise it: Resend's free plan refuses more than 100 a day. Its month allows 3,000, so 90 every day would reach that too.
+Registration is open, so `EMAIL_DAILY_LIMIT` (90; 500 if unset) caps the emails sent per day, to anyone. When it's reached, sign-ins wait until it resets, and the log says `the daily limit of … emails is reached`. If real use gets near it, move to a paid plan and raise it: Resend's free plan refuses more than 100 a day. Its month allows 3,000, which 90 a day stays under: at most 2,880, as up to 32 of the server's days (see below) can overlap a month.
 
 Resend's day starts at midnight UTC and the server's with the first email, so a burst can still reach Resend's limit first. Sign-ins then say the email couldn't be sent, and the log says `daily_quota_exceeded`.
 
