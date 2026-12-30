@@ -18,7 +18,7 @@ use mooligan_core::decks::shopping::{self, Cart, Missing};
 use mooligan_core::model::Marketplace;
 
 use crate::preferences::Preferences;
-use crate::ui;
+use crate::ui::{self, DialogPresentation as _};
 use crate::user_data::{UserData, run};
 
 enum State {
@@ -247,6 +247,7 @@ pub fn open_with(
     let list = cx.new(|cx| ShoppingList::new(load, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
+            .presented()
             .title("Missing cards")
             .w(px(520.))
             .child(list.clone())

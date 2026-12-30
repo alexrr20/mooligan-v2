@@ -13,7 +13,8 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, Pixels,
-    ScrollDelta, SharedString, TestAppContext, VisualTestContext, Window, point, px, size,
+    PlatformInput, ScrollDelta, ScrollEvent, SharedString, TestAppContext, TouchPhase,
+    VisualTestContext, Window, point, px, size,
 };
 use mooligan_core::buildable;
 use mooligan_core::collection::{self, ListOptions, Slot};
@@ -42,7 +43,6 @@ use rusqlite::Connection;
 
 use crate::app::{self, MooliganApp, Startup, Tab};
 use crate::buildable_view::DeckSource;
-use crate::card_detail::PANEL_WIDTH;
 use crate::catalog::Catalog;
 use crate::deck_editor::{DeckEditor, EditorEvent};
 use crate::dialogs::FetchDeck;
@@ -1181,14 +1181,24 @@ impl Ui<'_> {
     fn open_card(&mut self, id: &str) {
         let (app, id) = (self.app.clone(), id.to_string());
         self.window
-            .update(self.cx, |_, _, cx| {
-                app.update(cx, |app, cx| app.open_card(&id, None, cx))
+            .update(self.cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.open_card(&id, None, window, cx))
             })
             .unwrap();
         self.frame();
     }
 
-    /// The friends the card detail panel says have the card.
+    /// The card that's open, if there's one.
+    fn card(&mut self) -> Option<String> {
+        self.frame();
+        let app = self.app.clone();
+        self.cx.update(|cx| {
+            let detail = app.read(cx).detail()?;
+            detail.read(cx).shown().map(str::to_string)
+        })
+    }
+
+    /// The friends the open card says have it.
     fn owners(&mut self) -> Vec<(String, u32)> {
         self.frame();
         let app = self.app.clone();
@@ -1196,7 +1206,7 @@ impl Ui<'_> {
             .update(|cx| app.read(cx).detail().unwrap().read(cx).owners())
     }
 
-    /// Open the account dialog: through the profile if there's one.
+    /// Open sign-in, or account settings through the profile.
     fn open_account(&mut self) {
         self.click("account");
         if self.has("profile-account") {
@@ -1235,7 +1245,7 @@ fn signed_out_asks_nothing(cx: &mut TestAppContext) {
     ui.leave_and_come_back();
     ui.wait(1000.);
     ui.open_account();
-    ui.sees("works without an account");
+    ui.sees("Email address");
     ui.wait(100.);
     assert_eq!(ui.fake.take(), [""; 0]);
 }
@@ -1266,6 +1276,10 @@ fn the_saved_server_is_enough_when_signed_in(cx: &mut TestAppContext) {
     );
     assert!(ui.has("account"));
     assert_eq!(ui.fake.take(), ["sync"]);
+    ui.open_account();
+    ui.click("account-sign-out");
+    assert!(!ui.has("account-send-code"), "no server to sign back in to");
+    assert!(ui.has("settings-button"));
 }
 
 fn signed_in(cx: &mut TestAppContext) -> Ui<'_> {
@@ -1384,7 +1398,7 @@ fn unauthorized_signs_out_quietly(cx: &mut TestAppContext) {
     assert!(!ui.signed_in());
     assert!(!ui.dir.join("token-key").exists());
     assert_eq!(ui.copies(), 2);
-    assert!(!ui.has("account-send-code"), "no dialog by itself");
+    assert!(!ui.has("account-send-code"), "no sign-in page by itself");
     ui.edit(two_cards);
     ui.leave_and_come_back();
     ui.wait(2000.);
@@ -1504,7 +1518,31 @@ fn outdated_stops_until_asked(cx: &mut TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
-// The dialog
+// Sign-in and account settings
+
+#[gpui_kit::test]
+fn signing_in_replaces_the_window_until_dismissed(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.resize(app::MIN_WINDOW_WIDTH, 480.);
+    ui.cx.update(|cx| cx.set_reduce_motion(false));
+    ui.open_account();
+    ui.sees("Email address");
+    assert!(!ui.has("dialog"));
+    assert!(!ui.has("settings-button"));
+    assert!(ui.bounds("account-cancel").bottom() <= px(480.));
+
+    ui.input(EMAIL);
+    ui.click("account-cancel");
+    assert_eq!(ui.tab(), Tab::Decks);
+    assert!(ui.has("settings-button"));
+    ui.open_account();
+    // A fresh form does not retain the last address.
+    ui.press("enter");
+    assert_eq!(ui.fake.take(), [""; 0]);
+    ui.press("escape");
+    ui.press("cmd-2");
+    assert_eq!(ui.tab(), Tab::Search);
+}
 
 #[gpui_kit::test]
 fn signing_in(cx: &mut TestAppContext) {
@@ -1557,7 +1595,7 @@ fn signing_in(cx: &mut TestAppContext) {
     assert_eq!(ui.fake.take(), ["logout token-1"]);
     assert!(!ui.signed_in());
     assert_eq!(ui.copies(), 2);
-    ui.sees("works without an account");
+    ui.sees("Email address");
     ui.edit(two_cards);
     ui.wait(500.);
     assert_eq!(ui.fake.take(), [""; 0]);
@@ -1635,7 +1673,7 @@ fn a_late_token_is_given_back(cx: &mut TestAppContext) {
     ui.click("account-send-code");
     ui.input(CODE);
     ui.fake.take();
-    // Close it when the server has answered, but the dialog hasn't heard yet.
+    // Leave after the server has answered but before the page hears back.
     ui.window
         .update(ui.cx, |_, window, cx| window.press("enter", cx))
         .unwrap();
@@ -1665,7 +1703,7 @@ fn offline_while_signing_in(cx: &mut TestAppContext) {
     ui.press("enter");
     ui.sees("Enter the 6-digit code");
     ui.click("account-change-email");
-    ui.sees("works without an account");
+    ui.sees("Email address");
 }
 
 #[gpui_kit::test]
@@ -1903,28 +1941,23 @@ fn hovering_a_row_shows_its_card(cx: &mut TestAppContext) {
         .map(|(board, card)| format!("row-{board}-{}", card_id(card)));
     ui.frame();
     assert!(!ui.has("card-preview"));
-    for card in [false, true] {
-        if card {
-            ui.open_card(&card_id(0));
-        }
-        for (width, height) in [(app::MIN_WINDOW_WIDTH, 480.), (1280., 860.)] {
-            ui.resize(width, height);
-            for id in &rows {
-                ui.hover(id);
-                let row = ui.bounds(SharedString::from(id.clone()));
-                let preview = ui.bounds("card-preview");
-                let menu = ui.bounds(SharedString::from(id.replacen("row", "menu", 1)));
-                // After the name, or beside the row without room for that.
-                assert!(
-                    preview.right() <= menu.left() || preview.left() >= row.right(),
-                    "{row:?} {preview:?}"
-                );
-                assert!(preview.right() <= px(width), "{preview:?}");
-                assert!(
-                    preview.top() >= px(0.) && preview.bottom() <= px(height),
-                    "{preview:?}"
-                );
-            }
+    for (width, height) in [(app::MIN_WINDOW_WIDTH, 480.), (1280., 860.)] {
+        ui.resize(width, height);
+        for id in &rows {
+            ui.hover(id);
+            let row = ui.bounds(SharedString::from(id.clone()));
+            let preview = ui.bounds("card-preview");
+            let menu = ui.bounds(SharedString::from(id.replacen("row", "menu", 1)));
+            // After the name, or beside the row without room for that.
+            assert!(
+                preview.right() <= menu.left() || preview.left() >= row.right(),
+                "{row:?} {preview:?}"
+            );
+            assert!(preview.right() <= px(width), "{preview:?}");
+            assert!(
+                preview.top() >= px(0.) && preview.bottom() <= px(height),
+                "{preview:?}"
+            );
         }
     }
     ui.hover("deck-back");
@@ -1967,13 +2000,13 @@ fn a_deck_as_a_grid(cx: &mut TestAppContext) {
     ui.click(&format!("dec-main-{}", card_id(0)));
     assert_eq!(ui.deck(), Some(("Burn".into(), 7)));
     ui.click(&tile);
-    let app = ui.app.clone();
-    assert!(ui.cx.update(|cx| app.read(cx).detail()).is_some());
+    assert_eq!(ui.card(), Some(card_id(0)));
+    ui.press("escape");
 
     // The tiles and what's under them stay clear of the sidebar.
     for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
         ui.resize(width, 1600.);
-        let sidebar = px(width - PANEL_WIDTH - 320.);
+        let sidebar = px(width - 320.);
         for i in 0..6 {
             let id = |what: &str| SharedString::from(format!("{what}-main-{}", card_id(i)));
             if !ui.has(&id("tile")) {
@@ -1997,6 +2030,87 @@ fn a_deck_as_a_grid(cx: &mut TestAppContext) {
     ui.click_id(("deck-layout", 0usize));
     assert!(ui.has(&row) && !ui.has(&tile));
     assert_eq!(saved(&ui).as_deref(), Some("table"));
+}
+
+#[gpui_kit::test]
+fn game_changers_are_marked(cx: &mut TestAppContext) {
+    fn mark(conn: &Connection) {
+        let sql = "UPDATE cards SET game_changer = 1 WHERE id = ?1";
+        conn.execute(sql, [card_id(2)]).unwrap();
+    }
+    let setup = Setup {
+        data: Some(mark),
+        catalog: Some(mark),
+        ..Setup::default()
+    };
+    let mut ui = open(cx, setup);
+    let deck = ui.db(|c| decks::create_deck(c, "Burn", None).unwrap().id);
+    ui.edit(|c| {
+        for i in [0, 2] {
+            decks::add_card(c, &deck, &decks::Slot::new(Board::Main, card_id(i)), 1).unwrap();
+        }
+    });
+    ui.open_deck(&deck);
+    let mark = |what: &str, i| format!("game-changer-{what}{}", card_id(i));
+
+    // In the table, in stacks, and on the images of the grid.
+    for (layout, what) in [(0usize, "main-"), (1, "dot-main-"), (2, "")] {
+        ui.click_id(("deck-layout", layout));
+        assert!(ui.has(&mark(what, 2)), "{layout}");
+        assert!(!ui.has(&mark(what, 0)), "{layout}");
+    }
+    ui.click(&format!("tile-main-{}", card_id(0)));
+    ui.sees_no("Game changer");
+    ui.press("escape");
+    ui.click(&format!("tile-main-{}", card_id(2)));
+    ui.sees("Game changer");
+}
+
+#[gpui_kit::test]
+fn a_deck_counts_its_game_changers(cx: &mut TestAppContext) {
+    let setup = Setup {
+        data: Some(|c| {
+            c.execute(
+                "UPDATE cards SET game_changer = 1 WHERE id = ?1",
+                [card_id(2)],
+            )
+            .unwrap();
+        }),
+        ..Setup::default()
+    };
+    let mut ui = open(cx, setup);
+    let [commander, modern, none] = [Some("commander"), Some("modern"), None]
+        .map(|format| ui.db(|c| decks::create_deck(c, "Burn", format).unwrap().id));
+    let add = |ui: &mut Ui, deck: &str, board, copies| {
+        let slot = decks::Slot::new(board, card_id(2));
+        ui.edit(|c| decks::add_card(c, deck, &slot, copies).map(|_| ()).unwrap());
+        ui.frame();
+    };
+
+    ui.open_deck(&commander);
+    ui.sees("No game changers");
+    // Those that may go in don't count.
+    add(&mut ui, &commander, Board::Maybe, 1);
+    ui.sees("No game changers");
+    add(&mut ui, &commander, Board::Commander, 1);
+    ui.sees("1 game changer");
+    add(&mut ui, &commander, Board::Main, 2);
+    ui.sees("3 game changers");
+    ui.sees("Bracket 3 or higher");
+    add(&mut ui, &commander, Board::Main, 1);
+    ui.sees("4 game changers");
+    ui.sees("Bracket 4 or higher");
+
+    ui.click("deck-back");
+    ui.open_deck(&modern);
+    add(&mut ui, &modern, Board::Main, 1);
+    assert!(!ui.has("deck-game-changers"));
+
+    ui.click("deck-back");
+    ui.open_deck(&none);
+    assert!(!ui.has("deck-game-changers"));
+    add(&mut ui, &none, Board::Main, 1);
+    ui.sees("1 game changer");
 }
 
 /// The open deck's main cards as the database has them: finish and copies of
@@ -2079,8 +2193,8 @@ fn a_deck_in_stacks(cx: &mut TestAppContext) {
     ui.hover(&last);
     assert!(!ui.has("card-preview"));
     ui.click(&first);
-    let app = ui.app.clone();
-    assert!(ui.cx.update(|cx| app.read(cx).detail()).is_some());
+    assert!(ui.card().is_some());
+    ui.press("escape");
 
     // By type they're in several piles, clear of the sidebar.
     ui.pick("deck-group", 1);
@@ -2089,7 +2203,7 @@ fn a_deck_in_stacks(cx: &mut TestAppContext) {
         for i in 0..6 {
             let bounds = ui.bounds(SharedString::from(tile(i)));
             assert!(
-                bounds.right() <= px(width - PANEL_WIDTH - 320.),
+                bounds.right() <= px(width - 320.),
                 "{i} at {width}: {bounds:?}"
             );
         }
@@ -2139,18 +2253,12 @@ fn a_deck_as_a_table(cx: &mut TestAppContext) {
         assert!(preview.left() > names + px(50.), "{width}: {preview:?}");
         assert!(preview.right() <= menu, "{width}: {preview:?}");
     }
-    ui.open_card(&card_id(0));
-    ui.resize(app::MIN_WINDOW_WIDTH, 900.);
-    ui.hover(&id("row"));
-    let (row, preview) = (ui.bounds(id("row")), ui.bounds("card-preview"));
-    assert!(preview.left() >= row.right(), "{preview:?}");
     for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
         ui.resize(width, 900.);
         let menu = ui.bounds(SharedString::from(format!("menu-main-{}", card_id(1))));
         let row = ui.bounds(SharedString::from(format!("row-main-{}", card_id(1))));
         assert!(menu.right() <= row.right(), "{width}: {menu:?}");
-        assert!(row.right() <= px(width - PANEL_WIDTH - 320.), "{width}");
-        assert_eq!(ui.has("sort-Price"), width > app::MIN_WINDOW_WIDTH);
+        assert!(row.right() <= px(width - 320.), "{width}");
     }
 }
 
@@ -2201,7 +2309,7 @@ fn foil_copies_are_their_own(cx: &mut TestAppContext) {
     let got: Vec<_> = list.cards.iter().map(|c| (c.finish, c.quantity)).collect();
     assert_eq!(got, [(Finish::Nonfoil, 1), (Finish::Foil, 2)]);
 
-    // The panel is about the copies it was opened from.
+    // The open card is about the copies it was opened from.
     ui.click(&format!("row-main-{}-foil", card_id(0)));
     ui.sees("In Burn: 2");
     ui.sees("Main deck · Foil");
@@ -2249,12 +2357,7 @@ fn a_deck_lists_its_tokens(cx: &mut TestAppContext) {
     ui.sees("For Card A");
     ui.sees("You own 2");
     ui.click(&format!("token-{}", card_id(4)));
-    let app = ui.app.clone();
-    let shown = ui.cx.update(|cx| {
-        let detail = app.read(cx).detail().unwrap();
-        detail.read(cx).shown().map(str::to_string)
-    });
-    assert_eq!(shown, Some(card_id(4)));
+    assert_eq!(ui.card(), Some(card_id(4)));
 }
 
 #[gpui_kit::test]
@@ -2278,6 +2381,7 @@ fn a_deck_has_a_primer(cx: &mut TestAppContext) {
     // Its cards open, as the deck has them.
     ui.in_editor(|editor, window, cx| editor.follow_link("card:0", window, cx));
     ui.sees("In Burn 2: 2");
+    ui.press("escape");
 
     // Leaving saves; cancelling asks, as it doesn't.
     ui.click("primer-edit");
@@ -2623,6 +2727,33 @@ fn a_deck_explains_its_price(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_deck_takes_the_cheapest_printings(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.edit(|c| {
+        // Two printings of a card.
+        c.execute(
+            "UPDATE cards SET oracle_id = 'same', usd = iif(id = ?1, 3, 1) WHERE id IN (?1, ?2)",
+            [card_id(0), card_id(1)],
+        )
+        .unwrap();
+        c.execute("UPDATE main.deck_cards SET oracle_id = 'same'", [])
+            .unwrap();
+    });
+    ui.sees("$6.00");
+    ui.in_editor(DeckEditor::use_cheapest);
+    assert_eq!(finishes_in(&ui, &deck), [(0, Finish::Nonfoil, 2)]);
+    ui.click("ok");
+    assert_eq!(finishes_in(&ui, &deck), [(1, Finish::Nonfoil, 2)]);
+    assert_eq!(ui.notifications(), 1);
+    ui.sees("$2.00");
+
+    ui.in_editor(DeckEditor::use_cheapest);
+    ui.click("ok");
+    assert_eq!(ui.notifications(), 2, "says that there's nothing to change");
+    assert_eq!(finishes_in(&ui, &deck), [(1, Finish::Nonfoil, 2)]);
+}
+
+#[gpui_kit::test]
 fn a_deck_format_is_in_its_menu(cx: &mut TestAppContext) {
     let (mut ui, _, deck) = with_deck(cx);
     let format = |ui: &Ui| ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.format);
@@ -2715,28 +2846,19 @@ fn scrolling_survives_a_remote_change(cx: &mut TestAppContext) {
     let other = Other::new(&ui.fake);
     let app = ui.app.clone();
     ui.resize(900., 480.);
-    ui.window
-        .update(ui.cx, |_, _, cx| {
-            app.update(cx, |app, cx| app.open_card(&card_id(0), None, cx));
-        })
-        .unwrap();
-    ui.frame();
+    ui.open_card(&card_id(0));
+    ui.click("card-switch");
     let detail = ui.cx.update(|cx| app.read(cx).detail().unwrap());
-    ui.cx
-        .update(|cx| detail.read(cx).scroll().scroll_by(px(150.)));
+    let scroll = ui
+        .cx
+        .update(|cx| detail.read(cx).reference_scroll().clone());
+    scroll.set_offset(point(px(0.), px(-30.)));
     ui.frame();
-    let top = |ui: &mut Ui| {
-        ui.frame();
-        ui.cx.update(|cx| {
-            let top = detail.read(cx).scroll().logical_scroll_top();
-            (top.item_ix, top.offset_in_item)
-        })
-    };
-    assert_eq!(top(&mut ui), (0, px(150.)));
+    assert_eq!(scroll.offset().y, px(-30.));
     other.edit(two_cards);
     ui.wait(62.);
     assert_eq!(ui.cx.update(|cx| detail.read(cx).owned()), 2);
-    assert_eq!(top(&mut ui), (0, px(150.)));
+    assert_eq!(scroll.offset().y, px(-30.));
 }
 
 /// The shortcuts work whichever tab is open, whatever has the focus.
@@ -2902,7 +3024,7 @@ fn deleting_the_account_signs_out(cx: &mut TestAppContext) {
     assert!(!ui.dir.join("token-key").exists());
     assert_eq!(ui.copies(), 2);
     // As after signing out.
-    ui.sees("works without an account");
+    ui.sees("Email address");
     let app = ui.app.clone();
     ui.cx.update(|cx| {
         let account = app.read(cx).account().read(cx);
@@ -2957,8 +3079,9 @@ fn friends_need_an_account(cx: &mut TestAppContext) {
     ui.sees("Friends need an account");
     ui.wait(100.);
     ui.click("friends-sign-in");
-    ui.sees("works without an account");
+    ui.sees("Email address");
     ui.press("escape");
+    ui.sees("Friends need an account");
     ui.wait(1000.);
     assert_eq!(ui.fake.take(), [""; 0]);
     assert_eq!(ui.fake.take_social(), [""; 0]);
@@ -3197,7 +3320,7 @@ fn a_shared_collection_is_read_only(cx: &mut TestAppContext) {
         None
     );
 
-    // Cards open in the detail panel, which says who has them.
+    // An open card says who has it.
     ui.click(&format!("friend-collection-entry-{pile}"));
     assert_eq!(ui.owners(), [("bob".to_string(), 3)]);
     // Nothing went into my own collection.
@@ -3294,6 +3417,7 @@ fn card_detail_shows_friends_who_have_it(cx: &mut TestAppContext) {
     ui.fake.befriend("ann");
     ui.fake.shares("ann", &[(3, 1)]);
     ui.open_card(&card_id(2));
+    ui.click("card-switch");
     assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
     ui.sees("Friends who have it");
     // Ann's copy comes with the next sync.
@@ -3318,10 +3442,13 @@ fn owners_are_never_those_of_another_card(cx: &mut TestAppContext) {
     ui.open_card(&card_id(0));
     assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
     let app = ui.app.clone();
-    let detail = ui.cx.update(|cx| {
-        app.update(cx, |app, cx| app.open_card(&card_id(4), None, cx));
-        app.read(cx).detail().unwrap()
-    });
+    let detail = ui
+        .window
+        .update(ui.cx, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_card(&card_id(4), None, window, cx));
+            app.read(cx).detail().unwrap()
+        })
+        .unwrap();
     // Look after every step until both are there.
     let mut waited = false;
     while ui.cx.executor().tick() {
@@ -3373,8 +3500,6 @@ fn a_sign_out_that_fails_is_tried_again(cx: &mut TestAppContext) {
 fn signing_out_clears_friends(cx: &mut TestAppContext) {
     let (mut ui, bob) = with_bob(cx);
     ui.click(&format!("friend-{bob}"));
-    ui.open_card(&card_id(0));
-    assert_eq!(ui.owners(), [("bob".to_string(), 2)]);
     ui.open_account();
     ui.click("account-sign-out");
     ui.press("escape");
@@ -3383,8 +3508,9 @@ fn signing_out_clears_friends(cx: &mut TestAppContext) {
     ui.friends_tab();
     ui.sees("Friends need an account");
     ui.sees_no("bob");
-    assert_eq!(ui.owners(), []);
     assert_eq!(ui.friend_cards(), None);
+    ui.open_card(&card_id(0));
+    assert_eq!(ui.owners(), []);
     assert!(ui.db(|c| friends::snapshot(c).unwrap()).is_none());
     ui.fake.take_social();
     ui.wait(500.);
@@ -3481,7 +3607,7 @@ impl Ui<'_> {
             .update(|cx| app.read(cx).collection().read(cx).groups())
     }
 
-    /// The groups the card panel says the printing is in.
+    /// The groups the open card says the printing is in.
     fn in_groups(&mut self) -> Vec<(String, u32)> {
         self.frame();
         let app = self.app.clone();
@@ -3602,8 +3728,7 @@ fn groups_hold_cards_of_the_collection(cx: &mut TestAppContext) {
     let menu = format!("entry-groups-{}", ui.row(None, 0));
     ui.pick(&menu, 1);
     assert_eq!(ui.groups(), named(&[("Trade binder", 4)]));
-    let app = ui.app.clone();
-    assert!(ui.cx.update(|cx| app.read(cx).detail()).is_none());
+    assert_eq!(ui.card(), None);
 
     // − and + change the group and not the collection, up to what's there.
     ui.show_group("Trade binder");
@@ -3663,35 +3788,29 @@ fn hovering_a_pile_shows_its_card(cx: &mut TestAppContext) {
     // As a list, and as a table.
     for (layout, row) in ["collection-entry", "collection-row"].iter().enumerate() {
         ui.click_id(("collection-layout", layout));
-        for card in [false, true] {
-            if card {
-                ui.open_card(&card_id(0));
-            }
-            for (width, height) in [(app::MIN_WINDOW_WIDTH, 480.), (1280., 860.), (2000., 860.)] {
-                ui.resize(width, height);
-                for pile in &piles {
-                    ui.hover(&format!("{row}-{pile}"));
-                    let row = ui.bounds(SharedString::from(format!("{row}-{pile}")));
-                    let preview = ui.bounds("card-preview");
-                    // Clear of the buttons and of the start of the name, or
-                    // beside the row without room for that.
-                    let inside = preview.left() >= row.left() + px(200.)
-                        && preview.right() <= row.right() - px(64.);
-                    assert!(
-                        inside || preview.left() >= row.right(),
-                        "{width}: {row:?} {preview:?}"
-                    );
-                    assert!(preview.right() <= px(width), "{preview:?}");
-                    assert!(
-                        preview.top() >= px(0.) && preview.bottom() <= px(height),
-                        "{preview:?}"
-                    );
-                }
+        for (width, height) in [(app::MIN_WINDOW_WIDTH, 480.), (1280., 860.), (2000., 860.)] {
+            ui.resize(width, height);
+            for pile in &piles {
+                ui.hover(&format!("{row}-{pile}"));
+                let row = ui.bounds(SharedString::from(format!("{row}-{pile}")));
+                let preview = ui.bounds("card-preview");
+                // Clear of the buttons and of the start of the name, or
+                // beside the row without room for that.
+                let inside = preview.left() >= row.left() + px(200.)
+                    && preview.right() <= row.right() - px(64.);
+                assert!(
+                    inside || preview.left() >= row.right(),
+                    "{width}: {row:?} {preview:?}"
+                );
+                assert!(preview.right() <= px(width), "{preview:?}");
+                assert!(
+                    preview.top() >= px(0.) && preview.bottom() <= px(height),
+                    "{preview:?}"
+                );
             }
         }
         ui.hover("collection-group-all");
         assert!(!ui.has("card-preview"));
-        ui.click("close-detail");
     }
 
     // The rows move from under the pointer.
@@ -3726,7 +3845,6 @@ fn a_collection_as_a_table_or_a_grid(cx: &mut TestAppContext) {
     assert_eq!(saved(&ui), None);
 
     // Both have the list's controls, and open the card.
-    let app = ui.app.clone();
     for (layout, id) in [(1usize, &row), (2, &tile)] {
         ui.click_id(("collection-layout", layout));
         assert!(ui.has(id) && !ui.has(&entry));
@@ -3735,9 +3853,9 @@ fn a_collection_as_a_table_or_a_grid(cx: &mut TestAppContext) {
         ui.click(&format!("entry-dec-{pile}"));
         assert_eq!(ui.copies(), 5);
         assert!(ui.has(&format!("entry-groups-{pile}")));
-        assert!(ui.cx.update(|cx| app.read(cx).detail()).is_none());
+        assert_eq!(ui.card(), None);
         ui.click(id);
-        assert!(ui.cx.update(|cx| app.read(cx).detail()).is_some());
+        assert_eq!(ui.card(), Some(card_id(0)));
         ui.click("close-detail");
     }
     assert_eq!(saved(&ui).as_deref(), Some("grid"));
@@ -3761,11 +3879,10 @@ fn a_collection_as_a_table_or_a_grid(cx: &mut TestAppContext) {
     ui.click("collection-sort-Name");
     assert_eq!(ui.shown().1, ["Card A", "Card B"]);
     assert_eq!(by_value.len(), 2);
-    ui.open_card(&card_id(0));
     ui.resize(app::MIN_WINDOW_WIDTH, 900.);
     let row = ui.bounds(SharedString::from(row));
     let groups = ui.bounds(SharedString::from(format!("entry-groups-{pile}")));
-    assert!(row.right() <= px(app::MIN_WINDOW_WIDTH - PANEL_WIDTH));
+    assert!(row.right() <= px(app::MIN_WINDOW_WIDTH));
     assert!(groups.right() <= row.right(), "{groups:?} {row:?}");
 }
 
@@ -3796,7 +3913,7 @@ fn a_wishlist_doesnt_need_the_cards(cx: &mut TestAppContext) {
     ui.new_group("Wishlist", Kind::Wanted);
     ui.sees("add the cards you're after");
 
-    // The card panel adds a copy; a card that isn't owned can't be in the
+    // An open card adds a copy; one that isn't owned can't be in the
     // binder, so that item is skipped.
     ui.open_card(&card_id(4));
     assert_eq!(ui.in_groups(), []);
@@ -3808,8 +3925,10 @@ fn a_wishlist_doesnt_need_the_cards(cx: &mut TestAppContext) {
     );
     assert_eq!(ui.copies(), 0);
     let key = format!("{}-nonfoil-nm-en", ui.group_id("Wishlist"));
+    ui.click("card-switch");
     ui.click(&format!("group-inc-{key}"));
     assert_eq!(ui.groups(), named(&[("Binder", 0), ("Wishlist", 2)]));
+    ui.click("card-switch");
 
     // Once owned, it can.
     ui.click("owned-add");
@@ -3882,12 +4001,8 @@ fn all_that_matches_goes_in_a_group_at_once(cx: &mut TestAppContext) {
     assert_eq!(ui.groups(), named(&[("Trade binder", 5), ("Wishlist", 2)]));
     assert_eq!(ui.copies(), 5);
 
-    // The toolbar fits next to the card panel: where it's narrow, what's left
-    // of it goes under the rest.
+    // The toolbar fits in the smallest window.
     ui.resize(app::MIN_WINDOW_WIDTH, 480.);
-    let row = ui.row(Some("Trade binder"), 0);
-    ui.click(&format!("collection-entry-{row}"));
-    let panel = px(app::MIN_WINDOW_WIDTH - PANEL_WIDTH);
     let controls = [
         ui.bounds("collection-sort"),
         ui.bounds(("collection-layout", 0usize)),
@@ -3897,7 +4012,10 @@ fn all_that_matches_goes_in_a_group_at_once(cx: &mut TestAppContext) {
         ui.bounds("collection-next"),
     ];
     for (i, control) in controls.iter().enumerate() {
-        assert!(control.right() <= panel, "{i}: {control:?}");
+        assert!(
+            control.right() <= px(app::MIN_WINDOW_WIDTH),
+            "{i}: {control:?}"
+        );
         for other in &controls[..i] {
             assert!(!control.intersects(other), "{control:?} {other:?}");
         }
@@ -4051,6 +4169,76 @@ fn home_opens_what_it_shows(cx: &mut TestAppContext) {
     assert_eq!(ui.tab(), Tab::Collection);
 }
 
+/// The first card is from a drop of its own.
+fn a_drop(conn: &Connection) {
+    conn.execute(
+        "INSERT INTO card_drops (card_id, name) VALUES (?1, 'Dune: Spice')",
+        [card_id(0)],
+    )
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn secret_lair_drops_are_on_the_sets_tab(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(a_drop),
+            ..Setup::default()
+        },
+    );
+    ui.click_id(("tabs", Tab::Sets as usize));
+    ui.click("drop-Dune: Spice");
+    assert!(ui.has("set-back"));
+    // Only its own card.
+    assert!(ui.has(&format!("card-{}", card_id(0))));
+    assert!(!ui.has(&format!("card-{}", card_id(1))));
+    ui.click("set-back");
+    assert!(ui.has("drop-Dune: Spice"));
+}
+
+#[gpui_kit::test]
+fn secret_lair_drops_can_be_switched_off(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(|conn| {
+                a_drop(conn);
+                upcoming_set(conn);
+            }),
+            ..Setup::default()
+        },
+    );
+    ui.click_id(("tabs", Tab::Sets as usize));
+    assert!(ui.has("set-soon") && ui.has("drop-Dune: Spice"));
+    ui.click("sets-drops");
+    assert!(ui.has("set-soon") && !ui.has("drop-Dune: Spice"));
+    assert_eq!(ui.saved("sets_drops").as_deref(), Some("off"));
+
+    // Says so when that's why nothing is found.
+    ui.home_tab();
+    ui.click_id(("tabs", Tab::Sets as usize));
+    ui.input("dune");
+    ui.sees("switched off");
+    ui.click("sets-drops");
+    assert!(ui.has("drop-Dune: Spice"));
+    assert_eq!(ui.saved("sets_drops").as_deref(), Some("on"));
+}
+
+#[gpui_kit::test]
+fn drops_stay_switched_off_the_next_time(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(a_drop),
+            data: Some(|conn| settings::set(conn, "sets_drops", "off").unwrap()),
+            ..Setup::default()
+        },
+    );
+    ui.click_id(("tabs", Tab::Sets as usize));
+    assert!(ui.has("sets-drops") && !ui.has("drop-Dune: Spice"));
+}
+
 /// Canceling leaves everything as it was.
 #[gpui_kit::test]
 fn a_new_deck_from_home(cx: &mut TestAppContext) {
@@ -4147,30 +4335,549 @@ fn home_fits_the_window(cx: &mut TestAppContext) {
     ui.fake.set(|s| s.news = Some(NEWS.into()));
     let deck = ui.db(|c| decks::create_deck(c, "Burn", None).unwrap().id);
     ui.home_tab();
-    for card in [false, true] {
-        if card {
-            ui.open_card(&card_id(0));
+    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+        ui.resize(width, 900.);
+        for id in [
+            "home-set-soon",
+            &format!("home-deck-{deck}"),
+            "home-collection",
+        ] {
+            let id = SharedString::from(id.to_string());
+            let bounds = ui
+                .window
+                .update(ui.cx, |_, window, _| window.find(id.clone()).bounds())
+                .unwrap();
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(width),
+                "{id} at {width}: {bounds:?}"
+            );
         }
-        for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
-            ui.resize(width, 900.);
-            let page = if card { width - PANEL_WIDTH } else { width };
-            for id in [
-                "home-set-soon",
-                &format!("home-deck-{deck}"),
-                "home-collection",
-            ] {
-                let id = SharedString::from(id.to_string());
-                let bounds = ui
-                    .window
-                    .update(ui.cx, |_, window, _| window.find(id.clone()).bounds())
-                    .unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open card
+
+impl Ui<'_> {
+    /// Whether the button `id` of the open card can be clicked. `None` if it
+    /// isn't there.
+    fn enabled(&mut self, id: &'static str) -> Option<bool> {
+        self.frame();
+        self.window
+            .update(self.cx, |_, window, _| {
+                Some(window.try_find(id)?.disabled() != Some(true))
+            })
+            .unwrap()
+    }
+
+    fn focused(&mut self, id: &'static str) -> bool {
+        self.window
+            .update(self.cx, |_, window, _| {
+                window.find(id).focused() == Some(true)
+            })
+            .unwrap()
+    }
+
+    /// Where `id` is, if it's drawn.
+    fn find_bounds(&mut self, id: &str) -> Option<Bounds<Pixels>> {
+        let id = SharedString::from(id.to_string());
+        self.window
+            .update(self.cx, |_, window, _| Some(window.try_find(id)?.bounds()))
+            .unwrap()
+    }
+
+    fn scroll(&mut self, id: &'static str, delta: ScrollDelta) {
+        self.window
+            .update(self.cx, |_, window, cx| window.scroll(id, delta, cx))
+            .unwrap();
+        self.frame();
+    }
+
+    /// Fingers on a trackpad, over the image.
+    fn swipe(&mut self, delta: ScrollDelta, touch_phase: TouchPhase) {
+        let position = self.bounds("card-image").center();
+        let event = ScrollEvent {
+            position,
+            delta,
+            touch_phase,
+            ..ScrollEvent::default()
+        };
+        self.window
+            .update(self.cx, |_, window, cx| {
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+            })
+            .unwrap();
+        self.frame();
+    }
+
+    /// Let time pass, without a frame.
+    fn clock(&mut self, seconds: f32) {
+        (self.cx.executor()).advance_clock(Duration::from_secs_f32(seconds));
+    }
+
+    /// How far the image is on its way to the next card.
+    fn glide(&mut self) -> f32 {
+        let app = self.app.clone();
+        (self.cx).update(|cx| app.read(cx).detail().unwrap().read(cx).glided())
+    }
+
+    fn steps(&mut self) -> [Option<bool>; 2] {
+        ["card-previous", "card-next"].map(|id| self.enabled(id))
+    }
+
+    fn click_beside_the_card(&mut self) {
+        self.window
+            .update(self.cx, |_, window, cx| {
+                window.click_at("dialog-0", point(px(5.), px(300.)), cx)
+            })
+            .unwrap();
+        self.frame();
+    }
+
+    fn has_focus(&mut self) -> Option<gpui_kit::FocusHandle> {
+        self.window
+            .update(self.cx, |_, window, cx| window.focused(cx))
+            .unwrap()
+    }
+}
+
+/// In the middle, with all of its buttons, down to the smallest window, and
+/// always with whole pictures of the printings and page left to click on.
+#[gpui_kit::test]
+fn an_open_card_fits_the_window(cx: &mut TestAppContext) {
+    let mut ui = with_printings(cx);
+    ui.click(&format!("row-main-{}", card_id(0)));
+    ui.sees("In Burn: 2");
+    for (width, height, shown) in [
+        (app::MIN_WINDOW_WIDTH, 480., 2),
+        (app::MIN_WINDOW_WIDTH, 747., 4),
+        (1280., 860., 5),
+        (1512., 900., 5),
+        (1728., 1045., 5),
+        (2000., 1300., 5),
+    ] {
+        ui.resize(width, height);
+        let at = format!("{width}x{height}");
+        let (panel, slot) = (ui.bounds("card-panel"), ui.bounds("card-slot"));
+        for part in [panel, slot] {
+            let sides = (part.left(), px(width) - part.right());
+            assert!((sides.0 - sides.1).abs() <= px(1.), "{at}: {sides:?}");
+            assert!(sides.0 >= px(72.), "{at}: {sides:?}");
+            assert!(part.top() >= px(24.), "{at}: {part:?}");
+            assert!(part.bottom() <= px(height - 24.), "{at}: {part:?}");
+        }
+        assert!(panel.bottom() < slot.top(), "{at}: {panel:?} {slot:?}");
+
+        // Side by side: the printings, the image, and what's known of it.
+        let (list, image) = (ui.bounds("card-printings"), ui.bounds("card-image"));
+        let (close, switch) = (ui.bounds("close-detail"), ui.bounds("card-switch"));
+        assert!(list.right() <= image.left(), "{at}: {list:?} {image:?}");
+        for part in [close, switch] {
+            assert!(image.right() < part.left(), "{at}: {image:?} {part:?}");
+            assert!(part.right() <= panel.right(), "{at}: {part:?}");
+        }
+        for part in [list, image, switch] {
+            assert!(part.top() >= panel.top() && part.bottom() <= panel.bottom());
+        }
+
+        let mut whole = 0;
+        for i in (0..2).chain(100..138) {
+            if let Some(tile) = ui.find_bounds(&format!("printing-{}", card_id(i))) {
+                let inside = tile.top() >= list.top() && tile.bottom() <= list.bottom();
+                whole += usize::from(inside);
+                // Those of the rows after are drawn, out of sight.
                 assert!(
-                    bounds.left() >= px(0.) && bounds.right() <= px(page),
-                    "{id} at {width}: {bounds:?}"
+                    inside || tile.top() >= list.bottom() - px(1.),
+                    "{at}: {tile:?}"
                 );
             }
         }
+        assert_eq!(whole, shown, "{at}");
+
+        // Except in the lowest, all of the right column fits.
+        if height > 480. {
+            for id in ["owned-add", "add-to-deck", "add-to-group", "price-chart"] {
+                if let Some(part) = ui.find_bounds(id) {
+                    assert!(part.bottom() <= switch.top(), "{at}: {id} {part:?}");
+                    assert!(
+                        part.right() <= panel.right() - px(18.),
+                        "{at}: {id} {part:?}"
+                    );
+                }
+            }
+        }
     }
+}
+
+/// A notch of a wheel over the image is one card, and a trackpad moves it
+/// along.
+#[gpui_kit::test]
+fn scrolling_over_the_image_goes_to_the_next_card(cx: &mut TestAppContext) {
+    use TouchPhase::{Ended, Moved, Started};
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.cx.update(|cx| cx.set_reduce_motion(false));
+    mixed_deck(&mut ui, &deck);
+    assert_eq!(from_top(&mut ui, "row"), [1, 2, 0, 4, 5, 3]);
+    ui.click(&format!("row-main-{}", card_id(1)));
+    ui.wait(1.);
+    ui.sees("1 of 6");
+    let lines = |y| ScrollDelta::Lines(point(0., y));
+    let pixels = |x, y| ScrollDelta::Pixels(point(px(x), px(y)));
+
+    // It takes a moment, and notches add up.
+    ui.scroll("card-image", lines(-1.));
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(1)), 0.));
+    ui.wait(0.05);
+    let on_its_way = ui.glide();
+    assert!(on_its_way > 0. && on_its_way < 0.5, "{on_its_way}");
+    ui.scroll("card-image", lines(-3.));
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(0)), 0.));
+    ui.sees("3 of 6");
+    ui.scroll("card-image", lines(1.));
+    ui.wait(1.);
+    assert_eq!(ui.card(), Some(card_id(2)));
+
+    // Fingers move it exactly along, and the card changes halfway.
+    let travel = ui.bounds("card-image").size.height.as_f32() + 16.;
+    ui.swipe(pixels(0., 0.), Started);
+    ui.swipe(pixels(0., -0.4 * travel), Moved);
+    assert_eq!(ui.card(), Some(card_id(2)));
+    assert!((ui.glide() - 0.4).abs() < 0.001);
+    ui.swipe(pixels(0., -0.2 * travel), Moved);
+    assert_eq!(ui.card(), Some(card_id(0)));
+    assert!((ui.glide() + 0.4).abs() < 0.001);
+    // It stays there until they let go, and then goes on.
+    ui.wait(0.5);
+    assert!((ui.glide() + 0.4).abs() < 0.001);
+    ui.swipe(pixels(0., 0.), Ended);
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(0)), 0.));
+
+    // Barely moved it goes back, as it does when it's brought back.
+    for by in [&[-0.1][..], &[-0.6, 0.6]] {
+        ui.swipe(pixels(0., 0.), Started);
+        for by in by {
+            ui.swipe(pixels(0., by * travel), Moved);
+        }
+        ui.wait(0.1);
+        ui.swipe(pixels(0., 0.), Ended);
+        ui.wait(1.);
+        assert_eq!((ui.card(), ui.glide()), (Some(card_id(0)), 0.));
+    }
+
+    // A short flick is enough, and what the system adds to it isn't for the
+    // cards after.
+    ui.swipe(pixels(0., 0.), Started);
+    for by in [10., 20., 20.] {
+        ui.clock(0.016);
+        ui.swipe(pixels(0., by), Moved);
+    }
+    ui.swipe(pixels(0., 0.), Ended);
+    for by in [60., 200., 200., 200., 90., 4.] {
+        ui.clock(0.016);
+        ui.swipe(pixels(0., by), Moved);
+    }
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(2)), 0.));
+
+    // Where nothing tells when the fingers let go, a pause does.
+    ui.swipe(pixels(0., 30.), Moved);
+    ui.wait(0.2);
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(1)), 0.));
+
+    // Before the first it only gives way. Sideways is nowhere, and elsewhere
+    // scrolls.
+    ui.swipe(pixels(0., 0.), Started);
+    ui.swipe(pixels(0., 0.5 * travel), Moved);
+    assert!((ui.glide() + 0.1).abs() < 0.001);
+    ui.swipe(pixels(0., 0.), Ended);
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(1)), 0.));
+    ui.scroll("card-image", pixels(-90., -20.));
+    assert_eq!(ui.glide(), 0.);
+    ui.wait(1.);
+    ui.scroll("card-printings", pixels(0., -90.));
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(1)), 0.));
+
+    // The keys don't wait for it, wherever it is.
+    ui.scroll("card-image", lines(-1.));
+    ui.wait(0.05);
+    ui.press("down");
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(2)), 0.));
+    // And with less motion nothing glides.
+    ui.cx.update(|cx| cx.set_reduce_motion(true));
+    ui.scroll("card-image", lines(-1.));
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(0)), 0.));
+}
+
+#[gpui_kit::test]
+fn an_open_card_closes(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.press("cmd-2");
+    let search = ui.has_focus();
+    assert!(search.is_some());
+    let closing: [fn(&mut Ui); 3] = [
+        |ui| ui.press("escape"),
+        |ui| ui.click("close-detail"),
+        |ui| ui.click_beside_the_card(),
+    ];
+    for close in closing {
+        ui.open_card(&card_id(0));
+        assert_ne!(ui.has_focus(), search);
+        ui.click("card-image");
+        assert_eq!(ui.card(), Some(card_id(0)));
+        close(&mut ui);
+        assert_eq!(ui.card(), None);
+        // Typing goes on where it was.
+        assert_eq!(ui.has_focus(), search);
+    }
+
+    // It's the page's, so it goes with it.
+    ui.open_card(&card_id(0));
+    ui.press("cmd-1");
+    assert_eq!((ui.tab(), ui.card()), (Tab::Home, None));
+
+    // A dialog over it closes on its own.
+    ui.open_card(&card_id(0));
+    ui.click("add-to-group");
+    ui.press("down");
+    ui.press("enter");
+    ui.press("escape");
+    assert_eq!(ui.card(), Some(card_id(0)));
+    ui.press("escape");
+    assert_eq!(ui.card(), None);
+}
+
+#[gpui_kit::test]
+fn an_open_card_works_with_the_keyboard(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.open_card(&card_id(0));
+    // To find a printing, from which the arrows still go to other cards; then
+    // the image's and the heading's buttons.
+    ui.press("tab");
+    ui.input("zzz");
+    ui.sees("No printings match");
+    while ui.copies() == 0 {
+        ui.press("tab");
+        assert_ne!(ui.card(), None, "it got to the button that closes it");
+        if ui.focused("owned-add") {
+            ui.press("enter");
+        }
+    }
+    ui.press("space");
+    assert_eq!(ui.copies(), 2);
+    assert_eq!(ui.card(), Some(card_id(0)));
+}
+
+#[gpui_kit::test]
+fn the_cards_of_a_deck_open_one_after_another(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    mixed_deck(&mut ui, &deck);
+    assert_eq!(from_top(&mut ui, "row"), [1, 2, 0, 4, 5, 3]);
+    ui.click(&format!("row-main-{}", card_id(2)));
+    assert_eq!(ui.steps(), [Some(true), Some(true)]);
+    ui.press("down");
+    assert_eq!(ui.card(), Some(card_id(0)));
+    ui.sees("In Burn: 2");
+    for _ in 0..3 {
+        ui.press("up");
+    }
+    assert_eq!(ui.card(), Some(card_id(1)));
+    assert_eq!(ui.steps(), [Some(false), Some(true)]);
+
+    // One that's gone makes place for the one after it.
+    ui.click("card-next");
+    assert_eq!(ui.card(), Some(card_id(2)));
+    ui.click("slot-remove");
+    ui.sees("In Burn: 0");
+    ui.press("right");
+    assert_eq!(ui.card(), Some(card_id(0)));
+    ui.press("left");
+    assert_eq!(ui.card(), Some(card_id(1)));
+
+    // Its foil copies are a row of their own.
+    ui.click("slot-finish");
+    ui.sees("Main deck · Foil");
+    ui.press("down");
+    assert_eq!(ui.card(), Some(card_id(0)));
+    for _ in 0..5 {
+        ui.press("down");
+    }
+    assert_eq!(ui.card(), Some(card_id(3)));
+    assert_eq!(ui.steps(), [Some(true), Some(false)]);
+
+    // From anywhere else there's nothing to go to.
+    ui.press("escape");
+    ui.open_card(&card_id(0));
+    assert_eq!(ui.steps(), [None, None]);
+    ui.press("down");
+    assert_eq!(ui.card(), Some(card_id(0)));
+}
+
+#[gpui_kit::test]
+fn another_printing_keeps_its_place(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(some_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    assert_eq!(ui.shown().1, ["Card A", "Card B"]);
+    ui.click(&format!("collection-entry-{}", ui.row(None, 0)));
+    assert_eq!(ui.steps(), [Some(false), Some(true)]);
+    let printing = format!("printing-{}", card_id(1));
+    ui.click(&printing);
+    assert_eq!(ui.card(), Some(card_id(1)));
+    ui.press("down");
+    assert_eq!(ui.card(), Some(card_id(2)));
+
+    // The rules stay open from card to card, but not for one opened anew.
+    ui.click("card-switch");
+    ui.sees("Back to overview");
+    ui.press("up");
+    ui.sees("Back to overview");
+    ui.press("escape");
+    ui.open_card(&card_id(0));
+    ui.sees_no("Back to overview");
+}
+
+/// Another 38 printings of Card A, 40 with its own two. By collector number,
+/// they come after those.
+fn many_printings(conn: &Connection) {
+    for i in 100..138 {
+        conn.execute(
+            "INSERT INTO cards (id, oracle_id, name, name_folded, set_code, set_name,
+                                collector_number, lang, rarity, released_at, layout, type_line,
+                                cmc, colors, color_identity, finishes)
+             SELECT ?1, oracle_id, name, name_folded, set_code, set_name, ?2, lang, rarity,
+                    released_at, layout, type_line, cmc, colors, color_identity, finishes
+             FROM cards WHERE id = ?3",
+            rusqlite::params![card_id(i), i.to_string(), card_id(0)],
+        )
+        .unwrap();
+    }
+}
+
+/// A deck with two of Card A, of which there are [`many_printings`].
+fn with_printings(cx: &mut TestAppContext) -> Ui<'_> {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(many_printings),
+            ..Setup::default()
+        },
+    );
+    let deck = ui.db(|c| decks::create_deck(c, "Burn", None).unwrap().id);
+    let slot = decks::Slot::new(Board::Main, card_id(0));
+    ui.edit(|c| decks::add_card(c, &deck, &slot, 2).map(|_| ()).unwrap());
+    ui.open_deck(&deck);
+    ui
+}
+
+#[gpui_kit::test]
+fn printings_are_listed(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(many_printings),
+            ..Setup::default()
+        },
+    );
+    let printing = |i: usize| format!("printing-{}", card_id(i));
+    ui.resize(1728., 1045.);
+    ui.open_card(&card_id(0));
+    let app = ui.app.clone();
+    let scroll = ui.cx.update(|cx| {
+        let detail = app.read(cx).detail().unwrap();
+        detail.read(cx).printings_scroll().clone()
+    });
+    let top = || scroll.0.borrow().base_handle.offset().y;
+
+    // One below the other, and the buttons go to the next ones.
+    let tiles: Vec<_> = [0, 1, 100, 101, 102]
+        .map(|i| ui.bounds(SharedString::from(printing(i))))
+        .into();
+    for pair in tiles.windows(2) {
+        assert_eq!(
+            (pair[0].left(), pair[0].size),
+            (pair[1].left(), pair[1].size)
+        );
+        assert_eq!(pair[0].bottom(), pair[1].top());
+    }
+    ui.sees("1–5 of 40");
+    assert_eq!(ui.enabled("printings-before"), Some(false));
+    ui.click("printings-after");
+    ui.sees("6–10 of 40");
+    assert_eq!(ui.bounds(SharedString::from(printing(103))), tiles[0]);
+    ui.click("printings-before");
+    ui.sees("1–5 of 40");
+
+    // As scrolling does, to the last one.
+    assert!(!ui.has(&printing(137)));
+    ui.scroll(
+        "card-printings",
+        ScrollDelta::Pixels(point(px(0.), px(-20_000.))),
+    );
+    ui.sees("36–40 of 40");
+    assert_eq!(ui.enabled("printings-after"), Some(false));
+    let last = ui.bounds(SharedString::from(printing(137)));
+    assert_eq!(last, tiles[4]);
+
+    // One can be looked at after the other, where they are.
+    let before = top();
+    for i in [136, 135] {
+        ui.click(&printing(i));
+        assert_eq!(ui.card(), Some(card_id(i)));
+        assert_eq!(
+            (top(), ui.bounds(SharedString::from(printing(137)))),
+            (before, last)
+        );
+    }
+
+    // One opened from elsewhere is in sight at once; another card is at the
+    // start.
+    ui.press("escape");
+    ui.open_card(&card_id(120));
+    let (list, tile) = (
+        ui.bounds("card-printings"),
+        ui.bounds(SharedString::from(printing(120))),
+    );
+    assert!(tile.top() >= list.top() && tile.bottom() <= list.bottom());
+    ui.open_card(&card_id(2));
+    let scroll = ui.cx.update(|cx| {
+        let detail = app.read(cx).detail().unwrap();
+        detail.read(cx).printings_scroll().clone()
+    });
+    assert_eq!(scroll.0.borrow().base_handle.offset().y, px(0.));
+}
+
+#[gpui_kit::test]
+fn a_printing_is_found_by_its_number(cx: &mut TestAppContext) {
+    let mut ui = with_printings(cx);
+    let printing = |i: usize| format!("printing-{}", card_id(i));
+    ui.click(&format!("row-main-{}", card_id(0)));
+    ui.press("tab");
+    ui.input("#137");
+    assert!(ui.has(&printing(137)) && !ui.has(&printing(0)));
+    ui.sees("1 found");
+    // Enter shows the first one found; the rest stay out.
+    ui.press("enter");
+    assert_eq!(ui.card(), Some(card_id(137)));
+    assert!(ui.has("use-printing") && !ui.has(&printing(0)));
+    ui.input(" nowhere");
+    ui.sees("No printings match");
+    ui.press("enter");
+    assert_eq!(ui.card(), Some(card_id(137)));
+
+    // What was typed isn't for the next card.
+    ui.open_card(&card_id(2));
+    assert!(ui.has(&printing(2)));
+    ui.sees_no("No printings match");
 }
 
 // ---------------------------------------------------------------------------
@@ -4205,7 +4912,7 @@ impl Ui<'_> {
 fn a_profile_needs_an_account(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     ui.click("account");
-    ui.sees("works without an account");
+    ui.sees("Email address");
     assert_eq!(ui.tab(), Tab::Decks);
     ui.press("escape");
     assert_eq!(ui.pictures(), None);
@@ -4222,7 +4929,7 @@ fn signing_out_leaves_the_profile(cx: &mut TestAppContext) {
     ui.click("account-sign-out");
     assert!(!ui.signed_in());
     assert_eq!(ui.tab(), Tab::Home);
-    // The dialog is still there, and has the focus.
+    // The sign-in page took over from the settings dialog and has focus.
     assert!(ui.has("account-send-code"));
     ui.press("escape");
     ui.wait(1.);
@@ -4394,8 +5101,8 @@ fn the_profile_opens_what_it_shows(cx: &mut TestAppContext) {
         page.entries[0].id.clone()
     });
     ui.click(&format!("profile-card-{entry}"));
-    let app = ui.app.clone();
-    assert!(ui.cx.update(|cx| app.read(cx).detail()).is_some());
+    assert!(ui.card().is_some());
+    ui.press("escape");
 
     ui.click(&format!("profile-deck-{deck}"));
     assert_eq!(ui.tab(), Tab::Decks);
@@ -4445,42 +5152,36 @@ fn the_profile_fits_the_window(cx: &mut TestAppContext) {
         )
     });
     ui.open_profile();
-    for card in [false, true] {
-        if card {
-            ui.open_card(&card_id(0));
+    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+        ui.resize(width, 900.);
+        let ids = (decks.iter().map(|d| format!("profile-deck-{}", d.deck.id)))
+            .chain(cards.iter().map(|id| format!("profile-card-{id}")))
+            .chain(
+                [
+                    "profile-banner",
+                    "profile-avatar",
+                    "profile-account",
+                    "profile-collection",
+                ]
+                .map(Into::into),
+            );
+        let mut shown = 0;
+        for id in ids {
+            let id = SharedString::from(id);
+            let bounds = ui
+                .window
+                .update(ui.cx, |_, window, _| {
+                    window.try_find(id.clone()).map(|e| e.bounds())
+                })
+                .unwrap();
+            let Some(bounds) = bounds else { continue };
+            shown += 1;
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(width),
+                "{id} at {width}: {bounds:?}"
+            );
         }
-        for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
-            ui.resize(width, 900.);
-            let page = if card { width - PANEL_WIDTH } else { width };
-            let ids = (decks.iter().map(|d| format!("profile-deck-{}", d.deck.id)))
-                .chain(cards.iter().map(|id| format!("profile-card-{id}")))
-                .chain(
-                    [
-                        "profile-banner",
-                        "profile-avatar",
-                        "profile-account",
-                        "profile-collection",
-                    ]
-                    .map(Into::into),
-                );
-            let mut shown = 0;
-            for id in ids {
-                let id = SharedString::from(id);
-                let bounds = ui
-                    .window
-                    .update(ui.cx, |_, window, _| {
-                        window.try_find(id.clone()).map(|e| e.bounds())
-                    })
-                    .unwrap();
-                let Some(bounds) = bounds else { continue };
-                shown += 1;
-                assert!(
-                    bounds.left() >= px(0.) && bounds.right() <= px(page),
-                    "{id} at {width}: {bounds:?}"
-                );
-            }
-            assert!(shown > 8, "{shown} at {width}");
-        }
+        assert!(shown > 8, "{shown} at {width}");
     }
 }
 
@@ -4649,6 +5350,7 @@ fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
     ui.click("card-marketplace");
     let url = ui.cx.opened_url().unwrap();
     assert!(url.starts_with("https://www.tcgplayer.com/"), "{url}");
+    ui.press("escape");
 
     // With all of them open already.
     ui.click("settings-button");
@@ -4658,10 +5360,14 @@ fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
     ui.sees_no("mooligan import");
     assert_eq!(ui.saved("marketplace").as_deref(), Some("cardmarket"));
 
-    ui.sees("€7.00 · €20.00 foil");
+    ui.open_card(&card_id(0));
+    ui.sees("€7.00");
     ui.click("card-marketplace");
     let url = ui.cx.opened_url().unwrap();
     assert!(url.starts_with("https://www.cardmarket.com/"), "{url}");
+    ui.click_id(("card-finish", 1usize));
+    ui.sees("€20.00");
+    ui.press("escape");
     ui.click_id(("tabs", 2usize));
     ui.sees("€21.00");
     ui.sees_no("$9.00");
@@ -4723,25 +5429,19 @@ fn no_site_is_asked_with_the_news_off(cx: &mut TestAppContext) {
         .set(|s| assert_eq!(s.news_asked.len(), news::SOURCES.len()));
 }
 
-/// Down to the smallest window, with and without the card panel.
+/// Down to the smallest window.
 #[gpui_kit::test]
 fn settings_fit(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     ui.click("settings-button");
-    for card in [false, true] {
-        if card {
-            ui.open_card(&card_id(0));
-        }
-        for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
-            ui.resize(width, 900.);
-            let page = if card { width - PANEL_WIDTH } else { width };
-            for id in ["accent-neutral", "accent-purple", "settings-news"] {
-                let bounds = ui.bounds(SharedString::from(id));
-                assert!(
-                    bounds.left() >= px(0.) && bounds.right() <= px(page - 20.),
-                    "{id} at {width}: {bounds:?}"
-                );
-            }
+    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+        ui.resize(width, 900.);
+        for id in ["accent-neutral", "accent-purple", "settings-news"] {
+            let bounds = ui.bounds(SharedString::from(id));
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(width - 20.),
+                "{id} at {width}: {bounds:?}"
+            );
         }
     }
 }

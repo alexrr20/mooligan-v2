@@ -345,6 +345,12 @@ impl UserData {
         call!(self, |c| decks::set_printing(c, deck, slot, new_card_id))
     }
 
+    /// Swap every card for its cheapest printing. Returns how many copies
+    /// changed.
+    pub fn use_cheapest_printings(&self, deck: &str, market: Marketplace) -> Result<u32> {
+        call!(self, |c| decks::use_cheapest_printings(c, deck, market))
+    }
+
     /// Save the primer, instead of any draft of it.
     pub fn set_primer(&self, deck: &str, text: &str) -> Result<()> {
         let update = DeckUpdate {

@@ -25,7 +25,7 @@ use mooligan_core::art::Art;
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::sync::Picture;
-use crate::ui::{self, muted};
+use crate::ui::{self, DialogPresentation as _, muted};
 use crate::user_data::{UserData, run};
 
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -141,6 +141,7 @@ pub fn open(
             query.update(cx, |i, cx| i.focus(window, cx));
         }
         dialog
+            .presented()
             .title(title)
             .w(px(760.))
             // Enter searches at once.

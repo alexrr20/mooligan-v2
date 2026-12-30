@@ -1,16 +1,11 @@
-//! The account button in the title bar, which leads to the profile, or to
-//! signing in while signed out; and the account dialog: signing in
-//! with an emailed code, and, once signed in, how syncing goes, the account's
-//! devices, exporting its data, signing out and deleting it.
+//! The account button and the signed-in account settings dialog. While
+//! signed out the same button opens the full-window sign-in page.
 
-use std::cell::Cell;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::radio::Radio;
+use gpui_kit::component::dialog::{DialogFooter, DialogId};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     h_flex, label::Label, v_flex,
@@ -22,14 +17,13 @@ use gpui_kit::{
     px,
 };
 use mooligan_core::ids::now_ms;
-use mooligan_core::sync::CollectionChoice;
-use mooligan_core::sync::account::{Conflict, Link};
-use mooligan_core::sync::protocol::{CODE_LENGTH, Device};
+use mooligan_core::sync::account::Link;
+use mooligan_core::sync::protocol::Device;
 
 use crate::dialogs;
-use crate::preferences;
-use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, Health, PendingSignIn};
-use crate::ui;
+use crate::sign_in;
+use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, Health};
+use crate::ui::{self, DialogPresentation as _};
 use crate::user_data::run_in;
 
 /// How often "2 minutes ago" is brought up to date.
@@ -132,45 +126,30 @@ fn dotted(button: Button, dot: Option<Hsla>, inset: Pixels, cx: &App) -> AnyElem
         .into_any_element()
 }
 
-/// Open the account dialog.
+/// Open account settings, or request the sign-in page if signed out.
 pub fn open(account: &Entity<AccountSync>, window: &mut Window, cx: &mut App) {
-    let dialog = cx.new(|cx| AccountDialog::new(account.clone(), window, cx));
-    let focus = Cell::new(true);
-    window.open_dialog(cx, move |shell, window, cx| {
-        if focus.replace(false) {
-            dialog.update(cx, |dialog, cx| dialog.focus(window, cx));
+    if account.read(cx).link().is_none() {
+        if account.read(cx).server().is_some() {
+            account.update(cx, |_, cx| cx.emit(sign_in::Requested));
         }
+        return;
+    }
+    let dialog = cx.new(|cx| AccountDialog::new(account.clone(), window, cx));
+    let view = dialog.clone();
+    let id = window.open_dialog(cx, move |shell, _, _| {
         shell
+            .presented()
             .title("Account")
             .w(px(460.))
-            // Coming back from the mail app with a click next to the dialog
-            // shouldn't throw the sign-in away.
             .overlay_closable(false)
-            // Enter in a field submits it and doesn't close the dialog.
             .on_ok(|_, _, _| false)
-            .child(dialog.clone())
+            .child(view.clone())
     });
+    dialog.update(cx, |dialog, _| dialog.id = Some(id));
 }
 
-// ---------------------------------------------------------------------------
-// The dialog
-
 enum Step {
-    Email,
-    /// A code was sent to this address.
-    Code {
-        email: String,
-    },
-    /// Both sides have a collection.
-    Choose {
-        pending: Option<PendingSignIn>,
-        conflict: Conflict,
-        choice: Option<CollectionChoice>,
-    },
-    /// The database is being linked. Too late to cancel.
-    Linking,
     SignedIn,
-    /// Making sure the account should be deleted.
     Delete,
 }
 
@@ -183,14 +162,8 @@ enum Devices {
 pub struct AccountDialog {
     account: Entity<AccountSync>,
     step: Step,
-    email: Entity<InputState>,
-    code: Entity<InputState>,
-    /// The request being waited for. Replacing or dropping it ignores the
-    /// answer.
-    request: Option<Task<()>>,
+    id: Option<DialogId>,
     error: Option<SharedString>,
-    /// Good news about the code, e.g. that another one was sent.
-    note: Option<SharedString>,
     devices: Devices,
     device_task: Option<Task<()>>,
     device_error: Option<SharedString>,
@@ -204,42 +177,23 @@ pub struct AccountDialog {
 
 impl AccountDialog {
     fn new(account: Entity<AccountSync>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state = account.read(cx);
-        let signed_in = state.link().is_some();
-        let known_email = state.expired().map(|l| l.email.clone());
-        let email = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("you@example.com");
-            if let Some(email) = known_email {
-                input.set_value(email, window, cx);
-            }
-            input
-        });
-        let code = cx.new(|cx| InputState::new(window, cx).placeholder("123456"));
         let subscriptions = vec![
-            cx.subscribe_in(&email, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.send_code(window, cx),
-                InputEvent::Change => this.clear_messages(cx),
-                _ => {}
-            }),
-            cx.subscribe_in(&code, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.submit_code(window, cx),
-                InputEvent::Change => this.clear_messages(cx),
-                _ => {}
-            }),
-            cx.observe_in(&account, window, Self::account_changed),
-            cx.subscribe_in(&account, window, |this, _, event, window, cx| match event {
-                AccountEvent::SignInFailed(e) => {
-                    if matches!(this.step, Step::Linking) {
-                        this.restart(Some(e.clone()), window, cx);
-                    }
+            cx.observe_in(&account, window, |this, account, window, cx| {
+                if account.read(cx).link().is_none()
+                    && let Some(id) = this.id.take()
+                {
+                    window.close_dialog_by_id(id, cx);
+                    open(&account, window, cx);
                 }
-                AccountEvent::DeleteFailed(e) => {
-                    if matches!(this.step, Step::Delete) {
-                        this.error = Some(e.clone());
-                        cx.notify();
-                    }
+                cx.notify();
+            }),
+            cx.subscribe(&account, |this, _, event, cx| {
+                if let AccountEvent::DeleteFailed(error) = event
+                    && matches!(this.step, Step::Delete)
+                {
+                    this.error = Some(error.clone());
+                    cx.notify();
                 }
-                AccountEvent::Synced => {}
             }),
         ];
         let clock = cx.spawn(async move |this, cx| {
@@ -252,12 +206,9 @@ impl AccountDialog {
         });
         let mut this = Self {
             account,
-            step: Step::Email,
-            email,
-            code,
-            request: None,
+            step: Step::SignedIn,
+            id: None,
             error: None,
-            note: None,
             devices: Devices::Loading,
             device_task: None,
             device_error: None,
@@ -266,63 +217,11 @@ impl AccountDialog {
             _clock: clock,
             _subscriptions: subscriptions,
         };
-        if signed_in {
-            this.show_account(window, cx);
-        }
+        this.load_devices(window, cx);
         this
     }
 
-    fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.step {
-            Step::Email => self.email.update(cx, |i, cx| i.focus(window, cx)),
-            Step::Code { .. } => self.code.update(cx, |i, cx| i.focus(window, cx)),
-            _ => {}
-        }
-    }
-
-    fn busy(&self) -> bool {
-        self.request.is_some()
-    }
-
-    fn clear_messages(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        self.note = None;
-        cx.notify();
-    }
-
-    /// Follow the account: signed in (here or by another program), or signed
-    /// out.
-    fn account_changed(
-        &mut self,
-        account: Entity<AccountSync>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let signed_in = account.read(cx).link().is_some();
-        let showing_account = matches!(self.step, Step::SignedIn | Step::Delete);
-        match self.step {
-            // A token that's waiting for a choice is given up here, too.
-            _ if signed_in && !showing_account => self.show_account(window, cx),
-            Step::SignedIn | Step::Delete if !signed_in => {
-                if let Some(link) = account.read(cx).expired() {
-                    let email = link.email.clone();
-                    self.email
-                        .update(cx, |i, cx| i.set_value(email, window, cx));
-                }
-                self.restart(None, window, cx);
-            }
-            _ => {}
-        }
-        cx.notify();
-    }
-
-    fn show_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.step = Step::SignedIn;
-        self.request = None;
-        self.error = None;
-        self.note = None;
-        self.device_error = None;
-        self.devices = Devices::Loading;
+    fn load_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.account.read(cx).backend();
         self.device_task = Some(run_in(
             window,
@@ -343,139 +242,10 @@ impl AccountDialog {
         cx.notify();
     }
 
-    /// Start over at the email address.
-    fn restart(
-        &mut self,
-        error: Option<SharedString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.step = Step::Email;
-        self.request = None;
-        self.device_task = None;
-        self.export = None;
-        self.exported = None;
-        self.error = error;
-        self.note = None;
-        self.code.update(cx, |i, cx| i.set_value("", window, cx));
-        self.focus(window, cx);
-        cx.notify();
-    }
-
     /// The server signed this device out: a sync settles that.
     fn check_expired(&self, e: &Failure, cx: &mut Context<Self>) {
         if e.kind == FailureKind::Expired {
             self.account.update(cx, |account, cx| account.sync_now(cx));
-        }
-    }
-
-    /// Email a code to the address in the field, or the same one again.
-    fn send_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (email, again) = match &self.step {
-            Step::Email => (self.email.read(cx).value().trim().to_string(), false),
-            Step::Code { email } => (email.clone(), true),
-            _ => return,
-        };
-        if self.busy() || email.is_empty() {
-            return;
-        }
-        let Some(server) = self.account.read(cx).server().map(str::to_string) else {
-            return;
-        };
-        self.clear_messages(cx);
-        let backend = self.account.read(cx).backend();
-        let to = email.clone();
-        self.request = Some(run_in(
-            window,
-            cx,
-            move || backend.request_code(&server, &to),
-            move |this, result, window, cx| {
-                this.request = None;
-                match result {
-                    Ok(()) => {
-                        if again {
-                            this.note = Some("Another code is on its way.".into());
-                        }
-                        this.step = Step::Code { email };
-                        this.focus(window, cx);
-                    }
-                    Err(e) => this.error = Some(e.message),
-                }
-                cx.notify();
-            },
-        ));
-    }
-
-    fn submit_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Step::Code { email } = &self.step else {
-            return;
-        };
-        if self.busy() {
-            return;
-        }
-        let code = digits(&self.code.read(cx).value());
-        if code.len() != CODE_LENGTH {
-            self.error = Some(format!("The code has {CODE_LENGTH} digits").into());
-            cx.notify();
-            return;
-        }
-        let email = email.clone();
-        let Some(server) = self.account.read(cx).server().map(str::to_string) else {
-            return;
-        };
-        self.clear_messages(cx);
-        let backend = self.account.read(cx).backend();
-        let executor = cx.background_executor().clone();
-        self.request = Some(run_in(
-            window,
-            cx,
-            move || backend.verify_code(&server, &email, &code, executor),
-            |this, result, _, cx| {
-                this.request = None;
-                match result {
-                    Ok(pending) => match pending.conflict {
-                        Some(conflict) => {
-                            this.step = Step::Choose {
-                                pending: Some(pending),
-                                conflict,
-                                choice: None,
-                            }
-                        }
-                        // Nothing to combine, so it doesn't matter.
-                        None => this.link(pending, CollectionChoice::Combine, cx),
-                    },
-                    Err(e) => this.error = Some(e.message),
-                }
-                cx.notify();
-            },
-        ));
-    }
-
-    fn link(&mut self, pending: PendingSignIn, choice: CollectionChoice, cx: &mut Context<Self>) {
-        self.step = Step::Linking;
-        self.account
-            .update(cx, |account, cx| account.sign_in(pending, choice, cx));
-        cx.notify();
-    }
-
-    fn choose(&mut self, choice: CollectionChoice, cx: &mut Context<Self>) {
-        if let Step::Choose { choice: chosen, .. } = &mut self.step {
-            *chosen = Some(choice);
-            cx.notify();
-        }
-    }
-
-    fn confirm_choice(&mut self, cx: &mut Context<Self>) {
-        if let Step::Choose {
-            pending,
-            choice: Some(choice),
-            ..
-        } = &mut self.step
-        {
-            let choice = *choice;
-            if let Some(pending) = pending.take() {
-                self.link(pending, choice, cx);
-            }
         }
     }
 
@@ -592,16 +362,6 @@ impl AccountDialog {
 
     // Rendering.
 
-    fn render_messages(&self, cx: &App) -> Option<Label> {
-        let theme = cx.theme();
-        let (text, color) = match (&self.error, &self.note) {
-            (Some(error), _) => (error, theme.danger),
-            (None, Some(note)) => (note, theme.muted_foreground),
-            (None, None) => return None,
-        };
-        Some(Label::new(text.clone()).text_sm().text_color(color))
-    }
-
     fn render_exported(&self, cx: &App) -> Option<Label> {
         let theme = cx.theme();
         let (text, color) = match self.exported.as_ref()? {
@@ -618,151 +378,6 @@ impl AccountDialog {
             .label("Export account data…")
             .loading(self.export.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.export(window, cx)))
-    }
-
-    fn render_email(&self, cx: &mut Context<Self>) -> AnyElement {
-        let expired = self.account.read(cx).expired().is_some();
-        let intro = if expired {
-            "This device was signed out of your account. Sign in again to keep syncing; \
-             your decks and collection are still here."
-        } else {
-            "Sign in to sync your decks and collection between computers. Mooligan works \
-             without an account, too."
-        };
-        let empty = self.email.read(cx).value().trim().is_empty();
-        v_flex()
-            .gap_3()
-            .child(muted(intro, cx))
-            .child(ui::text_box(&self.email).disabled(self.busy()))
-            .children(self.render_messages(cx))
-            .child(
-                DialogFooter::new().child(cancel()).child(
-                    Button::new("account-send-code")
-                        .primary()
-                        .label("Send code")
-                        .loading(self.busy())
-                        .disabled(empty)
-                        .on_click(cx.listener(|this, _, window, cx| this.send_code(window, cx))),
-                ),
-            )
-            .into_any_element()
-    }
-
-    fn render_code(&self, email: &str, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.busy();
-        v_flex()
-            .gap_3()
-            .child(muted(
-                format!("Enter the {CODE_LENGTH}-digit code we sent to {email}."),
-                cx,
-            ))
-            .child(ui::text_box(&self.code).disabled(busy))
-            .children(self.render_messages(cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("account-resend")
-                            .ghost()
-                            .small()
-                            .label("Send another code")
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send_code(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("account-change-email")
-                            .ghost()
-                            .small()
-                            .label("Use another email")
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.restart(None, window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                DialogFooter::new().child(cancel()).child(
-                    Button::new("account-verify")
-                        .primary()
-                        .label("Sign in")
-                        .loading(busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_code(window, cx))),
-                ),
-            )
-            .into_any_element()
-    }
-
-    fn render_choice(
-        &self,
-        conflict: Conflict,
-        choice: Option<CollectionChoice>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let cards = |n: u64| {
-            let noun = if n == 1 { "card" } else { "cards" };
-            format!("{} {noun}", ui::count(n))
-        };
-        let options = [
-            (
-                "account-combine",
-                CollectionChoice::Combine,
-                "Combine",
-                "Add this device's quantities to the account's. If it's the same collection on \
-                 both sides, every card ends up doubled.",
-            ),
-            (
-                "account-use-account",
-                CollectionChoice::UseAccount,
-                "Use the account's collection",
-                "Replace the collection on this device with the account's.",
-            ),
-        ];
-        let theme = cx.theme().clone();
-        let outline = preferences::outline(cx);
-        v_flex()
-            .gap_3()
-            .child(muted(
-                format!(
-                    "Both this device and your account have a collection: {} here, {} in the \
-                     account. What should happen to them?",
-                    cards(conflict.local_copies),
-                    cards(conflict.account_copies)
-                ),
-                cx,
-            ))
-            .children(options.map(|(id, option, label, text)| {
-                let chosen = choice == Some(option);
-                Radio::new(id)
-                    .label(label)
-                    .checked(chosen)
-                    .w_full()
-                    .p_3()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(if chosen { outline } else { theme.border })
-                    .child(
-                        fine_print(text, cx)
-                            .id(SharedString::from(text))
-                            .line_height(px(17.)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(option, cx)))
-            }))
-            .child(muted(
-                "Decks are kept from both sides. This device's data is backed up first.",
-                cx,
-            ))
-            .child(
-                DialogFooter::new().child(cancel()).child(
-                    Button::new("account-choose")
-                        .primary()
-                        .label("Continue")
-                        .disabled(choice.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm_choice(cx))),
-                ),
-            )
-            .into_any_element()
     }
 
     fn render_account(&self, link: &Link, cx: &mut Context<Self>) -> AnyElement {
@@ -919,7 +534,11 @@ impl AccountDialog {
                     .child(self.export_button("account-delete-export", cx)),
             )
             .children(self.render_exported(cx))
-            .children(self.render_messages(cx))
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| Label::new(error).text_sm().text_color(cx.theme().danger)),
+            )
             .child(
                 DialogFooter::new()
                     .child(
@@ -1007,21 +626,12 @@ impl AccountDialog {
 
 impl Render for AccountDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match &self.step {
-            Step::Email => self.render_email(cx),
-            Step::Code { email } => self.render_code(&email.clone(), cx),
-            Step::Choose {
-                conflict, choice, ..
-            } => self.render_choice(*conflict, *choice, cx),
-            Step::Linking => muted("Signing in…", cx).into_any_element(),
-            Step::SignedIn => match self.account.read(cx).link().cloned() {
-                Some(link) => self.render_account(&link, cx),
-                None => div().into_any_element(),
-            },
-            Step::Delete => match self.account.read(cx).link().cloned() {
-                Some(link) => self.render_delete(&link, cx),
-                None => div().into_any_element(),
-            },
+        let Some(link) = self.account.read(cx).link().cloned() else {
+            return div().into_any_element();
+        };
+        match self.step {
+            Step::SignedIn => self.render_account(&link, cx),
+            Step::Delete => self.render_delete(&link, cx),
         }
     }
 }
@@ -1040,18 +650,6 @@ fn fine_print(text: impl Into<SharedString>, cx: &App) -> Label {
     Label::new(text)
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-}
-
-/// Closing the dialog drops it, which gives up a token it was holding.
-fn cancel() -> Button {
-    Button::new("account-cancel")
-        .label("Cancel")
-        .on_click(|_, window, cx| window.close_dialog(cx))
-}
-
-/// The digits of a pasted code, whatever was around them.
-fn digits(code: &str) -> String {
-    code.chars().filter(char::is_ascii_digit).collect()
 }
 
 fn synced(link: &Link) -> String {

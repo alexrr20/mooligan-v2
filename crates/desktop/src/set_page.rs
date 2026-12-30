@@ -1,11 +1,11 @@
-//! One set's page on the Sets tab: all its cards, every printing, in
+//! One set's page on the Sets tab, or a Secret Lair drop's: all its cards, every printing, in
 //! collector number order.
 
 use std::sync::Arc;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     Styled as _, Subscription, Task, Window, div, px,
 };
@@ -61,10 +61,10 @@ impl SetPage {
             }),
             symbols.observe(cx),
         ];
-        let code = set.code.clone();
+        let shown = set.clone();
         let load = run(
             cx,
-            move || catalog.set_cards(&code),
+            move || catalog.set_cards(&shown),
             |this: &mut Self, result, cx| {
                 this.state = match result {
                     Ok(cards) => {
@@ -96,6 +96,11 @@ impl SetPage {
     /// See [`CardGrid::set_width`].
     pub fn set_width(&self, width: Pixels, cx: &mut Context<Self>) {
         self.grid.update(cx, |grid, _| grid.set_width(width));
+    }
+
+    /// The set's cards, in order.
+    pub fn card_ids(&self, cx: &App) -> Vec<String> {
+        self.grid.read(cx).card_ids()
     }
 
     pub fn set_selected(&self, id: Option<String>, cx: &mut Context<Self>) {

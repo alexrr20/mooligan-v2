@@ -16,9 +16,16 @@ use super::{DeckEditor, SIDEBAR_WIDTH};
 use crate::card_grid::{self, TILE_GAP, tiles};
 use crate::user_data::DeckPage;
 
+/// The tokens in the order they're shown in: the emblems and markers go last.
+pub(super) fn shown(page: &DeckPage) -> impl Iterator<Item = &Token> {
+    let tokens = page.tokens.as_deref().unwrap_or_default();
+    let of = move |marker: bool| tokens.iter().filter(move |t| t.marker == marker);
+    of(false).chain(of(true))
+}
+
 impl DeckEditor {
     pub(super) fn render_tokens(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(tokens) = &page.tokens else {
+        let Some(all) = &page.tokens else {
             return super::empty(
                 "No tokens in the catalog yet",
                 "It's from before Mooligan kept them. Run `mooligan import` to get them.",
@@ -26,7 +33,7 @@ impl DeckEditor {
             )
             .into_any_element();
         };
-        if tokens.is_empty() {
+        if all.is_empty() {
             return super::empty(
                 "No tokens needed",
                 "None of the cards in this deck make tokens.",
@@ -35,7 +42,7 @@ impl DeckEditor {
             .into_any_element();
         }
         let (_, width) = tiles(f32::from(self.width) - SIDEBAR_WIDTH - 2. * PADDING);
-        let (markers, tokens): (Vec<&Token>, Vec<&Token>) = tokens.iter().partition(|t| t.marker);
+        let (markers, tokens): (Vec<&Token>, Vec<&Token>) = shown(page).partition(|t| t.marker);
         let sections = [("Tokens", tokens), ("Emblems and markers", markers)]
             .into_iter()
             .filter(|(_, tokens)| !tokens.is_empty())

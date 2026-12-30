@@ -204,19 +204,15 @@ impl ImageStore {
     /// disk yet. Cheap enough to call on every render.
     pub fn request(&mut self, key: &ImageKey, url: &str) -> ImageState {
         match self.entries.get(key) {
-            Some(Entry::Ready(path)) => return ImageState::Ready(path.clone()),
             Some(Entry::Pending) => return ImageState::Loading,
             Some(Entry::Failed) => return ImageState::Unavailable,
-            None => {}
+            Some(Entry::Ready(_)) | None => {}
         }
-
-        let dest = self.dir.join(key.file_name());
-        if dest.is_file() {
-            let path: Arc<Path> = dest.into();
-            self.entries.insert(key.clone(), Entry::Ready(path.clone()));
+        if let Some(path) = self.ready(key) {
             return ImageState::Ready(path);
         }
 
+        let dest = self.dir.join(key.file_name());
         if !url.starts_with("https://") {
             eprintln!("image {}: not an https url: {url}", key.file_name());
             self.entries.insert(key.clone(), Entry::Failed);
@@ -252,6 +248,21 @@ impl ImageStore {
         }
         self.entries.insert(key.clone(), Entry::Pending);
         ImageState::Loading
+    }
+
+    /// The image for `key` if it's there already. Nothing is downloaded.
+    pub fn ready(&mut self, key: &ImageKey) -> Option<Arc<Path>> {
+        match self.entries.get(key) {
+            Some(Entry::Ready(path)) => return Some(path.clone()),
+            Some(Entry::Pending | Entry::Failed) => return None,
+            None => {}
+        }
+        let path = self.dir.join(key.file_name());
+        path.is_file().then(|| {
+            let path: Arc<Path> = path.into();
+            self.entries.insert(key.clone(), Entry::Ready(path.clone()));
+            path
+        })
     }
 
     /// How to find out what the images take on the disk, in bytes; takes a

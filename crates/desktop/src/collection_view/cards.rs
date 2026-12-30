@@ -536,6 +536,7 @@ impl CollectionView {
                                     .truncate()
                                     .child(entry_name(entry)),
                             )
+                            .children(game_changer(entry))
                             .children(render_cost(entry, cx)),
                     )
                     .child(
@@ -669,6 +670,7 @@ impl CollectionView {
                             .gap_2()
                             .child(div().min_w_0().truncate().child(entry_name(entry)))
                             .children(card_grid::finish_chip(entry.finish))
+                            .children(game_changer(entry))
                             .children(foreign(entry).map(|lang| {
                                 (card_grid::chip().bg(chip).text_color(muted)).child(lang)
                             }))
@@ -771,6 +773,11 @@ fn entry_name(entry: &CollectionEntry) -> String {
 fn render_cost(entry: &CollectionEntry, cx: &App) -> Option<impl IntoElement + use<>> {
     let cost = entry.card.as_ref()?.mana_cost.as_deref()?;
     (!cost.is_empty()).then(|| mana::mana_cost(cost, cx))
+}
+
+fn game_changer(entry: &CollectionEntry) -> Option<impl IntoElement + use<>> {
+    let card = entry.card.as_ref()?;
+    (card.game_changer).then(|| card_grid::game_changer_chip(&entry.id.to_string()))
 }
 
 /// A pile's language, unless it's English.

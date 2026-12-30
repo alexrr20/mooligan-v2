@@ -31,6 +31,7 @@ mod set_page;
 mod sets_view;
 mod settings_view;
 mod shopping_dialog;
+mod sign_in;
 mod sync;
 #[cfg(test)]
 mod tests;
