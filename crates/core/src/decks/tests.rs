@@ -1211,6 +1211,64 @@ fn another_printing_keeps_the_finish_it_can() {
 }
 
 #[test]
+fn every_card_gets_its_cheapest_printing() {
+    let conn = finishes_catalog();
+    let id = create_deck(&conn, "Burn", None).unwrap().id;
+    let cheapen = |market| use_cheapest_printings(&conn, &id, market).unwrap();
+    let set = |sql: &str| {
+        conn.execute(&format!("UPDATE cards SET {sql}"), [])
+            .unwrap();
+    };
+    assert_eq!(cheapen(Marketplace::TcgPlayer), 0);
+
+    let bolt = Slot::new(Board::Main, "bolt-m10");
+    add_card(&conn, &id, &bolt, 3).unwrap();
+    add_card(&conn, &id, &foil(Board::Main, "bolt-m10"), 1).unwrap();
+    add_card(&conn, &id, &Slot::new(Board::Maybe, "bolt-m10"), 1).unwrap();
+    add_card(&conn, &id, &Slot::new(Board::Main, "guide"), 2).unwrap();
+    // No price.
+    add_card(&conn, &id, &Slot::new(Board::Main, "cs"), 1).unwrap();
+    let of = |board, id: &str, f, n| (board, id.to_string(), f, n);
+
+    // The other printing isn't made in nonfoil, so that price doesn't count.
+    set("usd_foil = 3 WHERE id = 'bolt-2xm'");
+    assert_eq!(cheapen(Marketplace::TcgPlayer), 1);
+    let bolts = |card: &str, f| {
+        let mut all = finishes_of(&conn, &id);
+        all.retain(|c| c.1.starts_with("bolt"));
+        assert_eq!(
+            all,
+            [of(Board::Main, card, f, 4), of(Board::Maybe, card, f, 1)]
+        );
+    };
+    bolts("bolt-m10", Finish::Nonfoil);
+
+    // A foil that costs less, etched if that's all there is.
+    set("usd_foil = 0.5, finishes = '[\"etched\"]' WHERE id = 'bolt-2xm'");
+    assert_eq!(cheapen(Marketplace::TcgPlayer), 5);
+    bolts("bolt-2xm", Finish::Etched);
+    let list = deck(&conn, &id).unwrap().unwrap();
+    let price = price::price(&conn, &list, &HashMap::new(), Marketplace::TcgPlayer).unwrap();
+    assert_eq!(price.total, price.cheapest);
+
+    // Nothing to gain: what's there stays, and the deck isn't touched.
+    set("usd = 0.5 WHERE id = 'bolt-m10'");
+    let before = updated_at(&conn, &id);
+    assert_eq!(cheapen(Marketplace::TcgPlayer), 0);
+    assert_eq!(updated_at(&conn, &id), before);
+
+    // Only one of them has a price there.
+    assert_eq!(cheapen(Marketplace::Cardmarket), 5);
+    bolts("bolt-m10", Finish::Nonfoil);
+
+    delete_deck(&conn, &id).unwrap();
+    assert!(matches!(
+        use_cheapest_printings(&conn, &id, Marketplace::TcgPlayer),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
 fn text_lists_carry_finishes_if_asked() {
     let conn = finishes_catalog();
     let text = "Deck\n2 Lightning Bolt (M10) 146\n1 Lightning Bolt (M10) 146 *F*\n\

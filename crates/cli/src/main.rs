@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use mooligan_core::buildable::Store;
 use mooligan_core::sync::TokenStore;
-use mooligan_core::{catalog, combos, db, prices, search};
+use mooligan_core::{catalog, combos, db, drops, prices, search};
 use rusqlite::Connection;
 
 /// Mooligan dev CLI.
@@ -43,8 +43,9 @@ enum Command {
         #[arg(long, requires = "file")]
         sets: Option<PathBuf>,
     },
-    /// Download Scryfall's set list (once a day) and import it without the
-    /// cards, e.g. to pick up newly announced sets.
+    /// Download Scryfall's set list and MTGJSON's list of Secret Lair drops
+    /// (once a day) and import them without the cards, e.g. to pick up newly
+    /// announced sets.
     Sets {
         /// Import this local `/sets` JSON instead of downloading.
         #[arg(long)]
@@ -136,11 +137,14 @@ fn run() -> Result<ExitCode> {
         }
         Command::Sets { file } => {
             let mut conn = open_catalog(&cli.db)?;
-            let file = match file {
-                Some(file) => file,
-                None => catalog::download_sets(data_dir(&cli.db))?,
-            };
-            import_sets(&mut conn, &file)?;
+            match file {
+                Some(file) => import_sets(&mut conn, &file)?,
+                None => {
+                    let dir = data_dir(&cli.db);
+                    import_sets(&mut conn, &catalog::download_sets(dir)?)?;
+                    update_drops(&mut conn, dir);
+                }
+            }
         }
         Command::Prices { file, ids } => {
             let mut conn = open_catalog(&cli.db)?;
@@ -317,6 +321,15 @@ fn import_sets(conn: &mut Connection, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Drops only sort Secret Lair cards on the Sets tab: failing to get them isn't
+/// worth failing for, and the ones from last time are kept.
+fn update_drops(conn: &mut Connection, dir: &Path) {
+    match drops::download(dir).and_then(|file| drops::import(conn, &file)) {
+        Ok(n) => println!("imported {n} Secret Lair drops"),
+        Err(e) => eprintln!("warning: updating the Secret Lair drops failed: {e}"),
+    }
+}
+
 fn import(
     conn: &mut Connection,
     db_path: &Path,
@@ -325,6 +338,7 @@ fn import(
     sets: Option<PathBuf>,
 ) -> Result<()> {
     let dir = data_dir(db_path);
+    let online = file.is_none();
     let (path, sets) = match file {
         Some(p) => (p, sets.or_else(|| catalog::newest_sets_file(dir))),
         None => {
@@ -354,6 +368,9 @@ fn import(
     match sets {
         Some(sets) => import_sets(conn, &sets)?,
         None => eprintln!("no set list found; the sets table is unchanged"),
+    }
+    if online {
+        update_drops(conn, dir);
     }
     Ok(())
 }

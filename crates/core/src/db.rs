@@ -25,6 +25,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(SCHEMA_V5),
     Migration::Sql(SCHEMA_V6),
     Migration::Sql(SCHEMA_V7),
+    Migration::Sql(SCHEMA_V8),
 ];
 
 /// Schema version of a fully migrated database.
@@ -265,6 +266,17 @@ CREATE TABLE card_tokens (
 /// Foil prices on Cardmarket. Unknown until the cards are imported again.
 const SCHEMA_V7: &str = r#"
 ALTER TABLE cards ADD COLUMN eur_foil REAL;
+"#;
+
+/// Which Secret Lair drop a printing is from, see [`crate::drops`]. Like the
+/// price history it's from MTGJSON and not touched by a card import, so an id
+/// may not be in `cards`.
+const SCHEMA_V8: &str = r#"
+CREATE TABLE card_drops (
+    card_id TEXT NOT NULL,  -- Scryfall printing id
+    name    TEXT NOT NULL,
+    PRIMARY KEY (name, card_id)
+) WITHOUT ROWID;
 "#;
 
 /// User data: decks and the collection. Lives in its own database file

@@ -19,7 +19,7 @@ use crate::catalog::Error;
 use crate::model::{Currency, Finish};
 
 mod changes;
-mod mtgjson;
+pub(crate) mod mtgjson;
 
 pub use changes::{Change, Changes, changes};
 

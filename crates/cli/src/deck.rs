@@ -108,6 +108,14 @@ pub enum DeckCommand {
         #[arg(long)]
         basics: bool,
     },
+    /// Change every card to its cheapest printing, foil or not.
+    Cheapest {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+        /// Whose prices.
+        #[arg(long, value_enum, default_value_t = MarketArg::Tcgplayer)]
+        market: MarketArg,
+    },
     /// Find Commander decks you own most of the cards of.
     ///
     /// Looks on Archidekt for popular decks with some of your cards, and
@@ -340,6 +348,16 @@ pub fn run(
             market,
             basics,
         } => missing(conn, &find_deck(conn, deck)?, (*market).into(), *basics)?,
+        DeckCommand::Cheapest { deck, market } => {
+            let deck = find_deck(conn, deck)?;
+            match decks::use_cheapest_printings(conn, &deck.id, (*market).into())? {
+                0 => println!(
+                    "every card of {} already is in its cheapest printing",
+                    deck.name
+                ),
+                n => println!("changed the printing of {n} copies in {}", deck.name),
+            }
+        }
         DeckCommand::Find {
             group,
             commander,

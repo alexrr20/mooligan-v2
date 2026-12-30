@@ -114,6 +114,7 @@ fn normal_card() {
             tix: Some(0.02),
         },
         legalities: format::ALL.iter().map(|&f| (f, Status::NotLegal)).collect(),
+        game_changer: false,
         images: ImageUris {
             small: Some("img/bolt/small".into()),
             normal: Some("img/bolt/normal".into()),
@@ -406,6 +407,7 @@ fn printings_order() {
             released_at: "2009-07-17".into(),
             prices: Prices::default(),
             image_normal: Some("img/m10/normal".into()),
+            game_changer: false,
         }
     );
     assert!(

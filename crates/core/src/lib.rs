@@ -17,6 +17,7 @@ pub mod db;
 pub mod deck_sites;
 pub mod decklist;
 pub mod decks;
+pub mod drops;
 pub mod env;
 pub mod friends;
 pub mod groups;

@@ -45,50 +45,34 @@ const IDS_PREFIX: &str = "mtgjson-cardIdentifiers-";
 const BUF_SIZE: usize = 1 << 20;
 
 pub(super) fn download(dest_dir: &Path) -> Result<Files, Error> {
-    let stamp = date::format_ymd(date::today()).replace('-', "");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .build()
-        .into();
     fs::create_dir_all(dest_dir)?;
-    let identifiers = fetch_daily(
-        &agent,
-        &format!("{BASE_URL}/{IDS_FILE}"),
-        dest_dir,
-        IDS_PREFIX,
-        &stamp,
-        ".csv.xz",
-    )?;
-    let prices = fetch_daily(
-        &agent,
-        &format!("{BASE_URL}/{PRICES_FILE}"),
-        dest_dir,
-        PRICES_PREFIX,
-        &stamp,
-        ".json.xz",
-    )?;
+    let identifiers = fetch_today(IDS_FILE, dest_dir, IDS_PREFIX, ".csv.xz")?;
+    let prices = fetch_today(PRICES_FILE, dest_dir, PRICES_PREFIX, ".json.xz")?;
     Ok(Files {
         prices,
         identifiers,
     })
 }
 
-/// Download `url` to `<prefix><stamp><ext>` unless it already exists, then
-/// remove older files with the same prefix.
-fn fetch_daily(
-    agent: &ureq::Agent,
-    url: &str,
+/// Download MTGJSON's `file` to `<prefix><today><ext>` unless it already
+/// exists, then remove older files with the same prefix.
+pub(crate) fn fetch_today(
+    file: &str,
     dir: &Path,
     prefix: &str,
-    stamp: &str,
     ext: &str,
 ) -> Result<PathBuf, Error> {
+    let stamp = date::format_ymd(date::today()).replace('-', "");
     let name = format!("{prefix}{stamp}{ext}");
     let dest = dir.join(&name);
     if !dest.is_file() {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .build()
+            .into();
         let tmp = dir.join(format!("{name}.part"));
-        if let Err(e) = crate::catalog::fetch_to(agent, url, &tmp) {
+        if let Err(e) = crate::catalog::fetch_to(&agent, &format!("{BASE_URL}/{file}"), &tmp) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
@@ -111,7 +95,7 @@ const XZ_MAGIC: &[u8] = &[0xfd, b'7', b'z', b'X', b'Z', 0x00];
 
 /// Open a file for reading, decompressing it if it is xz or gzip (detected
 /// by content, not name).
-pub(super) fn open(path: &Path) -> Result<Box<dyn BufRead>, Error> {
+pub(crate) fn open(path: &Path) -> Result<Box<dyn BufRead>, Error> {
     let mut file = BufReader::with_capacity(BUF_SIZE, File::open(path)?);
     let head = file.fill_buf()?;
     Ok(if head.starts_with(XZ_MAGIC) {

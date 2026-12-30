@@ -52,6 +52,8 @@ pub struct CardDetail {
     pub prices: Prices,
     /// One entry per format in [`format::ALL`], in that order.
     pub legalities: Vec<(&'static str, format::Status)>,
+    /// On Commander's list of cards that raise a deck's bracket.
+    pub game_changer: bool,
     /// Front-face images (from `card_images`).
     pub images: ImageUris,
     /// Empty for single-faced cards.
@@ -90,7 +92,7 @@ SELECT c.id, c.oracle_id, c.name, c.layout, c.mana_cost, c.cmc, c.type_line,
        c.set_code, c.set_name, c.collector_number, c.rarity, c.released_at,
        c.artist, c.digital, c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix,
        c.legal_formats, c.banned_formats, c.restricted_formats,
-       i.small, i.normal, i.large, i.art_crop
+       i.small, i.normal, i.large, i.art_crop, c.game_changer
 FROM cards c
 LEFT JOIN card_images i ON i.card_id = c.id
 WHERE c.id = ?1";
@@ -107,7 +109,7 @@ ORDER BY face_index";
 pub(crate) const SUMMARY_COLUMNS: &str = "\
 c.id, c.oracle_id, c.name, c.mana_cost, c.type_line, c.set_code, \
 c.collector_number, c.rarity, c.set_name, c.released_at, \
-c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix, i.normal";
+c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix, i.normal, c.game_changer";
 
 /// A row selecting [`SUMMARY_COLUMNS`] first.
 pub(crate) fn summary_row(r: &Row) -> rusqlite::Result<CardSummary> {
@@ -130,6 +132,7 @@ pub(crate) fn summary_row(r: &Row) -> rusqlite::Result<CardSummary> {
             tix: r.get(14)?,
         },
         image_normal: r.get(15)?,
+        game_changer: r.get(16)?,
     })
 }
 
@@ -221,6 +224,7 @@ fn card_row(r: &Row) -> rusqlite::Result<(CardDetail, String)> {
             large: r.get(32)?,
             art_crop: r.get(33)?,
         },
+        game_changer: r.get(34)?,
         faces: Vec::new(),
     };
     Ok((detail, r.get(14)?))

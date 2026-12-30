@@ -487,6 +487,43 @@ pub fn set_printing(
     Ok(())
 }
 
+/// Swap every card, on every board, for its cheapest printing and finish on a
+/// marketplace, of those that count for [`price::DeckPrice::cheapest`]. What
+/// already costs as little stays, and so do cards without a known price.
+/// Returns how many copies changed.
+pub fn use_cheapest_printings(
+    conn: &Connection,
+    deck_id: &str,
+    market: Marketplace,
+) -> Result<u32, Error> {
+    let tx = conn.unchecked_transaction()?;
+    live_deck(&tx, deck_id)?;
+    let mut changed = 0;
+    for card in deck_cards(&tx, deck_id)? {
+        let Some(offer) = price::cheapest_printing(&tx, &card.oracle_id, market)? else {
+            continue;
+        };
+        // Another printing stands in for one that left the catalog.
+        let in_catalog = (card.card.as_ref()).is_some_and(|c| c.id == card.card_id);
+        let current = card.unit_price(market).filter(|_| in_catalog);
+        if current.is_some_and(|price| price <= offer.price) {
+            continue;
+        }
+        let from = resolve_slot(&tx, &card.slot())?;
+        let to = Key {
+            card_id: offer.card_id,
+            finish: offer.finish.as_str().to_string(),
+            ..from.clone()
+        };
+        if from != to {
+            transfer(&tx, deck_id, &from, &to, card.quantity)?;
+            changed += card.quantity;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Create a deck from a text deck list ([`crate::decklist`]). The deck is
 /// named `name`, else the list's own name, else "Imported deck". Unreadable
 /// and unknown lines are skipped and reported. All or nothing: on an error
@@ -1064,15 +1101,15 @@ fn facts_row(r: &Row) -> rusqlite::Result<Option<CardFacts>> {
     }
     Ok(Some(CardFacts {
         summary: summary_row(r)?,
-        cmc: r.get(16)?,
-        colors: r.get(17)?,
-        color_identity: r.get(18)?,
-        finishes: Finish::list(&r.get::<_, String>(19)?),
+        cmc: r.get(17)?,
+        colors: r.get(18)?,
+        color_identity: r.get(19)?,
+        finishes: Finish::list(&r.get::<_, String>(20)?),
     }))
 }
 
 /// Number of columns [`facts_columns`] selects.
-const FACTS_LEN: usize = 20;
+const FACTS_LEN: usize = 21;
 
 /// Facts of an Oracle card's default printing, for slots whose printing
 /// has left the catalog. Rare, so one query per such slot is fine.
