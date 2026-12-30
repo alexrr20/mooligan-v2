@@ -27,6 +27,7 @@ pub mod mana;
 pub mod model;
 pub mod news;
 pub mod prices;
+pub mod refresh;
 pub mod search;
 pub mod sets;
 pub mod settings;

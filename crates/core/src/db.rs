@@ -858,8 +858,22 @@ fn setup(mut conn: Connection) -> rusqlite::Result<Connection> {
 }
 
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    migrate_to(conn, SCHEMA_VERSION)
+}
+
+/// A catalog as the version before this one made it.
+#[cfg(any(test, feature = "sync-testkit"))]
+pub fn create_outdated(path: &Path) -> rusqlite::Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    crate::search::functions::register(&conn)?;
+    migrate_to(&mut conn, SCHEMA_VERSION - 1)?;
+    Ok(conn)
+}
+
+fn migrate_to(conn: &mut Connection, version: usize) -> rusqlite::Result<()> {
     let current: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (i, step) in MIGRATIONS.iter().enumerate().skip(current) {
+    let steps = MIGRATIONS.iter().enumerate().take(version);
+    for (i, step) in steps.skip(current) {
         let tx = conn.transaction()?;
         match step {
             Migration::Sql(sql) => tx.execute_batch(sql)?,

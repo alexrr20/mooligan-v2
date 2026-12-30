@@ -17,7 +17,7 @@ use crate::catalog::Catalog;
 use crate::image_cache::LruImageCache;
 use crate::sets_view::{SetSymbols, countdown, message, type_label};
 use crate::ui;
-use crate::user_data::run;
+use crate::user_data::{Revision, run};
 
 const SYMBOL: f32 = 28.;
 
@@ -35,12 +35,13 @@ enum State {
 }
 
 pub struct SetPage {
+    catalog: Catalog,
     set: CardSet,
     state: State,
     grid: Entity<CardGrid>,
     symbols: SetSymbols,
     focus: FocusHandle,
-    _load: Task<()>,
+    load: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,33 +61,40 @@ impl SetPage {
                 GridEvent::Open(card) => cx.emit(SetPageEvent::OpenCard(card.id.clone())),
             }),
             symbols.observe(cx),
+            Revision::on_catalog(cx, Self::reload),
         ];
-        let shown = set.clone();
-        let load = run(
+        let mut this = Self {
+            catalog,
+            set,
+            state: State::Loading,
+            grid,
+            symbols,
+            focus: cx.focus_handle(),
+            load: None,
+            _subscriptions: subscriptions,
+        };
+        this.reload(cx);
+        this
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let (catalog, shown) = (self.catalog.clone(), self.set.clone());
+        self.load = Some(run(
             cx,
             move || catalog.set_cards(&shown),
-            |this: &mut Self, result, cx| {
+            |this, result, cx| {
                 this.state = match result {
                     Ok(cards) => {
                         let count = cards.len();
                         this.grid
-                            .update(cx, |grid, cx| grid.set_cards(Arc::from(cards), cx));
+                            .update(cx, |grid, cx| grid.update_cards(Arc::from(cards), cx));
                         State::Loaded(count)
                     }
                     Err(e) => State::Failed(e.into()),
                 };
                 cx.notify();
             },
-        );
-        Self {
-            set,
-            state: State::Loading,
-            grid,
-            symbols,
-            focus: cx.focus_handle(),
-            _load: load,
-            _subscriptions: subscriptions,
-        }
+        ));
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,7 +181,7 @@ impl Render for SetPage {
             State::Failed(e) => message(format!("Couldn't load the cards: {e}"), cx),
             // The set list can be newer than the cards (`scrollrack sets`).
             State::Loaded(0) => message(
-                "The catalog has no cards from this set yet. Get the latest with `scrollrack import`.",
+                "The catalog has no cards from this set yet. Update the card data in Settings to get the latest.",
                 cx,
             ),
             State::Loaded(_) => div()

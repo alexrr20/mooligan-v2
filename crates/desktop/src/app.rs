@@ -4,8 +4,12 @@
 //! which opens the profile. The current tab sits below the bar. An open
 //! card covers both. Signing in replaces the whole window until dismissed.
 
+use std::path::Path;
+
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
@@ -17,10 +21,12 @@ use gpui_kit::{
 };
 use scrollrack_core::decks::Slot;
 use scrollrack_core::news::Feed;
+use scrollrack_core::refresh::{Part, Stage};
 use scrollrack_core::sets::CardSet;
 
 use crate::account_dialog;
 use crate::buildable_view::{BuildableEvent, BuildableView, DeckSource};
+use crate::card_data::CardData;
 use crate::card_detail::{self, CardDetailView, DeckSlot, DetailEvent, Steps};
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
@@ -233,7 +239,19 @@ pub struct ScrollRackApp {
 
 enum Content {
     Ready(Box<Ready>),
-    NoCatalog(OpenError),
+    NoCatalog(Box<Waiting>),
+}
+
+/// Opens the user's data, which takes the catalog.
+pub type OpenUser = Box<dyn FnOnce() -> Result<(UserData, sync::Config), String>>;
+
+/// Why there's no catalog, and what it takes to go on once there is.
+struct Waiting {
+    error: OpenError,
+    /// `None` once taken.
+    user: Option<OpenUser>,
+    news: Feed,
+    startup: Startup,
 }
 
 /// The pages of the Decks tab, besides that of a deck.
@@ -356,14 +374,18 @@ impl Ready {
 impl ScrollRackApp {
     pub fn new(
         catalog: Result<Catalog, OpenError>,
-        user: Option<Result<(UserData, sync::Config), String>>,
+        user: OpenUser,
         news: Feed,
-        startup: Startup,
+        mut startup: Startup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let catalog = match catalog {
+            Ok(catalog) => Ok((catalog, user())),
+            Err(error) => Err((error, user)),
+        };
         // Before the views, which go by them.
-        if let Some(Ok((user, _))) = &user {
+        if let Ok((_, Ok((user, _)))) = &catalog {
             Preferences::load(user).apply(window, cx);
         }
         // Follow the system's light/dark appearance, now and when it changes.
@@ -381,7 +403,7 @@ impl ScrollRackApp {
         }));
 
         let content = match catalog {
-            Ok(catalog) => {
+            Ok((catalog, user)) => {
                 let decoded = cx.new(|cx| LruImageCache::new(DECODED_IMAGES, cx));
                 let search = cx.new(|cx| SearchView::new(catalog.clone(), window, cx));
                 let filters =
@@ -397,6 +419,13 @@ impl ScrollRackApp {
                                 .update(cx, |grid, cx| grid.set_cards(cards.clone(), cx));
                         }
                     }
+                    SearchEvent::Updated(cards) => {
+                        if let Some(ready) = this.ready() {
+                            ready
+                                .grid
+                                .update(cx, |grid, cx| grid.update_cards(cards.clone(), cx));
+                        }
+                    }
                 }));
                 subscriptions.push(cx.observe(&grid, |this, _, cx| this.list_changed(cx)));
                 subscriptions.push(
@@ -404,8 +433,8 @@ impl ScrollRackApp {
                         GridEvent::Open(card) => this.open_card(&card.id, None, window, cx),
                     }),
                 );
-                let user = match user {
-                    Some(Ok((user, account))) => Ok(Self::user_views(
+                let user = user.map(|(user, account)| {
+                    Self::user_views(
                         user,
                         catalog.clone(),
                         account,
@@ -413,10 +442,8 @@ impl ScrollRackApp {
                         &mut subscriptions,
                         window,
                         cx,
-                    )),
-                    Some(Err(e)) => Err(e),
-                    None => Err("no user database".to_string()),
-                };
+                    )
+                });
                 let own = user.as_ref().ok().map(|views| views.user.clone());
                 let sets = cx.new(|cx| SetsView::new(catalog.clone(), own, window, cx));
                 subscriptions.push(
@@ -456,7 +483,17 @@ impl ScrollRackApp {
                     open_card: None,
                 }))
             }
-            Err(e) => Content::NoCatalog(e),
+            Err((error, user)) => {
+                if let Some(data) = CardData::global(cx) {
+                    subscriptions.push(cx.observe_in(&data, window, Self::card_data_changed));
+                }
+                Content::NoCatalog(Box::new(Waiting {
+                    error,
+                    user: Some(user),
+                    news,
+                    startup: std::mem::take(&mut startup),
+                }))
+            }
         };
 
         let mut this = Self {
@@ -682,6 +719,24 @@ impl ScrollRackApp {
         })
         .detach();
         self.sign_in = Some(page);
+        cx.notify();
+    }
+
+    /// Open for real if that's the catalog the app was waiting for.
+    fn card_data_changed(
+        &mut self,
+        data: Entity<CardData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Content::NoCatalog(waiting) = &mut self.content
+            && let Some(catalog) = data.read(cx).catalog().cloned()
+            && let Some(user) = waiting.user.take()
+        {
+            let news = waiting.news.clone();
+            let startup = std::mem::take(&mut waiting.startup);
+            *self = Self::new(Ok(catalog), user, news, startup, window, cx);
+        }
         cx.notify();
     }
 
@@ -1158,7 +1213,9 @@ impl Render for ScrollRackApp {
         }
         let ready = match &self.content {
             Content::Ready(ready) => ready,
-            Content::NoCatalog(error) => return no_catalog(error, cx).into_any_element(),
+            Content::NoCatalog(waiting) => {
+                return no_catalog(&waiting.error, cx).into_any_element();
+            }
         };
         let tab = ready.tab;
         let switcher = self.render_tab_switcher(tab, window, cx);
@@ -1349,60 +1406,145 @@ fn no_user_data(error: &str, cx: &Context<ScrollRackApp>) -> impl IntoElement {
         ))
 }
 
-fn no_catalog(error: &OpenError, cx: &Context<ScrollRackApp>) -> impl IntoElement {
+/// The start screen while there's no catalog, with the button to get one.
+fn no_catalog(error: &OpenError, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let (title, detail) = match error {
-        OpenError::Missing(path) => (
-            "No card catalog yet".to_string(),
-            format!("Scroll Rack looked for it at {}.", path.display()),
+    let shown = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        path.display().to_string()
+    };
+    let other = "To use another catalog, open Scroll Rack with --db <path> or SCROLLRACK_DB.";
+    let (title, detail, action, hint) = match error {
+        OpenError::Missing(path) | OpenError::Empty(path) => (
+            "Get the cards to start",
+            "Scroll Rack keeps every card on this computer, so searching is quick and works \
+             offline."
+                .to_string(),
+            Some("Download card data"),
+            format!("They'll be kept in {}. {other}", shown(path)),
         ),
-        OpenError::Empty(path) => (
-            "The card catalog is empty".to_string(),
-            format!("{} has no cards.", path.display()),
+        OpenError::Outdated(path) => (
+            "The card data needs an update",
+            "This version of Scroll Rack keeps more about the cards. Your decks and collection \
+             stay as they are."
+                .to_string(),
+            Some("Update card data"),
+            format!("It's kept in {}. {other}", shown(path)),
         ),
         OpenError::Failed(path, e) => (
-            "Couldn't open the card catalog".to_string(),
-            format!("{}: {e}", path.display()),
+            "Couldn't open the card catalog",
+            format!("{}: {e}", shown(path)),
+            None,
+            other.to_string(),
         ),
     };
+    let data = CardData::global(cx);
     let message = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
         .gap_3()
+        .px_4()
         .child(
-            div()
+            Label::new(title)
                 .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+                .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
-            div()
-                .max_w(px(640.))
-                .px_4()
-                .text_center()
-                .text_color(theme.muted_foreground)
-                .child(detail),
+            div().max_w(px(560.)).child(
+                Label::new(detail)
+                    .text_center()
+                    .text_color(theme.muted_foreground),
+            ),
         )
-        .child("Download and import Scryfall's card data with:")
+        .when_some(action.zip(data), |this, (action, data)| {
+            this.child(download_card_data(action, data, cx))
+        })
         .child(
-            div()
-                .px_3()
-                .py_2()
-                .rounded(theme.radius)
-                .bg(theme.muted)
-                .font_family(theme.mono_font_family.clone())
-                .text_sm()
-                .child("cargo run --release -p scrollrack-cli -- import"),
-        )
-        .child(div().text_sm().text_color(theme.muted_foreground).child(
-            "Then restart Scroll Rack, or point it at a catalog with --db <path> or SCROLLRACK_DB.",
-        ));
+            div().max_w(px(560.)).child(
+                Label::new(hint)
+                    .text_xs()
+                    .text_center()
+                    .text_color(theme.muted_foreground),
+            ),
+        );
     v_flex()
         .size_full()
         .bg(theme.background)
         .child(title_bar(None, None, Vec::new(), cx))
         .child(message)
+}
+
+/// The button that gets the card data, or how far that is.
+fn download_card_data(action: &'static str, data: Entity<CardData>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let now = data.read(cx);
+    let error = now.note(Part::Cards).cloned();
+    // As high with the button as with the progress, so nothing jumps.
+    let area = v_flex()
+        .w(px(320.))
+        .h(px(72.))
+        .items_center()
+        .justify_center()
+        .gap_2();
+    let area = match now.stage() {
+        Some(stage) => {
+            let (text, percent) = match stage {
+                Stage::Downloading(bytes) => match bytes.total.filter(|total| *total > 0) {
+                    Some(total) => (
+                        format!(
+                            "Downloading… {:.0} of {}",
+                            bytes.done as f64 / 1e6,
+                            ui::bytes(total)
+                        ),
+                        Some(bytes.done as f32 / total as f32 * 100.),
+                    ),
+                    None => ("Downloading…".to_string(), None),
+                },
+                Stage::Importing => ("Adding the cards…".to_string(), None),
+            };
+            area.child(
+                Progress::new("download-progress")
+                    .value(percent.unwrap_or(0.))
+                    .loading(percent.is_none())
+                    .accessibility_label("Card data"),
+            )
+            .child(
+                Label::new(text)
+                    .text_sm()
+                    .text_color(theme.muted_foreground),
+            )
+        }
+        None => area
+            .child(
+                Button::new("download-cards")
+                    .primary()
+                    .label(match error {
+                        Some(_) => "Try again",
+                        None => action,
+                    })
+                    .on_click(move |_, _, cx| {
+                        data.update(cx, |data, cx| data.update_now(Part::Cards, cx))
+                    }),
+            )
+            .child(
+                Label::new("60 MB to download, about 400 MB on disk.")
+                    .text_sm()
+                    .text_color(theme.muted_foreground),
+            ),
+    };
+    v_flex()
+        .items_center()
+        .gap_2()
+        .child(area)
+        .children(error.map(|error| {
+            div().max_w(px(560.)).child(
+                Label::new(error)
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.danger),
+            )
+        }))
 }
 
 #[cfg(test)]

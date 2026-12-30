@@ -151,6 +151,7 @@ impl CollectionView {
                 this.decoded.update(cx, |decoded, _| decoded.reserve(0));
             }),
             preferences::on_marketplace(cx, |this: &mut Self, cx| this.reload(cx)),
+            Revision::on_catalog(cx, |this: &mut Self, cx| this.reload(cx)),
         ];
         let revision = match &source {
             Source::Own => {

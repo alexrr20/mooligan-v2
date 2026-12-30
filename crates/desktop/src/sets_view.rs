@@ -24,7 +24,7 @@ use crate::catalog::Catalog;
 use crate::decks_view::art_key;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore};
 use crate::ui;
-use crate::user_data::{UserData, run, run_in};
+use crate::user_data::{Revision, UserData, run, run_in};
 
 /// Section headings are rows too, so every row has this height.
 const ROW_HEIGHT: f32 = 40.;
@@ -96,6 +96,12 @@ impl SetsView {
                 }
             }),
             symbols.observe(cx),
+            Revision::on_catalog(cx, |this: &mut Self, cx| {
+                // Unless it hasn't been shown yet.
+                if this.load.is_some() {
+                    this.reload(cx);
+                }
+            }),
         ];
         Self {
             catalog,
@@ -117,6 +123,10 @@ impl SetsView {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter
             .update(cx, |filter, cx| filter.focus(window, cx));
+        self.reload(cx);
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
         let catalog = self.catalog.clone();
         self.load = Some(run(
             cx,
@@ -326,7 +336,7 @@ impl Render for SetsView {
             State::Loading => message("Loading sets…", cx),
             State::Failed(e) => message(format!("Couldn't load the sets: {e}"), cx),
             State::Loaded(sets) if sets.is_empty() => message(
-                "The catalog has no set list yet. Download it with `scrollrack sets`.",
+                "The catalog has no set list yet. Update the card data in Settings to get it.",
                 cx,
             ),
             State::Loaded(sets) if self.rows.is_empty() => {

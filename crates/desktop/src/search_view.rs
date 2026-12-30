@@ -19,12 +19,15 @@ use scrollrack_core::model::CardSummary;
 
 use crate::catalog::{Catalog, RESULT_LIMIT, SearchError, SearchResults};
 use crate::query_box;
+use crate::user_data::Revision;
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
 pub enum SearchEvent {
     /// New results for the current query (empty for a blank query).
     Results(Arc<[CardSummary]>),
+    /// Results of the same query as before, from a newer catalog.
+    Updated(Arc<[CardSummary]>),
 }
 
 enum Status {
@@ -59,7 +62,10 @@ impl EventEmitter<SearchEvent> for SearchView {}
 impl SearchView {
     pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = query_box::state("Search by card name or Scryfall syntax", window, cx);
-        let subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
+        let subscriptions = vec![
+            cx.subscribe_in(&input, window, Self::on_input_event),
+            Revision::on_catalog(cx, Self::catalog_changed),
+        ];
         input.update(cx, |input, cx| input.focus(window, cx));
         Self {
             catalog,
@@ -132,23 +138,45 @@ impl SearchView {
             return;
         }
 
+        self.searching = true;
+        self.start(query, SearchEvent::Results, cx);
+        cx.notify();
+    }
+
+    /// Search again, without a sign of it.
+    fn catalog_changed(&mut self, cx: &mut Context<Self>) {
+        match self.status {
+            _ if self.searching => self.run_search(cx),
+            Status::Done { .. } | Status::Failed(_) => {
+                let query = self.input.read(cx).value();
+                self.start(query, SearchEvent::Updated, cx);
+            }
+            Status::Idle | Status::ParseError { .. } => {}
+        }
+    }
+
+    fn start(
+        &mut self,
+        query: SharedString,
+        event: fn(Arc<[CardSummary]>) -> SearchEvent,
+        cx: &mut Context<Self>,
+    ) {
         let catalog = self.catalog.clone();
         let task_query = query.to_string();
         let work = cx.background_spawn(async move { catalog.search(&task_query) });
-        self.searching = true;
         // Replacing the previous task cancels it, so an older, slower query can
         // never overwrite the results of a newer one.
         self.search = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.apply(query, result, cx));
+            let _ = this.update(cx, |this, cx| this.apply(query, result, event, cx));
         }));
-        cx.notify();
     }
 
     fn apply(
         &mut self,
         query: SharedString,
         result: Result<SearchResults, SearchError>,
+        event: fn(Arc<[CardSummary]>) -> SearchEvent,
         cx: &mut Context<Self>,
     ) {
         self.searching = false;
@@ -159,7 +187,7 @@ impl SearchView {
                     truncated: results.truncated,
                     elapsed: results.elapsed,
                 };
-                cx.emit(SearchEvent::Results(results.cards));
+                cx.emit(event(results.cards));
             }
             // Keep the previous results on screen while the query is being
             // typed and temporarily invalid.

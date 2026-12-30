@@ -13,17 +13,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, TestSupportExt as _, Window, div, px,
+    Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 use scrollrack_core::catalog::Info;
 use scrollrack_core::model::{Currency, Marketplace};
+use scrollrack_core::refresh::Part;
 
 use crate::app::Tab;
+use crate::card_data::CardData;
 use crate::catalog::Catalog;
 use crate::image_cache::ImageStore;
 use crate::preferences::{Accent, Appearance, MOTIONS, Preferences};
 use crate::ui;
-use crate::user_data::{UserData, run, run_in};
+use crate::user_data::{Revision, UserData, run, run_in};
 
 const MAX_WIDTH: f32 = 720.;
 /// Size of the accent colors.
@@ -39,11 +41,20 @@ pub struct SettingsView {
     image_bytes: Option<u64>,
     clearing: bool,
     load: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
     /// Loads nothing until it's shown, see [`Self::show`].
     pub fn new(user: UserData, catalog: Catalog, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = vec![Revision::on_catalog(cx, |this: &mut Self, cx| {
+            if this.load.is_some() {
+                this.show(cx);
+            }
+        })];
+        if let Some(data) = CardData::global(cx) {
+            subscriptions.push(cx.observe(&data, |_, _, cx| cx.notify()));
+        }
         Self {
             user,
             catalog,
@@ -52,6 +63,7 @@ impl SettingsView {
             image_bytes: None,
             clearing: false,
             load: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -268,24 +280,68 @@ impl SettingsView {
         };
         let mut text = format!("Prices and totals are {}'s, in {currency}.", market.name());
         if market == Marketplace::Cardmarket && self.info.as_ref().is_some_and(|i| !i.eur_foils) {
-            text.push_str(" Foil prices need fresh card data: run `scrollrack import`.");
+            text.push_str(" Foil prices need fresh card data: update it below.");
         }
         text
     }
 
     fn card_data_text(&self) -> String {
-        let Some(info) = &self.info else {
-            return String::new();
+        match self.info.as_ref().map(|info| info.imported_day) {
+            Some(Some(day)) => format!(
+                "Cards, sets and current prices, imported {}.",
+                ui::date(day)
+            ),
+            Some(None) => "Cards, sets and current prices.".to_string(),
+            None => String::new(),
+        }
+    }
+
+    fn price_history_text(&self) -> String {
+        match self.info.as_ref().map(|info| info.prices_day) {
+            Some(Some(day)) => format!(
+                "Up to {}. Updating it gets the current prices too.",
+                ui::date(day)
+            ),
+            Some(None) => "None yet. Updating it gets the current prices too.".to_string(),
+            None => String::new(),
+        }
+    }
+
+    /// The row about a part of the card data, with the button to update it where
+    /// that can be.
+    fn render_card_data(&self, part: Part, cx: &mut Context<Self>) -> AnyElement {
+        let (title, mut text, id, label) = match part {
+            Part::Cards => (
+                "Card data",
+                self.card_data_text(),
+                "settings-update-cards",
+                "Update cards",
+            ),
+            Part::Prices => (
+                "Price history",
+                self.price_history_text(),
+                "settings-update-prices",
+                "Update prices",
+            ),
         };
-        let cards = match info.imported_day {
-            Some(day) => format!("Cards imported {}", ui::date(day)),
-            None => "Cards imported".to_string(),
+        let Some(data) = CardData::global(cx) else {
+            return row(title, text, None, cx);
         };
-        let prices = match info.prices_day {
-            Some(day) => format!("price history up to {}", ui::date(day)),
-            None => "no price history".to_string(),
-        };
-        format!("{cards}, {prices}.")
+        let now = data.read(cx);
+        if let Some(note) = now.note(part) {
+            text = format!("{text} {note}");
+        }
+        let busy = now.stage().is_some();
+        let progress = now.progress(part);
+        let button = Button::new(id)
+            .outline()
+            .xsmall()
+            .h(ui::CONTROL_HEIGHT)
+            .px(px(10.))
+            .label(progress.unwrap_or(label))
+            .disabled(busy)
+            .on_click(move |_, _, cx| data.update(cx, |data, cx| data.update_now(part, cx)));
+        row(title, text, Some(button.into_any_element()), cx)
     }
 }
 
@@ -376,6 +432,13 @@ impl Render for SettingsView {
                 this.change(|p| p.news = *on, window, cx);
             }))
             .into_any_element();
+        let updates = Switch::new("settings-card-updates")
+            .checked(now.card_updates)
+            .accessibility_label("Update card data automatically")
+            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                this.change(|p| p.card_updates = *on, window, cx);
+            }))
+            .into_any_element();
         let groups = [
             group(
                 "Appearance",
@@ -444,7 +507,15 @@ impl Render for SettingsView {
                         Some(self.render_images(cx)),
                         cx,
                     ),
-                    row("Card data", self.card_data_text(), None, cx),
+                    self.render_card_data(Part::Cards, cx),
+                    self.render_card_data(Part::Prices, cx),
+                    row(
+                        "Update card data automatically",
+                        "New cards and prices every day and the price history every week, \
+                         about 60 MB each.",
+                        Some(updates),
+                        cx,
+                    ),
                 ],
                 cx,
             ),

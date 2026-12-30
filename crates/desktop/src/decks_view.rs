@@ -84,6 +84,7 @@ impl DecksView {
             }
         })
         .detach();
+        Revision::on_catalog(cx, |this: &mut Self, cx| this.reload(cx)).detach();
         let mut this = Self {
             user,
             friends,

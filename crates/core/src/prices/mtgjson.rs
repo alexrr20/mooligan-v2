@@ -69,10 +69,12 @@ pub(crate) fn fetch_today(
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(crate::catalog::FILE_TIMEOUT))
             .build()
             .into();
         let tmp = dir.join(format!("{name}.part"));
-        if let Err(e) = crate::catalog::fetch_to(&agent, &format!("{BASE_URL}/{file}"), &tmp) {
+        let url = format!("{BASE_URL}/{file}");
+        if let Err(e) = crate::catalog::fetch_to(&agent, &url, &tmp, &mut |_| {}) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }

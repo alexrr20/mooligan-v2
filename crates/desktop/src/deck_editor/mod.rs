@@ -258,6 +258,11 @@ impl DeckEditor {
                 }
             }),
             preferences::on_marketplace(cx, |this: &mut Self, cx| this.reload(cx)),
+            Revision::on_catalog(cx, |this: &mut Self, cx| {
+                if matches!(this.results, Results::Cards(..)) {
+                    this.run_search(cx);
+                }
+            }),
             cx.on_release(|this, cx| {
                 this.decoded.update(cx, |decoded, _| decoded.reserve(0));
                 this.keep_draft(cx);

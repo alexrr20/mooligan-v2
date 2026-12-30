@@ -128,7 +128,8 @@ pub struct BuildableView {
     progress: Option<Progress>,
     /// How the last one ended.
     ended: Option<SharedString>,
-    revision: u64,
+    /// Of the collection and the catalog.
+    revision: (u64, u64),
     width: Pixels,
     images: Entity<ImageStore>,
     decoded: Entity<LruImageCache>,
@@ -154,14 +155,16 @@ impl BuildableView {
             &Revision::global(cx),
             window,
             |this, revision, window, cx| {
-                let collection = revision.read(cx).collection;
-                if collection != this.revision {
-                    this.revision = collection;
+                let revision = revision.read(cx);
+                let revision = (revision.collection, revision.catalog);
+                if revision != this.revision {
+                    this.revision = revision;
                     this.reload(window, cx);
                 }
             },
         )
         .detach();
+        let revision = Revision::current(cx);
         let leaders = cx.new(|cx| {
             let any = Some(IndexPath::default());
             SelectState::new(leaders(&[]), any, window, cx).searchable(true)
@@ -184,7 +187,7 @@ impl BuildableView {
             at_least: 0,
             progress: None,
             ended: None,
-            revision: Revision::current(cx).collection,
+            revision: (revision.collection, revision.catalog),
             width: px(0.),
             images,
             decoded,

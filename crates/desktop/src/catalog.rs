@@ -19,6 +19,7 @@ use scrollrack_core::catalog::{self, Info};
 use scrollrack_core::db;
 use scrollrack_core::model::CardSummary;
 use scrollrack_core::prices::{self, PriceSeries};
+use scrollrack_core::refresh;
 use scrollrack_core::search::{self, SearchOptions};
 use scrollrack_core::sets::{self, CardSet, Featured};
 
@@ -35,6 +36,8 @@ pub struct Catalog {
 pub enum OpenError {
     Missing(PathBuf),
     Empty(PathBuf),
+    /// From an older version of the app.
+    Outdated(PathBuf),
     Failed(PathBuf, String),
 }
 
@@ -61,7 +64,7 @@ pub struct CardPage {
     /// The sets of all the printings that the set list has, by code.
     pub sets: HashMap<String, CardSet>,
     pub printings: Vec<CardSummary>,
-    /// The printing's price history; empty until `scrollrack prices` has run.
+    /// The printing's price history; empty until there is one.
     pub prices: Vec<PriceSeries>,
 }
 
@@ -74,9 +77,14 @@ impl Catalog {
         }
         let failed = |e: rusqlite::Error| OpenError::Failed(path.to_path_buf(), e.to_string());
         let conn = db::open_read_only(path).map_err(|e| match e {
+            // Not more than a file yet.
+            db::OpenError::SchemaVersion { found: 0, .. } => OpenError::Empty(path.to_path_buf()),
+            db::OpenError::SchemaVersion { found, expected } if found < expected => {
+                OpenError::Outdated(path.to_path_buf())
+            }
             db::OpenError::SchemaVersion { .. } => OpenError::Failed(
                 path.to_path_buf(),
-                format!("{e}; running `scrollrack import` upgrades it"),
+                "it's from a newer version of Scroll Rack".to_string(),
             ),
             db::OpenError::Db(e) => failed(e),
         })?;
@@ -160,6 +168,12 @@ impl Catalog {
     pub fn info(&self) -> Result<Info, String> {
         let conn = self.lock();
         guard(|| catalog::info(&conn)).map_err(|e| e.to_string())
+    }
+
+    /// How keeping it up to date went.
+    pub fn refresh_state(&self) -> Result<refresh::State, String> {
+        let conn = self.lock();
+        guard(|| refresh::State::read(&conn)).map_err(|e| e.to_string())
     }
 
     /// Every set and Secret Lair drop, see [`sets::with_drops`].

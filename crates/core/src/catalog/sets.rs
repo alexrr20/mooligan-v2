@@ -46,6 +46,7 @@ pub(super) fn download_sets(dest_dir: &Path) -> Result<PathBuf, Error> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_recv_body(Some(Duration::from_secs(60)))
         .build()
         .into();
     let body = agent
