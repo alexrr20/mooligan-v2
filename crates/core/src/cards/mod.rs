@@ -7,7 +7,7 @@ mod tests;
 use rusqlite::{Connection, OptionalExtension, Row};
 
 pub use crate::model::Prices;
-use crate::model::{CardSummary, format};
+use crate::model::{CardSummary, Finish, format};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -49,6 +49,8 @@ pub struct CardDetail {
     pub released_at: String,
     pub artist: Option<String>,
     pub digital: bool,
+    /// The finishes it's made in. Empty if that isn't known.
+    pub finishes: Vec<Finish>,
     pub prices: Prices,
     /// One entry per format in [`format::ALL`], in that order.
     pub legalities: Vec<(&'static str, format::Status)>,
@@ -92,7 +94,7 @@ SELECT c.id, c.oracle_id, c.name, c.layout, c.mana_cost, c.cmc, c.type_line,
        c.set_code, c.set_name, c.collector_number, c.rarity, c.released_at,
        c.artist, c.digital, c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix,
        c.legal_formats, c.banned_formats, c.restricted_formats,
-       i.small, i.normal, i.large, i.art_crop, c.game_changer
+       i.small, i.normal, i.large, i.art_crop, c.game_changer, c.finishes
 FROM cards c
 LEFT JOIN card_images i ON i.card_id = c.id
 WHERE c.id = ?1";
@@ -210,6 +212,7 @@ fn card_row(r: &Row) -> rusqlite::Result<(CardDetail, String)> {
         released_at: r.get(19)?,
         artist: r.get(20)?,
         digital: r.get(21)?,
+        finishes: Finish::list(&r.get::<_, String>(35)?),
         prices: Prices {
             usd: r.get(22)?,
             usd_foil: r.get(23)?,

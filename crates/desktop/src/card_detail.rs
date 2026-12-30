@@ -2748,9 +2748,10 @@ fn pile_order(pile: &Slot) -> (Option<usize>, Option<usize>, Option<String>) {
     )
 }
 
-/// Whether there are prices of etched copies, apart from other foils.
+/// Whether the printing comes etched, or there are at least prices of that.
 fn has_etched(page: &CardPage) -> bool {
-    page.prices.iter().any(|s| s.finish == Finish::Etched)
+    page.card.finishes.contains(&Finish::Etched)
+        || page.prices.iter().any(|s| s.finish == Finish::Etched)
 }
 
 fn faces_with_images(card: &CardDetail) -> Vec<&CardFace> {

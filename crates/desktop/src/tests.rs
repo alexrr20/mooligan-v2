@@ -4785,6 +4785,55 @@ fn a_printing_added_to_the_collection_is_listed(cx: &mut TestAppContext) {
     assert_eq!(ui.card(), Some(card_id(0)));
 }
 
+#[gpui_kit::test]
+fn the_last_card_of_a_list_is_removed(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| add_cards(conn, 1)),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    ui.click(&format!("collection-entry-{}", ui.row(None, 0)));
+    ui.sees("1 of 1");
+    ui.click("owned-remove");
+    assert_eq!(ui.copies(), 0);
+    ui.sees_no("1 of ");
+    assert_eq!(ui.steps(), [None, None]);
+    // And back.
+    ui.click("owned-add");
+    ui.sees("1 of 1");
+}
+
+/// Card A comes in every finish. There's no price history.
+fn every_finish(conn: &Connection) {
+    conn.execute(
+        "UPDATE cards SET finishes = ?2 WHERE id = ?1",
+        [&card_id(0), r#"["nonfoil","foil","etched"]"#],
+    )
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn etched_copies_count_without_prices(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(every_finish),
+            // The user's data has a catalog of its own here.
+            data: Some(every_finish),
+            ..Setup::default()
+        },
+    );
+    ui.open_card(&card_id(0));
+    ui.click_id(("card-finish", 2usize));
+    ui.click("owned-add");
+    ui.sees("This printing: 1 etched foil");
+    ui.click("owned-remove");
+    ui.sees("None of this printing");
+}
+
 /// Card A costs more etched, and is made of two halves.
 fn etched_halves(conn: &Connection) {
     conn.execute(

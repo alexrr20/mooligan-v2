@@ -1064,7 +1064,9 @@ impl MooliganApp {
             .filter(|i| listed[*i] == card)
             .min_by_key(|i| i.abs_diff(last));
         open.at = at.or(open.at);
-        let steps = open.at.map(|at| {
+        // It may have been the last one there.
+        let at = open.at.filter(|_| !listed.is_empty());
+        let steps = at.map(|at| {
             let (previous, next) = neighbors(&listed, &card, Some(at));
             let id = |ix: usize| listed[ix].0.clone();
             Steps {
