@@ -3,8 +3,8 @@
 //! change out rather than block everything behind it.
 
 use crate::{
-    BOARDS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES, GROUP_KINDS,
-    GroupCardChange, GroupChange, MAX_BANNER_POSITION, MAX_BATCH_CHANGES, MAX_COMMENT,
+    BOARDS, BRACKETS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES,
+    GROUP_KINDS, GroupCardChange, GroupChange, MAX_BANNER_POSITION, MAX_BATCH_CHANGES, MAX_COMMENT,
     MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
 };
 use std::collections::HashSet;
@@ -85,6 +85,7 @@ impl DeckChange {
                 .banner_position
                 .flatten()
                 .is_none_or(|p| (0..=MAX_BANNER_POSITION).contains(&p))
+            && self.bracket.flatten().is_none_or(|b| BRACKETS.contains(&b))
     }
 }
 
@@ -254,6 +255,28 @@ mod tests {
         };
         assert!(batch(vec![entry()]).check().is_ok());
         assert!(batch(vec![entry(), entry()]).check().is_err());
+    }
+
+    #[test]
+    fn there_are_five_brackets() {
+        let deck = |bracket| DeckChange {
+            id: ID.into(),
+            name: None,
+            format: None,
+            description: None,
+            banner_card_id: None,
+            banner_position: None,
+            bracket,
+            public: None,
+            deleted: false,
+            created_at: 0,
+        };
+        for good in [None, Some(None), Some(Some(1)), Some(Some(5))] {
+            assert!(deck(good).is_valid(), "{good:?}");
+        }
+        for bad in [-1, 0, 6] {
+            assert!(!deck(Some(Some(bad))).is_valid(), "{bad}");
+        }
     }
 
     #[test]

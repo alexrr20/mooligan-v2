@@ -24,7 +24,7 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
     .await?;
 
     let decks: Vec<Deck> = sqlx::query_as(
-        "SELECT id, name, format, description, banner_card_id, banner_position, public,
+        "SELECT id, name, format, description, banner_card_id, banner_position, bracket, public,
                 deleted, created_at, updated_at
          FROM decks WHERE user_id = $1 AND NOT deleted ORDER BY created_at, id",
     )

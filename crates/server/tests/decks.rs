@@ -146,6 +146,7 @@ fn a_deck_is_private_until_made_public() {
         decks: vec![DeckChange {
             description: Some("Win.".into()),
             format: Some(Some("modern".into())),
+            bracket: Some(Some(1)),
             ..deck(&id, "Burn")
         }],
         deck_cards: vec![
@@ -175,6 +176,7 @@ fn a_deck_is_private_until_made_public() {
         (seen.deck.name.as_str(), seen.deck.description.as_str()),
         ("Burn", "Win.")
     );
+    assert_eq!(seen.deck.bracket, Some(1));
     assert_eq!(seen.cards.len(), 3, "without the removed one");
     assert!(!seen.liked);
     let found = bob.public_decks(&all()).unwrap();

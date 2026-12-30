@@ -149,6 +149,13 @@ User data lives in its own SQLite file (`user.sqlite`, next to the catalog by de
   - Some combos need any card of a kind, given as a Scryfall query, which is run on the deck's cards. Where there's no query, or one by Scryfall's tags (`otag:`), which the catalog doesn't have, the app says what to check for.
   - They ask to be credited with a link, which the pane and the CLI have.
 - **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
+- **Brackets** (`crates/core/src/bracket`): an estimate of a Commander deck's bracket, by [those of December 14, 2026](https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026) (Exhibition, Battlecruiser, Clash, High-Power, Unlimited). Beside the deck, or `scrollrack deck bracket`.
+  - It's the lowest bracket whose limits the deck keeps, with what puts it there. How a deck is meant to play can put it higher, which cards can't tell. The first two have the same limits, so the estimate is never Exhibition.
+  - Counted are game changers, those of them that are permanent fast mana, extra-turn cards, two-card combos that make a loop, a lock or a win, and mass land denial, by a card or by such a combo.
+  - Game changers come from the catalog, so a list that changes takes a new import. Fast mana and mass land denial are lists in the code, as Scryfall's data has neither; extra turns are found by the rules text. Combos are Commander Spellbook's, and only count once they were downloaded.
+  - A deck's bracket can be picked instead, which is the only way to Exhibition: from the menu beside the estimate, or with `scrollrack deck bracket DECK 1`. It's kept with the deck (`decks.bracket`, null for the estimate), synced like its name, and shown to those who see a public deck.
+  - A picked bracket can be higher than the estimate: that's how the deck is meant to play. If the deck has more than the bracket allows (`Estimate::too_much_for`), the app asks before it's picked, and marks it wherever the deck is opened. That's worked out from the cards each time, so it also shows once cards are added later, or on others' decks.
+  - The brackets are a beta. When they change, `Bracket::allows` and those lists have to.
 
 Rules that sync relies on:
 
@@ -191,7 +198,7 @@ They all need an account and build on sync. Friends (step 5) and public decks wo
 **Public decks** (`crates/server/src/decks.rs`, `crates/desktop/src/public_view.rs`, `deck_editor/social.rs` and `comments.rs`):
 
 - A deck is private until its owner makes it public, from the top of its page or with `scrollrack deck publish`. That's a field of the deck, synced like its name, so it takes effect with the next sync. Copies of a deck, imported ones and those brought into another account start out private.
-- **Who sees it:** everyone signed in, with its cards, primer and banner, under its owner's username. It isn't shown while the owner has no username, nor to anyone the owner blocked or who blocked the owner. Every refusal is the same "not found". There's no link for people without an account.
+- **Who sees it:** everyone signed in, with its cards, primer, banner and bracket, under its owner's username. It isn't shown while the owner has no username, nor to anyone the owner blocked or who blocked the owner. Every refusal is the same "not found". There's no link for people without an account.
 - **Views** count each person once a day, and never the owner. The owner sees how many, not who.
 - **Likes:** one per person, not on one's own decks. Only their number is told.
 - **Comments** are plain text of up to 2,000 characters, under the writer's username, 200 a day. The writer and the deck's owner can delete them. A comment is hidden from everyone if the deck's owner blocks its writer, and from a reader who blocks them. The app sends each with an id it keeps when trying again, so a lost answer doesn't post it twice.
