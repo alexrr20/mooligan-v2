@@ -2,7 +2,7 @@
 
 Plan for roadmap step 4. Status: **milestones A to D are built, and E is ready to deploy** (December 2026). What's left of E needs accounts and a domain: see "Before going live".
 
-Decided: our own sync endpoint instead of Electric, sign-in by email code, registration open to anyone, hosting on Render with email through Cloudflare. How to deploy is in [DEPLOYING.md](DEPLOYING.md).
+Decided: our own sync endpoint instead of Electric, sign-in by email code, registration open to anyone, hosting on Railway with email through Cloudflare. How to deploy is in [DEPLOYING.md](DEPLOYING.md).
 
 ## Goal
 
@@ -166,15 +166,16 @@ Server settings are described in `crates/server/src/config.rs`. `MOOLIGAN_TOKEN_
   - storage limits per account and a daily cap on emails (`EMAIL_DAILY_LIMIT`);
   - recovery from a restored backup;
   - a setting for proxies that add to the client-address header (`CLIENT_IP_HOPS`) and a way to check it;
-  - `render.yaml` and [DEPLOYING.md](DEPLOYING.md).
+  - the `Dockerfile` and [DEPLOYING.md](DEPLOYING.md).
 
 ### Before going live
 
 These need accounts, a domain and a deploy; [DEPLOYING.md](DEPLOYING.md) has the steps.
 
-- Apply the Blueprint on Render; add the domain.
+- Set up the server and database on Railway; add the domain.
 - Onboard the sending domain in Cloudflare and send a real email. Only a fake mail server was tested.
-- Check which header has the client's address behind Render's proxy. Render doesn't document it.
+- Check that Railway's proxy replaces an `X-Real-IP` header the client made up. Railway doesn't document it.
+- Check that the Hobby plan has point-in-time recovery, and turn on backups.
 - Do one test restore, with `tools/after-restore.sql`.
 - Build the apps with the server's address.
 
@@ -189,4 +190,4 @@ These need accounts, a domain and a deploy; [DEPLOYING.md](DEPLOYING.md) has the
 
 ## Hosting
 
-Render runs the server and Postgres: about $13 a month plus storage, always on, restorable to any point in the last 3 days. The alternatives were Cloudflare Containers with Neon Postgres (from $5, two providers, slow first request after sleeping) and an own server (from about €5.50 plus VAT, backups and updates up to us). Cloudflare handles DNS and email. Prices are from the providers' pages in December 2026.
+Railway runs the server and Postgres, on its Hobby plan: $5 a month including $5 of usage, which should cover a few users, always on, in Amsterdam. Backups have to be turned on; with point-in-time recovery they reach back about 4 weeks. The alternatives were Render (about $13 a month plus storage, restorable to any point in the last 3 days without setup), Cloudflare Containers with Neon Postgres (from $5, two providers, slow first request after sleeping) and an own server (from about €5.50 plus VAT, backups and updates up to us). Cloudflare handles DNS and email. Prices are from the providers' pages in December 2026.

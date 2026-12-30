@@ -6,7 +6,6 @@
 # Settings are described in crates/server/src/config.rs.
 
 FROM rust:1-slim-trixie AS build
-ARG TARGETPLATFORM
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/protocol crates/protocol
@@ -20,9 +19,8 @@ COPY crates/desktop/Cargo.toml crates/desktop/Cargo.toml
 RUN for crate in core cli desktop; do \
         mkdir -p crates/$crate/src && touch crates/$crate/src/lib.rs crates/$crate/src/main.rs; \
     done
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=mooligan-server-$TARGETPLATFORM \
-    CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p mooligan-server \
+# No cache mounts: Railway only documents ones with its own service id in them.
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p mooligan-server \
     && cp target/release/mooligan-server /mooligan-server
 
 # glibc and nothing else, not even a shell. Runs as `nonroot`.
