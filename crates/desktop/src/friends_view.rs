@@ -256,6 +256,8 @@ impl FriendsView {
                     view.set_selected(selected, cx);
                     view
                 });
+                // Its cards are listed as this view's, see [`Self::card_ids`].
+                cx.observe(&collection, |_, _, cx| cx.notify()).detach();
                 cx.subscribe(&collection, |_, _, event, cx| match event {
                     CollectionEvent::OpenCard(id) => cx.emit(FriendsEvent::OpenCard(id.clone())),
                 })

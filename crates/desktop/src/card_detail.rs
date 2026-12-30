@@ -358,7 +358,9 @@ pub struct CardDetailView {
     owners: Vec<Owner>,
     owners_load: Option<Task<()>>,
     friends_revision: u64,
-    foil: bool,
+    /// The finish picked, which the card shown may not have: see
+    /// [`Self::finish`]. Kept across cards.
+    finish: Finish,
     /// `None` if it wasn't opened from a list.
     steps: Option<Steps>,
     /// The cards before and after, by id.
@@ -475,7 +477,7 @@ impl CardDetailView {
             owners: Vec::new(),
             owners_load: None,
             friends_revision,
-            foil: false,
+            finish: Finish::Nonfoil,
             steps: None,
             near: HashMap::new(),
             near_load: None,
@@ -520,7 +522,7 @@ impl CardDetailView {
         }
         if slot != self.slot {
             if let Some(DeckSlot { slot, .. }) = &slot {
-                self.foil = slot.finish.is_some_and(|f| f != Finish::Nonfoil);
+                self.finish = slot.finish.unwrap_or_default();
             }
             self.slot = slot;
             self.load_owned(cx);
@@ -543,9 +545,16 @@ impl CardDetailView {
         self.slot.as_ref()
     }
 
+    /// The printing shown, or about to be.
+    pub fn card_id(&self) -> &str {
+        &self.card_id
+    }
+
     pub fn set_steps(&mut self, steps: Option<Steps>, cx: &mut Context<Self>) {
         if steps != self.steps {
             self.steps = steps;
+            // Notches of a wheel may have gone past what's now the last card.
+            self.limit();
             self.load_near(cx);
             cx.notify();
         }
@@ -1050,7 +1059,7 @@ impl CardDetailView {
     ) {
         let (deck_id, name) = (deck.deck.id.clone(), deck.deck.name.clone());
         let slot = decks::Slot {
-            finish: self.foil.then_some(Finish::Foil),
+            finish: Some(self.finish()).filter(|f| *f != Finish::Nonfoil),
             ..decks::Slot::new(board, self.card_id.clone())
         };
         let card_name = match &self.state {
@@ -1080,11 +1089,12 @@ impl CardDetailView {
             .map(CollectionEntry::slot)
     }
 
+    /// The finish picked. Foil stands in for etched on cards without that.
     fn finish(&self) -> Finish {
-        if self.foil {
-            Finish::Foil
-        } else {
-            Finish::Nonfoil
+        let etched = matches!(&self.state, State::Loaded(page) if has_etched(page));
+        match self.finish {
+            Finish::Etched if !etched => Finish::Foil,
+            finish => finish,
         }
     }
 
@@ -1174,7 +1184,7 @@ impl CardDetailView {
         if let Some(s) = &mut self.slot {
             s.slot.finish = Some(finish);
         }
-        self.foil = finish != Finish::Nonfoil;
+        self.finish = finish;
         self.deck_write(window, cx, move |user| {
             user.set_finish(&slot.deck_id, &slot.slot, finish, copies)?;
             Ok(String::new())
@@ -1342,13 +1352,19 @@ impl CardDetailView {
                 .into_any_element()
         };
         let this = cx.entity().downgrade();
-        let finishes = ui::segmented(
+        // Three only fit beside the price if they're close together.
+        let (labels, padding) = match has_etched(page) {
+            true => (&["Nonfoil", "Foil", "Etched"][..], px(6.)),
+            false => (&["Nonfoil", "Foil"][..], px(12.)),
+        };
+        let finishes = ui::segmented_padded(
             "card-finish",
-            &["Nonfoil", "Foil"],
-            usize::from(self.foil),
+            labels,
+            (Finish::ALL.iter().position(|f| *f == finish)).unwrap_or(0),
+            padding,
             move |i, _, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.foil = i == 1;
+                    this.finish = Finish::ALL[i];
                     this.price_hover = None;
                     cx.notify();
                 });
@@ -2178,7 +2194,9 @@ impl CardDetailView {
         let card = &page.card;
         let mut body = v_flex().gap_5().py_4();
         if card.faces.is_empty() {
+            // The heading has its mana cost.
             body = body.child(render_rules(
+                None,
                 None,
                 card.type_line.as_deref(),
                 card.oracle_text.as_deref(),
@@ -2730,6 +2748,11 @@ fn pile_order(pile: &Slot) -> (Option<usize>, Option<usize>, Option<String>) {
     )
 }
 
+/// Whether there are prices of etched copies, apart from other foils.
+fn has_etched(page: &CardPage) -> bool {
+    page.prices.iter().any(|s| s.finish == Finish::Etched)
+}
+
 fn faces_with_images(card: &CardDetail) -> Vec<&CardFace> {
     card.faces
         .iter()
@@ -2775,6 +2798,7 @@ fn stats(
 fn render_card_face(face: &CardFace, cx: &App) -> AnyElement {
     render_rules(
         Some(&face.name),
+        face.mana_cost.as_deref(),
         face.type_line.as_deref(),
         face.oracle_text.as_deref(),
         stats(
@@ -2787,9 +2811,10 @@ fn render_card_face(face: &CardFace, cx: &App) -> AnyElement {
     )
 }
 
-/// What a card does, or one of its faces, `name`.
+/// What a card does, or one of its faces, `name`, for `cost`.
 fn render_rules(
     name: Option<&str>,
+    cost: Option<&str>,
     type_line: Option<&str>,
     oracle_text: Option<&str>,
     stats: Option<String>,
@@ -2799,9 +2824,23 @@ fn render_rules(
         .gap_1()
         .text_sm()
         .children(name.map(|name| {
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(name.to_string())
+            let cost = cost.filter(|cost| !cost.is_empty()).map(|cost| {
+                div()
+                    .id(ElementId::Name(format!("face-cost-{name}").into()))
+                    .flex_none()
+                    .child(mana::mana_cost(cost, cx))
+                    .test_support()
+            });
+            h_flex()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name.to_string()),
+                )
+                .children(cost)
         }))
         .children(type_line.map(|t| {
             div()

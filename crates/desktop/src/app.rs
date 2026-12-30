@@ -398,6 +398,7 @@ impl MooliganApp {
                         }
                     }
                 }));
+                subscriptions.push(cx.observe(&grid, |this, _, cx| this.list_changed(cx)));
                 subscriptions.push(
                     cx.subscribe_in(&grid, window, |this, _, event, window, cx| match event {
                         GridEvent::Open(card) => this.open_card(&card.id, None, window, cx),
@@ -427,6 +428,7 @@ impl MooliganApp {
                     let user = (user.as_ref().ok()).map(|v| (v.user.clone(), v.friends.clone()));
                     HomeView::new(catalog.clone(), user, news, decoded.clone(), cx)
                 });
+                subscriptions.push(cx.observe(&home, |this, _, cx| this.list_changed(cx)));
                 subscriptions.push(
                     cx.subscribe_in(&home, window, |this, _, event, window, cx| {
                         this.home_event(event, window, cx)
@@ -559,6 +561,7 @@ impl MooliganApp {
         let decks = cx.new(|cx| DecksView::new(user.clone(), friends.clone(), decoded.clone(), cx));
         let collection = cx
             .new(|cx| CollectionView::new(user.clone(), Source::Own, decoded.clone(), window, cx));
+        subscriptions.push(cx.observe(&collection, |this, _, cx| this.list_changed(cx)));
         subscriptions.push(cx.subscribe_in(
             &decks,
             window,
@@ -619,6 +622,7 @@ impl MooliganApp {
         }));
         let friends_view = cx
             .new(|cx| FriendsView::new(friends.clone(), user.clone(), decoded.clone(), window, cx));
+        subscriptions.push(cx.observe(&friends_view, |this, _, cx| this.list_changed(cx)));
         subscriptions.push(
             cx.subscribe_in(
                 &friends_view,
@@ -630,6 +634,7 @@ impl MooliganApp {
         );
         let profile =
             cx.new(|cx| ProfileView::new(user.clone(), friends.clone(), decoded.clone(), cx));
+        subscriptions.push(cx.observe(&profile, |this, _, cx| this.list_changed(cx)));
         subscriptions.push(
             cx.subscribe_in(&profile, window, |this, _, event, window, cx| match event {
                 ProfileEvent::OpenDeck(id) => {
@@ -865,6 +870,8 @@ impl MooliganApp {
             },
         )
         .detach();
+        cx.observe(&editor, |this, _, cx| this.list_changed(cx))
+            .detach();
         self.close_card(window, cx);
         let Some(ready) = self.ready() else { return };
         let Ok(views) = &mut ready.user else { return };
@@ -1022,6 +1029,24 @@ impl MooliganApp {
             self.find_card(cx);
         }
         self.select(Some(id.to_string()), cx);
+    }
+
+    /// The page's list may have changed below the open card.
+    fn list_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let Some(open) = &ready.open_card else { return };
+        let view = open.view.read(cx);
+        // A printing that wasn't listed when it was picked may be now.
+        let shown = view.card_id();
+        if view.slot().is_none() && shown != open.id {
+            let shown = shown.to_string();
+            if ready.listed(&shown, false, cx).iter().any(|c| c.0 == shown)
+                && let Some(open) = &mut ready.open_card
+            {
+                open.id = shown;
+            }
+        }
+        self.find_card(cx);
     }
 
     /// Look up where the open card is in the page's list, and tell it whether

@@ -724,11 +724,7 @@ impl DeckEditor {
                         Revision::decks_changed,
                         move || user.use_cheapest_printings(&id, market),
                         |_, result, window, cx| match result {
-                            Ok(0) => ui::notify_success(
-                                "Every card already is in its cheapest printing",
-                                window,
-                                cx,
-                            ),
+                            Ok(0) => ui::notify_success("No printings changed", window, cx),
                             Ok(n) => ui::notify_success(
                                 format!(
                                     "Changed the printing of {}",

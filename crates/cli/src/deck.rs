@@ -351,10 +351,7 @@ pub fn run(
         DeckCommand::Cheapest { deck, market } => {
             let deck = find_deck(conn, deck)?;
             match decks::use_cheapest_printings(conn, &deck.id, (*market).into())? {
-                0 => println!(
-                    "every card of {} already is in its cheapest printing",
-                    deck.name
-                ),
+                0 => println!("no printings changed in {}", deck.name),
                 n => println!("changed the printing of {n} copies in {}", deck.name),
             }
         }

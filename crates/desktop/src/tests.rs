@@ -4538,6 +4538,24 @@ fn scrolling_over_the_image_goes_to_the_next_card(cx: &mut TestAppContext) {
     ui.wait(1.);
     assert_eq!(ui.card(), Some(card_id(2)));
 
+    // Notches past the last card stop there.
+    for _ in 0..3 {
+        ui.scroll("card-image", lines(-1.));
+    }
+    ui.wait(1.);
+    for _ in 0..3 {
+        ui.scroll("card-image", lines(-1.));
+    }
+    ui.wait(1.);
+    ui.wait(1.);
+    assert_eq!((ui.card(), ui.glide()), (Some(card_id(3)), 0.));
+    ui.sees("6 of 6");
+    for _ in 0..3 {
+        ui.press("up");
+    }
+    ui.press("up");
+    assert_eq!(ui.card(), Some(card_id(2)));
+
     // Fingers move it exactly along, and the card changes halfway.
     let travel = ui.bounds("card-image").size.height.as_f32() + 16.;
     ui.swipe(pixels(0., 0.), Started);
@@ -4744,6 +4762,92 @@ fn another_printing_keeps_its_place(cx: &mut TestAppContext) {
     ui.press("escape");
     ui.open_card(&card_id(0));
     ui.sees_no("Back to overview");
+}
+
+#[gpui_kit::test]
+fn a_printing_added_to_the_collection_is_listed(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(two_cards),
+            ..Setup::default()
+        },
+    );
+    ui.collection_tab();
+    ui.click(&format!("collection-entry-{}", ui.row(None, 0)));
+    assert_eq!(ui.steps(), [Some(false), Some(false)]);
+    ui.click(&format!("printing-{}", card_id(1)));
+    assert_eq!(ui.steps(), [Some(false), Some(false)]);
+    ui.click("owned-add");
+    ui.sees("2 of 2");
+    assert_eq!(ui.steps(), [Some(true), Some(false)]);
+    ui.press("up");
+    assert_eq!(ui.card(), Some(card_id(0)));
+}
+
+/// Card A costs more etched, and is made of two halves.
+fn etched_halves(conn: &Connection) {
+    conn.execute(
+        "UPDATE cards SET usd = 1, usd_foil = 1234.56, finishes = ?2 WHERE id = ?1",
+        [&card_id(0), r#"["nonfoil","foil","etched"]"#],
+    )
+    .unwrap();
+    // The same price for three days: 1.00, 2.00 and 3.00, as stored.
+    for (finish, prices) in [
+        ("nonfoil", vec![0xc9_u8, 1, 1]),
+        ("foil", vec![0x91, 3, 1]),
+        ("etched", vec![0xd9, 4, 1]),
+    ] {
+        conn.execute(
+            "INSERT INTO price_history VALUES (?1, 'usd', ?2, 20000, ?3)",
+            rusqlite::params![card_id(0), finish, prices],
+        )
+        .unwrap();
+    }
+    for (i, name, cost) in [(0, "Fire", "{1}{R}"), (1, "Ice", "{1}{U}")] {
+        conn.execute(
+            "INSERT INTO card_faces (card_id, face_index, name, name_folded, mana_cost)
+             VALUES (?1, ?2, ?3, lower(?3), ?4)",
+            rusqlite::params![card_id(0), i, name, cost],
+        )
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn etched_prices_and_the_costs_of_halves_show(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(etched_halves),
+            // The user's data has a catalog of its own here.
+            data: Some(etched_halves),
+            ..Setup::default()
+        },
+    );
+    ui.resize(app::MIN_WINDOW_WIDTH, 747.);
+    ui.open_card(&card_id(0));
+    for (i, low) in ["Low $1.00", "Low $2.00", "Low $3.00"].iter().enumerate() {
+        ui.click_id(("card-finish", i));
+        ui.sees(low);
+    }
+    let etched = ElementId::from(("card-finish", 2usize));
+    let etched = (ui.window)
+        .update(ui.cx, |_, window, _| window.find(etched).bounds())
+        .unwrap();
+    assert!(etched.right() <= ui.bounds("card-panel").right() - px(18.));
+    ui.click("owned-add");
+    ui.sees("This printing: 1 etched foil");
+
+    // Kept for the next card, where it's any foil.
+    ui.click(&format!("printing-{}", card_id(1)));
+    assert!(!ui.has_id(("card-finish", 2usize)));
+    ui.click("owned-add");
+    ui.sees("This printing: 1 foil");
+
+    ui.click(&format!("printing-{}", card_id(0)));
+    ui.click("card-switch");
+    assert!(ui.has("face-cost-Fire") && ui.has("face-cost-Ice"));
 }
 
 /// Another 38 printings of Card A, 40 with its own two. By collector number,
