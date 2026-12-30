@@ -19,7 +19,8 @@
 //! - **Two-card combos** that make a loop, a lock or a win, by Commander
 //!   Spellbook ([`combos::pairs`]). Only if its combos were downloaded.
 //! - **Mass land denial** is listed here ([`LAND_DENIAL`]): the rules text says
-//!   it in too many ways.
+//!   it in too many ways. So do two-card combos that Commander Spellbook says do
+//!   it, unless one of their cards already counts.
 //!
 //! Exhibition and Battlecruiser have the same limits and differ in what a deck
 //! is for, so nothing is ever estimated to be the first.
@@ -234,7 +235,8 @@ pub enum Kind {
     ExtraTurns,
     /// Of two cards.
     Combos,
-    /// Cards that deny everyone their lands.
+    /// Cards that deny everyone their lands, and combos that do so of cards that
+    /// don't by themselves. The latter are [`Kind::Combos`] as well.
     LandDenial,
 }
 
@@ -286,7 +288,7 @@ impl Finding {
             Kind::FastMana => ("permanent fast mana card", "permanent fast mana cards"),
             Kind::ExtraTurns => ("extra-turn card", "extra-turn cards"),
             Kind::Combos => ("two-card combo", "two-card combos"),
-            Kind::LandDenial => ("mass land denial card", "mass land denial cards"),
+            Kind::LandDenial => ("source of mass land denial", "sources of mass land denial"),
         };
         format!(
             "{} {}",
@@ -359,18 +361,31 @@ pub fn estimate(
     }
 
     let turns = extra_turn_cards(conn, &cards)?;
-    let of = |kind: Kind, is: &dyn Fn(&DeckCard) -> bool| {
+    // Those cards, and what else there's of that kind.
+    let with = |kind: Kind, is: &dyn Fn(&DeckCard) -> bool, more: Vec<String>| {
         let found = || cards.iter().filter(|c| is(c));
         let mut names: Vec<String> = found().map(|c| name(c).to_string()).collect();
         // Several printings of one.
         names.sort();
         names.dedup();
-        Finding::new(kind, found().map(|c| c.quantity).sum(), names)
+        let count = found().map(|c| c.quantity).sum::<u32>() + more.len() as u32;
+        names.extend(more);
+        Finding::new(kind, count, names)
     };
+    let of = |kind: Kind, is: &dyn Fn(&DeckCard) -> bool| with(kind, is, Vec::new());
     let combos = match store {
         Some(store) if store.info()?.is_some() => Some(combos::pairs(store, list)?),
         _ => None,
     };
+    let pair = |c: &combos::Combo| {
+        let names: Vec<&str> = c.cards.iter().map(|c| c.name.as_str()).collect();
+        names.join(" + ")
+    };
+    let denies_lands = |name: &str| LAND_DENIAL.contains(&front(name));
+    let denying: Vec<String> = (combos.iter().flatten())
+        .filter(|c| c.denies_lands() && !c.cards.iter().any(|c| denies_lands(&c.name)))
+        .map(pair)
+        .collect();
     let found = [
         of(Kind::GameChangers, &game_changer),
         of(Kind::FastMana, &|c| {
@@ -378,14 +393,10 @@ pub fn estimate(
         }),
         of(Kind::ExtraTurns, &|c| turns.contains(&c.oracle_id)),
         (combos.as_ref()).and_then(|combos| {
-            let what = |c: &combos::Combo| {
-                let names: Vec<&str> = c.cards.iter().map(|c| c.name.as_str()).collect();
-                names.join(" + ")
-            };
-            let what = combos.iter().map(what).collect();
+            let what = combos.iter().map(pair).collect();
             Finding::new(Kind::Combos, combos.len() as u32, what)
         }),
-        of(Kind::LandDenial, &|c| LAND_DENIAL.contains(&front(name(c)))),
+        with(Kind::LandDenial, &|c| denies_lands(name(c)), denying),
     ];
     let found = found.into_iter().flatten().collect();
     Ok(Some(Estimate::new(found, combos.is_some())))

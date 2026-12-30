@@ -2134,6 +2134,7 @@ fn a_commander_deck_has_a_bracket(cx: &mut TestAppContext) {
     ui.hover("bracket-estimate");
     ui.wait(1.);
     ui.sees("By Wizards' beta brackets of Dec 14, 2026");
+    ui.sees("Around 5 turns of setup before losing");
     ui.sees("4 game changers");
     ui.resize(1280., 1000.);
     ui.hover("deck-back");
@@ -6826,6 +6827,95 @@ fn a_bracket_can_be_picked(cx: &mut TestAppContext) {
     ui.pick("bracket-menu", 6);
     assert_eq!(saved(&ui), None);
     ui.sees("High-Power");
+}
+
+/// It's the owner's to see and to take back, whatever is known of the cards.
+#[gpui_kit::test]
+fn a_picked_bracket_shows_without_an_estimate(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let deck = ui.db(|c| {
+        let deck = decks::create_deck(c, "Chairs", Some("commander")).unwrap();
+        deck.id
+    });
+    let update = |ui: &mut Ui, update: DeckUpdate| {
+        ui.edit(|c| decks::update_deck(c, &deck, &update).map(|_| ()).unwrap());
+        ui.frame();
+    };
+    let pick = || DeckUpdate {
+        bracket: Some(Some(Bracket::Clash)),
+        ..DeckUpdate::default()
+    };
+    let format = |format: &str| DeckUpdate {
+        format: Some(Some(format.into())),
+        ..DeckUpdate::default()
+    };
+    let saved = |ui: &Ui| ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.bracket);
+
+    // No cards.
+    update(&mut ui, pick());
+    ui.open_deck(&deck);
+    ui.sees("Clash");
+    update(&mut ui, format("modern"));
+    assert!(!ui.has("deck-bracket"), "not for that format");
+    update(&mut ui, format("commander"));
+    ui.pick("bracket-menu", 6);
+    assert_eq!(saved(&ui), None);
+    assert!(!ui.has("deck-bracket"));
+
+    // No reading the combos.
+    let store = ui.dir.join("spellbook.sqlite");
+    std::fs::write(
+        &store,
+        "not a database, but long enough to be told from one".repeat(99),
+    )
+    .unwrap();
+    let site = Arc::new(Spellbook::default());
+    ui.cx.update(|cx| crate::combos::init(site, store, cx));
+    update(&mut ui, pick());
+    ui.sees("Couldn't estimate it");
+    ui.sees("Clash");
+    ui.hover("bracket-estimate");
+    ui.wait(1.);
+    ui.sees("Picked for this deck, by how it's meant to play.");
+    ui.hover("deck-back");
+    ui.wait(1.);
+    ui.pick("bracket-menu", 6);
+    assert_eq!(saved(&ui), None);
+    ui.sees("Couldn't estimate it");
+    ui.sees_no("Clash");
+}
+
+#[gpui_kit::test]
+fn cards_can_be_added_in_short_windows(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let deck = ui.db(|c| {
+        let deck = decks::create_deck(c, "Chairs", Some("commander")).unwrap();
+        // None of it is allowed.
+        for board in [Board::Commander, Board::Main] {
+            for card in 0..3 {
+                let slot = decks::Slot::new(board, card_id(card));
+                decks::add_card(c, &deck.id, &slot, 5).unwrap();
+            }
+        }
+        deck.id
+    });
+    ui.open_deck(&deck);
+    ui.in_editor(|e, window, cx| e.search_box().update(cx, |i, cx| i.focus(window, cx)));
+    ui.input("Card");
+    ui.wait(1.);
+    for height in [480., 599., 600., 719., 720., 1000.] {
+        ui.resize(app::MIN_WINDOW_WIDTH, height);
+        let results = ui.bounds("add-results");
+        let issues = ui.bounds("legality-issues");
+        assert!(issues.size.height >= px(30.), "{height}: {issues:?}");
+        assert!(results.size.height >= px(60.), "{height}: {results:?}");
+        assert!(results.bottom() <= px(height), "{height}: {results:?}");
+        let add = ui.bounds(SharedString::from(format!("add-{}", card_id(0))));
+        assert!(add.bottom() <= results.bottom(), "{height}: {add:?}");
+    }
+    ui.resize(app::MIN_WINDOW_WIDTH, 480.);
+    ui.click(&format!("add-{}", card_id(0)));
+    assert_eq!(ui.deck(), Some(("Chairs".into(), 16)));
 }
 
 #[gpui_kit::test]

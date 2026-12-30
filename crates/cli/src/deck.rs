@@ -894,22 +894,31 @@ fn parse_bracket(bracket: &str) -> Result<Option<Bracket>> {
     }
 }
 
-/// Give the deck the bracket `pick` first, if there's one.
+/// Give the deck the bracket `pick` first, if there's one. Only decks that
+/// brackets are for can get one, but any can lose it.
 fn print_bracket(
     conn: &Connection,
     store: &Path,
     mut list: DeckList,
     pick: Option<Option<Bracket>>,
 ) -> Result<()> {
+    let update = DeckUpdate {
+        bracket: pick,
+        ..Default::default()
+    };
+    let clear = pick == Some(None);
+    if clear {
+        list.deck = decks::update_deck(conn, &list.deck.id, &update)?;
+    }
     let store = combos::Store::open(store)?;
     let Some(estimate) = bracket::estimate(conn, Some(&store), &list)? else {
+        if clear {
+            println!("{} has no bracket", list.deck.name);
+            return Ok(());
+        }
         bail!("{} isn't a Commander deck, or has no cards", list.deck.name);
     };
-    if pick.is_some() {
-        let update = DeckUpdate {
-            bracket: pick,
-            ..Default::default()
-        };
+    if pick.is_some() && !clear {
         list.deck = decks::update_deck(conn, &list.deck.id, &update)?;
     }
     let called = |b: Bracket| format!("{}, {}", b.number(), b.name());
@@ -1064,5 +1073,29 @@ impl Target {
             Target::Printing(id) => c.card_id == *id,
             Target::Card(oracle) => c.oracle_id == *oracle,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_deck_can_lose_its_bracket() {
+        let conn = scrollrack_core::db::open_user_in_memory().unwrap();
+        let id = (decks::create_deck(&conn, "Burn", Some("modern")).unwrap()).id;
+        let list = || decks::deck(&conn, &id).unwrap().unwrap();
+        let update = DeckUpdate {
+            bracket: Some(Some(Bracket::Clash)),
+            ..Default::default()
+        };
+        decks::update_deck(&conn, &id, &update).unwrap();
+
+        let give = |pick| print_bracket(&conn, ":memory:".as_ref(), list(), pick);
+        assert!(give(None).is_err());
+        assert!(give(Some(Some(Bracket::HighPower))).is_err());
+        assert_eq!(list().deck.bracket, Some(Bracket::Clash));
+        give(Some(None)).unwrap();
+        assert_eq!(list().deck.bracket, None);
     }
 }

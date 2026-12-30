@@ -93,6 +93,11 @@ impl Combo {
     pub fn url(&self) -> String {
         format!("{SITE_URL}/combo/{}/", self.id)
     }
+
+    /// Whether it denies others their lands.
+    pub fn denies_lands(&self) -> bool {
+        self.results.iter().any(|result| is_land_denial(result))
+    }
 }
 
 /// What a deck lacks for some combos.
@@ -310,7 +315,7 @@ fn decides(result: &str) -> bool {
     // nobody can stop.
     let is_loop = has("infinite") || has("draw the game");
     let is_lock = result == "lock"
-        || result == "mass land denial"
+        || is_land_denial(&result)
         // By controlling them.
         || has("on each of their turns");
     let is_win = has("win the game")
@@ -318,6 +323,11 @@ fn decides(result: &str) -> bool {
         // As good as one.
         || has("exile") && has("opponent's library");
     is_loop || is_lock || is_win
+}
+
+/// By Commander Spellbook's name for it.
+fn is_land_denial(result: &str) -> bool {
+    result.eq_ignore_ascii_case("mass land denial")
 }
 
 /// The printing to show of a card that isn't in the deck.

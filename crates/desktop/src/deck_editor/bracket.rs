@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use scrollrack_core::bracket::{self, Bracket, Estimate, Finding, Kind};
 use scrollrack_core::date;
+use scrollrack_core::decks::Deck;
 
 use super::{DeckEditor, Pane};
 use crate::combos::Combos;
@@ -24,57 +25,80 @@ const TOOLTIP_WIDTH: f32 = 300.;
 const MAX_NAMED: usize = 16;
 const NO_COMBOS: &str = "Get combos to count two-card ones too";
 
+/// How much of it to show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Room {
+    /// Only the bracket, in one line.
+    Line,
+    /// Its pace as well.
+    Bracket,
+    /// And what puts the deck there.
+    Everything,
+}
+
 impl DeckEditor {
-    /// `None` for decks brackets aren't for. `picked` is the one the deck says
-    /// it is, if it does. What puts it there is in a tooltip unless there's
-    /// `room` for it.
+    /// `None` for decks brackets aren't for, and without anything to go by. A
+    /// picked one shows even if there's no estimate. What there's no `room`
+    /// for is in a tooltip.
     pub(super) fn render_bracket(
         &self,
-        picked: Option<Bracket>,
-        room: bool,
+        deck: &Deck,
+        room: Room,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let estimate = match &self.bracket {
-            Ok(estimate) => estimate.as_ref()?,
-            Err(e) => {
-                let error = format!("Couldn't estimate it: {e}");
-                let section = v_flex()
-                    .gap_2()
-                    .child(ui::section_title("Bracket", cx))
-                    .child(ui::muted(error, cx));
-                return Some(section.into_any_element());
-            }
+        // One picked before the format changed is for when it changes back.
+        if deck.format.as_deref().is_some_and(|f| f != "commander") {
+            return None;
+        }
+        let picked = deck.bracket;
+        let (estimate, error) = match &self.bracket {
+            Ok(estimate) => (estimate.as_ref(), None),
+            Err(e) => (None, Some(format!("Couldn't estimate it: {e}"))),
         };
+        let bracket = picked.or(estimate.map(|e| e.bracket));
+        if bracket.is_none() && error.is_none() {
+            return None;
+        }
+        let findings = estimate.map_or(&[][..], |e| &e.found);
         // If there's somewhere to get them from.
-        let no_combos = !estimate.combos_known && Combos::global(cx).is_some();
-        let hidden = match room {
-            true => Vec::new(),
-            false => (estimate.found.iter().map(Finding::title))
-                .chain(no_combos.then(|| NO_COMBOS.to_string()))
-                .collect(),
-        };
-        let found: Vec<AnyElement> = (estimate.found.iter())
+        let no_combos = estimate.is_some_and(|e| !e.combos_known) && Combos::global(cx).is_some();
+        let everything = room == Room::Everything;
+        let mut hidden = Vec::new();
+        if !everything {
+            hidden.extend(findings.iter().map(Finding::title));
+            hidden.extend(no_combos.then(|| NO_COMBOS.to_string()));
+        }
+        let picker = (self.editable())
+            .then(|| render_picker(picked, estimate.map(|e| e.bracket), cx).into_any_element());
+        let section = v_flex().id("deck-bracket").gap_2();
+        if let (Room::Line, Some(bracket)) = (room, bracket) {
+            hidden.insert(0, bracket.pace().to_string());
+            hidden.extend(error);
+            let line = h_flex()
+                .gap_2()
+                .child(headline(bracket, picked, estimate, room, hidden, cx))
+                .children(picker);
+            return Some(section.child(line).test_support().into_any_element());
+        }
+        let found: Vec<AnyElement> = (findings.iter())
             .map(|finding| self.render_finding(finding, picked, cx))
             .collect();
-        let section = v_flex()
-            .id("deck-bracket")
-            .gap_2()
+        let section = section
             .child(
                 h_flex()
                     .justify_between()
                     .child(ui::section_title(
-                        match picked {
-                            Some(_) => "Bracket",
-                            None => "Bracket · Estimate",
+                        match (picked, estimate) {
+                            (None, Some(_)) => "Bracket · Estimate",
+                            _ => "Bracket",
                         },
                         cx,
                     ))
-                    .when(self.editable(), |title| {
-                        title.child(render_picker(picked, estimate.bracket, cx))
-                    }),
+                    .children(picker),
             )
-            .child(headline(picked, estimate, hidden, cx))
-            .when(room, |section| {
+            .children(bracket.map(|bracket| headline(bracket, picked, estimate, room, hidden, cx)))
+            .children(error.map(|error| ui::muted(error, cx)))
+            .when(everything, |section| {
                 section
                     .when(!found.is_empty(), |s| {
                         s.child(v_flex().gap(px(2.)).children(found))
@@ -203,10 +227,14 @@ fn at_least(bracket: Bracket) -> String {
 /// The menu to pick a bracket from.
 fn render_picker(
     picked: Option<Bracket>,
-    estimate: Bracket,
+    estimate: Option<Bracket>,
     cx: &Context<DeckEditor>,
 ) -> impl IntoElement + use<> {
     let this = cx.entity().downgrade();
+    let by_cards = match estimate {
+        Some(estimate) => format!("Estimate ({})", estimate.number()),
+        None => "Estimate".to_string(),
+    };
     ui::icon_button("bracket-menu", IconName::ChevronDown)
         // The chevron ends where the sidebar does, not the button's edge.
         .mr(px(-6.))
@@ -227,7 +255,7 @@ fn render_picker(
             (brackets.into_iter())
                 .fold(menu, |menu, bracket| menu.item(bracket))
                 .separator()
-                .item(item(format!("Estimate ({})", estimate.number()), None))
+                .item(item(by_cards.clone(), None))
         })
 }
 
@@ -269,19 +297,25 @@ fn mismatch(picked: Bracket, estimate: &Estimate, cx: &App) -> Option<AnyElement
     Some(mark.into_any_element())
 }
 
-/// The bracket and what its games are like, with what that means in a tooltip,
-/// and what puts the deck there if it's `hidden`.
+/// The bracket, `picked` or by the `estimate`, and what its games are like, with
+/// what that means in a tooltip, and what puts the deck there if it's `hidden`.
 fn headline(
+    bracket: Bracket,
     picked: Option<Bracket>,
-    estimate: &Estimate,
+    estimate: Option<&Estimate>,
+    room: Room,
     hidden: Vec<String>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let least = estimate.bracket;
-    let bracket = picked.unwrap_or(least);
+    let least = estimate.map(|e| e.bracket);
+    let mark = picked
+        .zip(estimate)
+        .and_then(|(picked, estimate)| mismatch(picked, estimate, cx));
     h_flex()
         .id("bracket-estimate")
+        .flex_1()
+        .min_w_0()
         .gap(px(10.))
         .child(
             h_flex()
@@ -304,18 +338,23 @@ fn headline(
                     h_flex()
                         .gap_1()
                         .child(
-                            Label::new(bracket.name())
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD),
+                            Label::new(match room {
+                                Room::Line => format!("Bracket: {}", bracket.name()),
+                                _ => bracket.name().to_string(),
+                            })
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
                             Icon::new(IconName::Info)
                                 .size_3()
                                 .text_color(theme.muted_foreground),
                         )
-                        .children(picked.and_then(|picked| mismatch(picked, estimate, cx))),
+                        .children(mark),
                 )
-                .child(ui::muted(bracket.pace(), cx)),
+                .when(room != Room::Line, |s| {
+                    s.child(ui::muted(bracket.pace(), cx))
+                }),
         )
         .tooltip(move |window, cx| {
             let hidden = hidden.clone();
@@ -327,28 +366,29 @@ fn headline(
         .into_any_element()
 }
 
-/// `least` is the estimate.
+/// `least` is the estimate, if there's one.
 fn about(
     picked: Option<Bracket>,
-    least: Bracket,
+    least: Option<Bracket>,
     hidden: &[String],
     cx: &App,
 ) -> impl IntoElement + use<> {
     let since = date::parse_ymd(bracket::SINCE).map_or_else(String::new, ui::date);
     let or = match least {
-        Bracket::Exhibition | Bracket::Battlecruiser => {
+        Some(Bracket::Exhibition | Bracket::Battlecruiser) => {
             " Exhibition, the first, has the same limits: it's for decks that put their theme \
              before their power."
         }
         _ => "",
     };
-    let what = match picked {
-        Some(_) => format!(
+    let what = match (picked, least) {
+        (Some(_), Some(least)) => format!(
             "Picked for this deck, by how it's meant to play. The lowest bracket that allows its \
              cards is {}.{or}",
             called(least)
         ),
-        None => format!(
+        (Some(_), None) => "Picked for this deck, by how it's meant to play.".to_string(),
+        (None, _) => format!(
             "An estimate: the lowest bracket that allows these cards.{or} How the deck is meant \
              to play can put it higher."
         ),

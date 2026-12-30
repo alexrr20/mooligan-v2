@@ -112,7 +112,7 @@ fn what_raises_a_bracket() {
         add(Board::Main, "guide", 1),
         found(&[("2 game changers", 3), fast, turns], 4)
     );
-    let denial = ("1 mass land denial card", 5);
+    let denial = ("1 source of mass land denial", 5);
     assert_eq!(
         add(Board::Companion, "bolt-m10", 1),
         found(&[("2 game changers", 3), fast, turns, denial], 5)
@@ -153,6 +153,36 @@ fn combos_count_once_they_are_known() {
     let mut names: Vec<&str> = infinite.found[0].what[0].split(" + ").collect();
     names.sort();
     assert_eq!(names, ["Goblin Guide", "Krenko, Mob Boss"]);
+}
+
+#[test]
+fn combos_can_deny_lands() {
+    let conn = catalog();
+    let id = create_deck(&conn, "Deck", Some("commander")).unwrap().id;
+    for card in ["krenko", "guide"] {
+        add_card(&conn, &id, &Slot::new(Board::Main, card), 1).unwrap();
+    }
+    let mut denial = combo("denial", 2, &["o-krenko", "o-guide"]);
+    denial["produces"][2]["feature"]["name"] = "Mass Land Denial".into();
+    let mut infinite = combo("infinite", 1, &["o-krenko", "o-guide"]);
+    infinite["produces"][2]["feature"]["name"] = "Infinite hats".into();
+    let store = store_with(vec![denial, infinite]);
+
+    let estimate = look(&conn, Some(&store), &id).unwrap();
+    let combos = ("2 two-card combos".to_string(), 4);
+    let source = ("1 source of mass land denial".to_string(), 5);
+    assert_eq!(titles(&estimate), (vec![combos, source], 5));
+    assert_eq!(estimate.found[1].what, [estimate.found[0].what[0].clone()]);
+    assert_eq!(
+        estimate.too_much_for(Bracket::HighPower),
+        ["1 source of mass land denial (none allowed)"]
+    );
+
+    // One of its cards does so by itself.
+    set(&conn, "guide", "name", "Armageddon");
+    let estimate = look(&conn, Some(&store), &id).unwrap();
+    assert_eq!(estimate.found[1].count, 1);
+    assert_eq!(estimate.found[1].what, ["Armageddon"]);
 }
 
 #[test]

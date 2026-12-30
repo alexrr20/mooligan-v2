@@ -16,6 +16,7 @@ use scrollrack_core::decks::arrange::TypeGroup;
 use scrollrack_core::decks::{DeckCard, Slot};
 use scrollrack_core::model::{Board, CardSummary};
 
+use super::bracket::Room;
 use super::{DeckEditor, MAX_RESULTS, Origin, Results, SIDEBAR_WIDTH};
 use crate::card_grid;
 use crate::mana;
@@ -27,14 +28,24 @@ use crate::user_data::DeckPage;
 const CURVE_BUCKETS: usize = 8;
 /// Of its tallest bar.
 const CURVE_HEIGHT: f32 = 44.;
-/// In windows shorter than this, the search results need its room.
+/// In windows shorter than this, the search results need its room. With a
+/// bracket they need some more.
 const CURVE_MIN_HEIGHT: f32 = 680.;
+const CURVE_BRACKET_HEIGHT: f32 = 40.;
 /// The same, for what puts the deck in its bracket, and by how much every
 /// legality issue but the first adds to it.
 const FOUND_MIN_HEIGHT: f32 = 820.;
 const ISSUE_HEIGHT: f32 = 40.;
+/// In windows shorter than this, everything has to be as small as it gets.
+const COMPACT_HEIGHT: f32 = 600.;
 /// Of all the legality issues; the rest scroll.
 const ISSUES_HEIGHT: f32 = 220.;
+/// What two lines of them take, with their title. If there are several they give
+/// way to the search results, but not beyond that.
+const LEGALITY_MIN_HEIGHT: f32 = 64.;
+/// What adding cards takes with some room for results, also without its title.
+const ADD_MIN_HEIGHT: f32 = 180.;
+const ADD_COMPACT_HEIGHT: f32 = 140.;
 
 impl DeckEditor {
     pub(super) fn render_sidebar(
@@ -45,12 +56,22 @@ impl DeckEditor {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let height = window.viewport_size().height;
-        let curve = (height >= px(CURVE_MIN_HEIGHT))
-            .then(|| mana_curve(&page.list.cards, cx))
-            .flatten();
+        let compact = height < px(COMPACT_HEIGHT);
         let issues = page.issues.len().saturating_sub(1) as f32 * ISSUE_HEIGHT;
         let found_height = FOUND_MIN_HEIGHT + issues.min(ISSUES_HEIGHT);
-        let bracket = self.render_bracket(page.list.deck.bracket, height >= px(found_height), cx);
+        let room = match () {
+            _ if compact => Room::Line,
+            _ if height < px(found_height) => Room::Bracket,
+            _ => Room::Everything,
+        };
+        let bracket = self.render_bracket(&page.list.deck, room, cx);
+        let curve_height = match bracket {
+            Some(_) => CURVE_MIN_HEIGHT + CURVE_BRACKET_HEIGHT,
+            None => CURVE_MIN_HEIGHT,
+        };
+        let curve = (height >= px(curve_height))
+            .then(|| mana_curve(&page.list.cards, cx))
+            .flatten();
         let boards: &[(&str, Board)] = &[
             ("Main", Board::Main),
             ("Side", Board::Sideboard),
@@ -148,7 +169,7 @@ impl DeckEditor {
             .pl_2()
             // Up to where the toolbar ends.
             .pr_4()
-            .gap_6()
+            .map(|s| if compact { s.gap_3() } else { s.gap_6() })
             .children(curve)
             .child(self.render_legality(page, cx))
             .children(bracket)
@@ -159,9 +180,12 @@ impl DeckEditor {
                 sidebar.child(
                     v_flex()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(match compact {
+                            true => ADD_COMPACT_HEIGHT,
+                            false => ADD_MIN_HEIGHT,
+                        }))
                         .gap_2()
-                        .child(ui::section_title("Add cards", cx))
+                        .when(!compact, |s| s.child(ui::section_title("Add cards", cx)))
                         .child(
                             crate::query_box::query_box(&self.search)
                                 .bordered(false)
@@ -188,7 +212,8 @@ impl DeckEditor {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .child(results),
+                                .child(results)
+                                .test_support(),
                         ),
                 )
             })
@@ -282,6 +307,7 @@ impl DeckEditor {
             Some(_) => v_flex()
                 .id("legality-issues")
                 .w_full()
+                .min_h_0()
                 .max_h(px(ISSUES_HEIGHT))
                 .overflow_y_scroll()
                 .gap_1()
@@ -300,9 +326,11 @@ impl DeckEditor {
                         )
                         .child(div().flex_1().min_w_0().child(issue.message.clone()))
                 }))
+                .test_support()
                 .into_any_element(),
         };
         v_flex()
+            .when(page.issues.len() > 1, |s| s.min_h(px(LEGALITY_MIN_HEIGHT)))
             .gap_2()
             .child(ui::section_title(
                 match page.issues.len() {
