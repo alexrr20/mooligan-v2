@@ -10,16 +10,16 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use mooligan_core::buildable::Store;
-use mooligan_core::sync::TokenStore;
-use mooligan_core::{catalog, combos, db, drops, prices, search};
 use rusqlite::Connection;
+use scrollrack_core::buildable::Store;
+use scrollrack_core::sync::TokenStore;
+use scrollrack_core::{catalog, combos, db, drops, prices, search};
 
-/// Mooligan dev CLI.
+/// Scroll Rack dev CLI.
 #[derive(Parser)]
 struct Cli {
     /// Card catalog database path.
-    #[arg(long, global = true, default_value = "data/mooligan.sqlite")]
+    #[arg(long, global = true, default_value = "data/scrollrack.sqlite")]
     db: PathBuf,
     /// User database (decks, collection). Defaults to `user.sqlite` in the
     /// directory of --db.
@@ -62,13 +62,13 @@ enum Command {
         ids: Option<PathBuf>,
     },
     /// Download Commander Spellbook's combos (~36 MB, unless there's nothing
-    /// new), for `mooligan deck combos`.
+    /// new), for `scrollrack deck combos`.
     Combos {
         /// Local `variants.json(.gz)` instead of downloading.
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Search the local catalog, e.g. `mooligan search 't:creature c:g cmc<=3'`.
+    /// Search the local catalog, e.g. `scrollrack search 't:creature c:g cmc<=3'`.
     Search {
         #[arg(allow_hyphen_values = true)]
         query: String,
@@ -118,7 +118,7 @@ enum Kind {
 }
 
 fn main() -> ExitCode {
-    mooligan_core::env::load_dotenv();
+    scrollrack_core::env::load_dotenv();
     match run() {
         Ok(code) => code,
         Err(e) => {

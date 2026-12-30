@@ -17,15 +17,15 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
     TestSupportExt as _, Window, black, div, img, linear_color_stop, linear_gradient, px, white,
 };
-use mooligan_core::collection::{self, Stats};
-use mooligan_core::date;
-use mooligan_core::decks::DeckSummary;
-use mooligan_core::ids::now_ms;
-use mooligan_core::model::{Finish, Marketplace};
-use mooligan_core::news::{Feed, News, OFFICIAL_URL, Story};
-use mooligan_core::prices::{self, Change, Changes};
-use mooligan_core::sets::{CardSet, Featured};
-use mooligan_core::sync::Db as _;
+use scrollrack_core::collection::{self, Stats};
+use scrollrack_core::date;
+use scrollrack_core::decks::DeckSummary;
+use scrollrack_core::ids::now_ms;
+use scrollrack_core::model::{Finish, Marketplace};
+use scrollrack_core::news::{Feed, News, OFFICIAL_URL, Story};
+use scrollrack_core::prices::{self, Change, Changes};
+use scrollrack_core::sets::{CardSet, Featured};
+use scrollrack_core::sync::Db as _;
 
 use crate::account_dialog::ago;
 use crate::app::Tab;

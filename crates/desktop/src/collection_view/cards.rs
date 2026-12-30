@@ -12,9 +12,9 @@ use gpui_kit::{
     ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, img, px, uniform_list,
 };
-use mooligan_core::collection::{CollectionEntry, Sort};
-use mooligan_core::groups::Kind;
-use mooligan_core::model::{Condition, text};
+use scrollrack_core::collection::{CollectionEntry, Sort};
+use scrollrack_core::groups::Kind;
+use scrollrack_core::model::{Condition, text};
 
 use super::{CollectionEvent, CollectionView, Page, Source, State};
 use crate::card_grid::{self, CARD_ASPECT, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP};

@@ -9,3 +9,5 @@ target/
 /tools/scryfall-parity/cache/
 /tools/scryfall-parity/ours.tsv
 /tools/scryfall-parity/request_count.txt
+
+__pycache__/

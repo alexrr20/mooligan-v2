@@ -7,12 +7,12 @@ use std::sync::Barrier;
 use std::thread;
 
 use common::{Call, Server, batch, deck, new_id};
-use mooligan_core::sync::protocol::{
+use scrollrack_core::sync::protocol::{
     Account, COMMENTS_PER_PAGE, Changes, Comment, DeckCardChange, DeckChange, DeckStats, ErrorCode,
     MAX_COMMENT, NewComment, PUBLIC_DECKS_PER_PAGE, PublicDeckSort, PublicDeckSummary,
     PublicDecksRequest, SyncRequest, SyncResponse,
 };
-use mooligan_core::sync::{ApiError, Client, Transport};
+use scrollrack_core::sync::{ApiError, Client, Transport};
 use uuid::Uuid;
 
 fn push(client: &Client, changes: Changes) -> SyncResponse {
@@ -207,7 +207,7 @@ fn a_deck_needs_an_owner_with_a_name() {
     let (bob, _) = server.person("bob");
     let id = publish(&ann, "Burn");
     assert_hidden(&bob, &ann_account, &id);
-    let name = mooligan_core::sync::protocol::ProfileUpdate {
+    let name = scrollrack_core::sync::protocol::ProfileUpdate {
         username: Some("ann".into()),
         ..Default::default()
     };

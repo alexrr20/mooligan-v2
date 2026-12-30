@@ -12,9 +12,9 @@ use gpui_kit::{
     AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
-use mooligan_core::decks::arrange::TypeGroup;
-use mooligan_core::decks::{DeckCard, Slot};
-use mooligan_core::model::{Board, CardSummary};
+use scrollrack_core::decks::arrange::TypeGroup;
+use scrollrack_core::decks::{DeckCard, Slot};
+use scrollrack_core::model::{Board, CardSummary};
 
 use super::{DeckEditor, MAX_RESULTS, Origin, Results, SIDEBAR_WIDTH};
 use crate::card_grid;

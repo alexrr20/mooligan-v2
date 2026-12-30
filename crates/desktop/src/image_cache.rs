@@ -26,7 +26,7 @@ const DOWNLOAD_THREADS: usize = 6;
 const MAX_QUEUED: usize = 300;
 /// Card images are ~100 KB; anything much bigger isn't an image we want.
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-const USER_AGENT: &str = "mooligan/0.1";
+const USER_AGENT: &str = "scrollrack/0.1";
 /// Requests made within this window are served in order; newer windows first.
 /// That way the cards on screen now load before ones scrolled past, and a
 /// grid fills in reading order.
@@ -334,7 +334,7 @@ fn image_dir() -> PathBuf {
     cache_dir().join("images")
 }
 
-/// Where the app keeps what it can download again: `~/Library/Caches/mooligan`
+/// Where the app keeps what it can download again: `~/Library/Caches/scrollrack`
 /// on macOS, the XDG cache dir on Linux, `%LOCALAPPDATA%` on Windows; the temp
 /// dir if none of those is known.
 pub fn cache_dir() -> PathBuf {
@@ -350,7 +350,7 @@ pub fn cache_dir() -> PathBuf {
     } else {
         env("XDG_CACHE_HOME").or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
     };
-    base.unwrap_or_else(std::env::temp_dir).join("mooligan")
+    base.unwrap_or_else(std::env::temp_dir).join("scrollrack")
 }
 
 fn download_worker(queue: &Queue, tx: &mpsc::UnboundedSender<Done>, agent: &ureq::Agent) {
@@ -492,7 +492,7 @@ mod tests {
     /// Never on the real directory: it's the user's.
     #[test]
     fn a_directory_is_measured_and_moved_away() {
-        let root = std::env::temp_dir().join(format!("mooligan-images-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("scrollrack-images-{}", std::process::id()));
         let (dir, old) = (root.join("images"), root.join("images.old"));
         let _ = fs::remove_dir_all(&root);
         assert_eq!(dir_size(&dir), 0);

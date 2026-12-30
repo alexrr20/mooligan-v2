@@ -1,5 +1,5 @@
 //! Decks others can see: listing and reading them, views, likes and comments.
-//! The rules are in [`mooligan_protocol`].
+//! The rules are in [`scrollrack_protocol`].
 //!
 //! # Locks
 //!
@@ -10,7 +10,7 @@
 //! then find the deck gone: none is left on a deleted deck. Rows are removed
 //! in one order everywhere, so that two removals never wait for each other.
 
-use mooligan_protocol::{
+use scrollrack_protocol::{
     COMMENTS_PER_PAGE, Comment, CommentsPage, DeckStats, ErrorCode, MAX_DECK_SEARCH, NewComment,
     OwnDeckStats, PUBLIC_DECKS_PER_PAGE, Person, PublicDeck, PublicDeckSort, PublicDeckSummary,
     PublicDecksPage, PublicDecksRequest, validate::comment_text, validate::is_uuid,
@@ -392,7 +392,7 @@ pub async fn delete_comment(app: &App, user_id: Uuid, key: Key, id: Uuid) -> Api
     Ok(())
 }
 
-/// How the account's public decks are doing, for [`mooligan_protocol::Social`].
+/// How the account's public decks are doing, for [`scrollrack_protocol::Social`].
 pub async fn own_stats(db: &mut PgConnection, user_id: Uuid) -> sqlx::Result<Vec<OwnDeckStats>> {
     let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(concat!(
         "SELECT d.id, ",

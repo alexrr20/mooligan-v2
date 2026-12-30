@@ -74,7 +74,7 @@ Rate limits count requests per address too. Behind Railway's proxy, the connecti
 
    ```
    curl -X POST https://api.yourdomain/v1/auth/code \
-     -H 'x-mooligan-protocol: 6' -H 'content-type: application/json' \
+     -H 'x-scrollrack-protocol: 6' -H 'content-type: application/json' \
      -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7' -d '{"email":"x"}'
    ```
 
@@ -91,19 +91,19 @@ If this is wrong, every sign-in counts as coming from one address (the proxy's) 
 Without touching your own data:
 
 ```
-export MOOLIGAN_SERVER=https://api.yourdomain
-cargo run -p mooligan-cli -- --user-db /tmp/mooligan-test.sqlite account login
-cargo run -p mooligan-cli -- --user-db /tmp/mooligan-test.sqlite account delete
+export SCROLLRACK_SERVER=https://api.yourdomain
+cargo run -p scrollrack-cli -- --user-db /tmp/scrollrack-test.sqlite account login
+cargo run -p scrollrack-cli -- --user-db /tmp/scrollrack-test.sqlite account delete
 ```
 
 Check that the email arrives quickly, and isn't in spam.
 
 ## 6. Building the apps
 
-The apps use the server they were built with, unless `MOOLIGAN_SERVER` or `--server` says otherwise:
+The apps use the server they were built with, unless `SCROLLRACK_SERVER` or `--server` says otherwise:
 
 ```
-MOOLIGAN_SERVER=https://api.yourdomain cargo build --release -p mooligan-desktop -p mooligan-cli
+SCROLLRACK_SERVER=https://api.yourdomain cargo build --release -p scrollrack-desktop -p scrollrack-cli
 ```
 
 Without it, the desktop app shows no account button, and the CLI asks for `--server`.
@@ -147,4 +147,4 @@ Hobby keeps logs for 7 days, less than the backups go back. Save the `deleted ac
 
 ### Accounts
 
-Users can export what the server keeps (`mooligan account export`, or **Export account data** in the app) and delete their account (`mooligan account delete`, or **Delete account** in the app). Deleting removes every row of the account at once; devices keep their local data and are signed out.
+Users can export what the server keeps (`scrollrack account export`, or **Export account data** in the app) and delete their account (`scrollrack account delete`, or **Delete account** in the app). Deleting removes every row of the account at once; devices keep their local data and are signed out.

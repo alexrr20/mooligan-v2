@@ -168,7 +168,7 @@ fn cache_file() -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     std::env::temp_dir()
         .join(format!(
-            "mooligan-news-{}-{}",
+            "scrollrack-news-{}-{}",
             std::process::id(),
             COUNT.fetch_add(1, Ordering::Relaxed)
         ))

@@ -6,12 +6,12 @@ use std::collections::HashSet;
 use std::thread;
 
 use common::{Call, Server, batch, copies, deck, new_id};
-use mooligan_core::sync::protocol::{
+use scrollrack_core::sync::protocol::{
     Changes, DeckCardChange, DeckChange, ErrorCode, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION,
     MAX_PAGE_ROWS, MAX_QUANTITY, SyncRequest, SyncResponse,
 };
-use mooligan_core::sync::{self, Client, Transport, testkit};
-use mooligan_server::App;
+use scrollrack_core::sync::{self, Client, Transport, testkit};
+use scrollrack_server::App;
 use serde_json::json;
 
 fn push(client: &Client, changes: Changes) -> SyncResponse {
@@ -137,12 +137,13 @@ fn parallel_syncs_lose_nothing() {
                         // One slot everyone adds to, one of several others,
                         // and a deck of one's own.
                         for card in [0, 1 + (round as usize + i) % (testkit::CARDS - 1)] {
-                            let slot = mooligan_core::collection::Slot::new(testkit::card_id(card));
-                            mooligan_core::collection::add(&conn, &slot, 1).unwrap();
+                            let slot =
+                                scrollrack_core::collection::Slot::new(testkit::card_id(card));
+                            scrollrack_core::collection::add(&conn, &slot, 1).unwrap();
                         }
                         if round == 0 {
                             let name = format!("Deck {i}");
-                            mooligan_core::decks::create_deck(&conn, &name, None).unwrap();
+                            scrollrack_core::decks::create_deck(&conn, &name, None).unwrap();
                         }
                         sync::sync(&conn, client).unwrap();
                     }

@@ -1,7 +1,7 @@
 # The account server (crates/server). Nothing in it is particular to a host:
 # it listens on $PORT and keeps everything in Postgres.
 #
-#   docker build -t mooligan-server .
+#   docker build -t scrollrack-server .
 #
 # Settings are described in crates/server/src/config.rs.
 
@@ -20,12 +20,12 @@ RUN for crate in core cli desktop; do \
         mkdir -p crates/$crate/src && touch crates/$crate/src/lib.rs crates/$crate/src/main.rs; \
     done
 # No cache mounts: Railway only documents ones with its own service id in them.
-RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p mooligan-server \
-    && cp target/release/mooligan-server /mooligan-server
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked -p scrollrack-server \
+    && cp target/release/scrollrack-server /scrollrack-server
 
 # glibc and nothing else, not even a shell. Runs as `nonroot`.
 FROM gcr.io/distroless/cc-debian13:nonroot
-COPY --from=build /mooligan-server /mooligan-server
+COPY --from=build /scrollrack-server /scrollrack-server
 ENV PORT=8787
 EXPOSE 8787
-ENTRYPOINT ["/mooligan-server"]
+ENTRYPOINT ["/scrollrack-server"]

@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Limited};
-use mooligan_protocol::{
+use scrollrack_protocol::{
     Account, CodeRequest, Comment, CommentsPage, DeckStats, Device, ErrorCode, Export,
     FriendCollectionPage, FriendCollectionRequest, FriendRequestSent, MAX_BODY_BYTES, NewComment,
     NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
@@ -512,7 +512,7 @@ impl<T: DeserializeOwned> FromRequest<App> for Body<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mooligan_protocol::ErrorBody;
+    use scrollrack_protocol::ErrorBody;
 
     #[test]
     fn the_client_is_counted_from_the_end() {

@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 
-use mooligan_protocol::{
+use rusqlite::{Connection, params};
+use scrollrack_protocol::{
     Changes, CollectionRow, DeckCardRow, DeckRow, ErrorBody, ErrorCode, GroupCardRow, GroupRow,
     MAX_PAGE_ROWS, MAX_QUANTITY, SyncRequest, SyncResponse,
 };
-use rusqlite::{Connection, params};
 
 use super::account::{self, CollectionChoice};
 use super::{ApiError, Transport, engine, sync};
@@ -43,7 +43,7 @@ impl Rng {
     }
 }
 
-/// One account's server, following the rules in [`mooligan_protocol`].
+/// One account's server, following the rules in [`scrollrack_protocol`].
 pub struct MemoryServer {
     state: Mutex<State>,
     page_rows: usize,
@@ -396,7 +396,7 @@ pub fn add_test_cards(conn: &Connection) {
     }
 }
 
-pub fn link_device(conn: &Connection, account: &mooligan_protocol::Account) {
+pub fn link_device(conn: &Connection, account: &scrollrack_protocol::Account) {
     account::link(
         conn,
         account,
@@ -614,7 +614,7 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
 /// up with the same data, with nothing left to send and, when `additive`,
 /// with every copy added anywhere.
 pub fn check_convergence<T: Transport>(
-    account: &mooligan_protocol::Account,
+    account: &scrollrack_protocol::Account,
     transports: &[T],
     seed: u64,
     steps: usize,

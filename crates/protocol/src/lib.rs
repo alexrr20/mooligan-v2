@@ -130,7 +130,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// - 6: likewise for whether a deck is public.
 pub const PROTOCOL_VERSION: u32 = 6;
 /// Request header with the client's [`PROTOCOL_VERSION`].
-pub const VERSION_HEADER: &str = "x-mooligan-protocol";
+pub const VERSION_HEADER: &str = "x-scrollrack-protocol";
 
 /// Most copies in one slot.
 pub const MAX_QUANTITY: i64 = 1_000_000;

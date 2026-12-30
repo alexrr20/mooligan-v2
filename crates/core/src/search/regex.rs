@@ -79,7 +79,7 @@ pub(crate) fn translate(pattern: &str, card_name: Option<&str>) -> Result<String
                         // A unique group name per use.
                         Ext::Repeated => {
                             out.push_str(&format!(
-                                "(?:(?<mooliganSmr{repeats}>\\{{(?:{MANA_INNER})\\}})\\k<mooliganSmr{repeats}>)"
+                                "(?:(?<scrollrackSmr{repeats}>\\{{(?:{MANA_INNER})\\}})\\k<scrollrackSmr{repeats}>)"
                             ));
                             repeats += 1;
                         }

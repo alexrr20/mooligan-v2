@@ -5,8 +5,8 @@ mod common;
 use std::thread;
 
 use common::{Call, Server, new_ip};
-use mooligan_core::sync::protocol::{ErrorCode, PROTOCOL_VERSION};
-use mooligan_core::sync::{ApiError, Client};
+use scrollrack_core::sync::protocol::{ErrorCode, PROTOCOL_VERSION};
+use scrollrack_core::sync::{ApiError, Client};
 use serde_json::{Value, json};
 
 /// Something other than `code`.

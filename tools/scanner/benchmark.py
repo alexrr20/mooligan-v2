@@ -27,7 +27,7 @@ def sha(path):
 
 
 def paper_catalog():
-    path = assets.ROOT / "data/mooligan.sqlite"
+    path = assets.ROOT / "data/scrollrack.sqlite"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         (source,) = db.execute("SELECT value FROM meta WHERE key='catalog.source_file'").fetchone()
         rows = db.execute("""

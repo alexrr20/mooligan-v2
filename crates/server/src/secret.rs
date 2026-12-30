@@ -1,7 +1,7 @@
 //! Random values and hashes.
 
 use hmac::{Hmac, KeyInit, Mac};
-use mooligan_protocol::CODE_LENGTH;
+use scrollrack_protocol::CODE_LENGTH;
 use sha2::{Digest, Sha256};
 
 /// Hashes with the server's secret, so that someone with only the database

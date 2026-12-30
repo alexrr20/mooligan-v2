@@ -9,7 +9,7 @@ use gpui_kit::{
     AnyElement, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Svg, TestSupportExt as _, div, px, svg, white,
 };
-use mooligan_core::sync::protocol::DeckStats;
+use scrollrack_core::sync::protocol::DeckStats;
 
 use crate::ui;
 

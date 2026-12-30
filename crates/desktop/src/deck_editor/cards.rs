@@ -16,9 +16,9 @@ use gpui_kit::{
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, WeakEntity, div, px, size,
 };
-use mooligan_core::decks::DeckCard;
-use mooligan_core::decks::arrange::{Group, GroupBy, Section, Sort, SortBy, TypeGroup, arrange};
-use mooligan_core::model::{Board, CardSummary, Finish, text};
+use scrollrack_core::decks::DeckCard;
+use scrollrack_core::decks::arrange::{Group, GroupBy, Section, Sort, SortBy, TypeGroup, arrange};
+use scrollrack_core::model::{Board, CardSummary, Finish, text};
 
 use super::{DeckEditor, SIDEBAR_WIDTH, fading, type_symbol};
 use crate::card_grid::{self, CARD_ASPECT, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP, tiles};

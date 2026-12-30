@@ -11,7 +11,7 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
     div, px, relative,
 };
-use mooligan_core::sync::protocol::MAX_DECK_DESCRIPTION;
+use scrollrack_core::sync::protocol::MAX_DECK_DESCRIPTION;
 
 use super::{DeckEditor, State};
 use crate::dialogs;

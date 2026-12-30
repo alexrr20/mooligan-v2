@@ -38,7 +38,7 @@ After [preparation](README.md), from the repository root run
 tools/scanner/.venv/bin/python tools/scanner/benchmark.py
 ```
 
-[HanClinto's benchmark](https://huggingface.co/datasets/HanClinto/solring-eval/tree/11f4c7ba2201dfc67df88093ed49ca8013f23b14), Cornelius 2.12, Milo 1.0.0, Scryfall MTG index v124 (115,128 faces, 110,988 printings) and Mooligan's `default_cards-20261207T100620.jsonl.gz` (111,114 paper printings). All 21 expected IDs occur in both. The 162 local printings missing from the index match exactly the rows lacking a normal image URL. The index has 36 additional printing IDs.
+[HanClinto's benchmark](https://huggingface.co/datasets/HanClinto/solring-eval/tree/11f4c7ba2201dfc67df88093ed49ca8013f23b14), Cornelius 2.12, Milo 1.0.0, Scryfall MTG index v124 (115,128 faces, 110,988 printings) and Scroll Rack's `default_cards-20261207T100620.jsonl.gz` (111,114 paper printings). All 21 expected IDs occur in both. The 162 local printings missing from the index match exactly the rows lacking a normal image URL. The index has 36 additional printing IDs.
 
 The CSV calls two clips MB1 and PHED. I checked the first frame of each. Both show a lower-left stamp with C18 222 and C21 263 respectively, consistent with the PLST IDs in the catalog. All 32 frames were scored by UUID.
 

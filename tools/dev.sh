@@ -9,4 +9,4 @@ exec watchexec --restart --stop-signal SIGTERM --debounce 300ms \
     --watch crates/desktop --watch crates/core --watch crates/protocol \
     --watch Cargo.toml --watch Cargo.lock \
     --exts rs,svg,png,toml,lock \
-    -- cargo run -p mooligan-desktop -- "$@"
+    -- cargo run -p scrollrack-desktop -- "$@"

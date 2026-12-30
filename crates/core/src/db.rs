@@ -431,7 +431,7 @@ CREATE TABLE sync_collection (
 "#;
 
 /// Friends ([`crate::friends`]): the signed-in account's last
-/// [`mooligan_protocol::Social`], and local, read-only copies of the
+/// [`scrollrack_protocol::Social`], and local, read-only copies of the
 /// collections friends share. Empty while signed out: signing out, or into
 /// another account, deletes every row.
 ///
@@ -441,9 +441,9 @@ CREATE TABLE sync_collection (
 /// `collection_cards`.
 ///
 /// - `social_profile` has at most one row, there once a refresh finished;
-///   `visibility` is a [`mooligan_protocol::Visibility`] key.
+///   `visibility` is a [`scrollrack_protocol::Visibility`] key.
 /// - `friends.shared_version` / `shared_epoch` are the friend's
-///   [`mooligan_protocol::SharedCollection`], both NULL when they don't
+///   [`scrollrack_protocol::SharedCollection`], both NULL when they don't
 ///   share. `collection_cursor` / `collection_epoch` say how far the local
 ///   copy is read (0 and NULL for none), `collection_synced_at` when it was
 ///   last brought up to date (NULL: no copy).
@@ -656,7 +656,7 @@ ALTER TABLE sync_decks ADD COLUMN banner_position INTEGER;
 "#;
 
 /// `public` is whether others can see the deck, once it's synced: see "Public
-/// decks" in [`mooligan_protocol`]. `social_decks` is how the account's public
+/// decks" in [`scrollrack_protocol`]. `social_decks` is how the account's public
 /// decks were doing at the last refresh, one of the tables of
 /// [`USER_SCHEMA_V3`].
 const USER_SCHEMA_V12: &str = r#"
@@ -675,7 +675,7 @@ CREATE TABLE social_decks (
 pub enum UserOpenError {
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
-    /// The catalog to attach doesn't exist (run `mooligan import` first).
+    /// The catalog to attach doesn't exist (run `scrollrack import` first).
     #[error("card catalog not found at {0}")]
     CatalogMissing(std::path::PathBuf),
     #[error("catalog schema is version {found}, this build needs {expected}")]
@@ -909,7 +909,7 @@ mod tests {
 
     fn temp_db(name: &str) -> std::path::PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("mooligan-db-test-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("scrollrack-db-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("catalog.sqlite")

@@ -1,14 +1,14 @@
-//! `mooligan friends …`
+//! `scrollrack friends …`
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use mooligan_core::friends::{self, Snapshot};
-use mooligan_core::sync::protocol::validate::normalize_username;
-use mooligan_core::sync::protocol::{
+use rusqlite::Connection;
+use scrollrack_core::friends::{self, Snapshot};
+use scrollrack_core::sync::protocol::validate::normalize_username;
+use scrollrack_core::sync::protocol::{
     ErrorBody, ErrorCode, FriendRequest, ProfileUpdate, RequestOutcome, Visibility,
 };
-use mooligan_core::sync::{ApiError, Error, TokenStore, account};
-use rusqlite::Connection;
+use scrollrack_core::sync::{ApiError, Error, TokenStore, account};
 
 use crate::account::{connect, explain, time};
 use crate::collection::{SortArg, list_options, print_entry};
@@ -53,7 +53,7 @@ pub enum FriendsCommand {
     /// Stop blocking someone.
     Unblock { username: String },
     /// A friend's collection, if they share it, optionally filtered by a
-    /// search query (same as `mooligan collection list`).
+    /// search query (same as `scrollrack collection list`).
     Collection {
         username: String,
         #[arg(allow_hyphen_values = true)]
@@ -210,7 +210,7 @@ pub fn run(conn: &Connection, tokens: &TokenStore, args: &FriendsArgs) -> Result
             let opts = list_options(query.as_deref(), *sort, *limit);
             let page = match group {
                 Some(group) => {
-                    let see = format!("mooligan friends groups {name}");
+                    let see = format!("scrollrack friends groups {name}");
                     let group = pick_group(&friends::groups(conn, &id)?, group, &see)?;
                     friends::group_cards(conn, &id, &group.id, &opts)?
                 }
@@ -249,7 +249,7 @@ fn refresh_after(conn: &Connection, tokens: &TokenStore) -> Result<()> {
 
 /// What was last fetched.
 fn cached(conn: &Connection) -> Result<Snapshot> {
-    friends::snapshot(conn)?.context("nothing fetched yet; run `mooligan friends` online first")
+    friends::snapshot(conn)?.context("nothing fetched yet; run `scrollrack friends` online first")
 }
 
 /// An error worded like the server's.
@@ -318,7 +318,7 @@ fn visibility_text(visibility: Visibility) -> &'static str {
 fn print_snapshot(s: &Snapshot, offline: bool) {
     match &s.profile.username {
         Some(name) => println!("you are {name}"),
-        None => println!("you have no username yet: `mooligan friends username NAME` picks one"),
+        None => println!("you have no username yet: `scrollrack friends username NAME` picks one"),
     }
     println!("{}", visibility_text(s.profile.collection_visibility));
     if offline {

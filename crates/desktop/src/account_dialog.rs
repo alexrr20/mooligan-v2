@@ -16,9 +16,9 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Task, Window, div,
     px,
 };
-use mooligan_core::ids::now_ms;
-use mooligan_core::sync::account::Link;
-use mooligan_core::sync::protocol::Device;
+use scrollrack_core::ids::now_ms;
+use scrollrack_core::sync::account::Link;
+use scrollrack_core::sync::protocol::Device;
 
 use crate::dialogs;
 use crate::sign_in;
@@ -300,7 +300,7 @@ impl AccountDialog {
         self.exported = None;
         let backend = self.account.read(cx).backend();
         let dir = std::env::home_dir().unwrap_or_default();
-        let chosen = cx.prompt_for_new_path(&dir, Some("mooligan-account.json"));
+        let chosen = cx.prompt_for_new_path(&dir, Some("scrollrack-account.json"));
         self.export = Some(cx.spawn_in(window, async move |this, cx| {
             let path = match chosen.await {
                 Ok(Ok(Some(path))) => path,

@@ -11,10 +11,10 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, div, px,
 };
-use mooligan_core::combos::{Combo, Found, Info, Lack, Near, SITE_URL};
-use mooligan_core::date;
-use mooligan_core::decks::Slot;
-use mooligan_core::model::{Board, CardSummary};
+use scrollrack_core::combos::{Combo, Found, Info, Lack, Near, SITE_URL};
+use scrollrack_core::date;
+use scrollrack_core::decks::Slot;
+use scrollrack_core::model::{Board, CardSummary};
 
 use super::DeckEditor;
 use super::cards::PADDING;
@@ -203,7 +203,7 @@ impl DeckEditor {
                     .text_center()
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        "Mooligan can get the combos Commander Spellbook knows, a download of \
+                        "Scroll Rack can get the combos Commander Spellbook knows, a download of \
                          about 36 MB, and look for them in your decks. That works offline, and \
                          your decks stay on this device.",
                     ),

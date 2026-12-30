@@ -15,8 +15,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div, px,
 };
-use mooligan_core::art::Art;
-use mooligan_core::sync::protocol::{
+use scrollrack_core::art::Art;
+use scrollrack_core::sync::protocol::{
     DeckStats, ErrorCode, MAX_DECK_SEARCH, PublicDeckSort, PublicDeckSummary, PublicDecksRequest,
 };
 

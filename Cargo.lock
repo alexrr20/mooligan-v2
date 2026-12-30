@@ -4882,85 +4882,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mooligan-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "mooligan-core",
- "rusqlite",
- "serde_json",
-]
-
-[[package]]
-name = "mooligan-core"
-version = "0.1.0"
-dependencies = [
- "dotenvy",
- "fancy-regex",
- "flate2",
- "gethostname",
- "keyring",
- "liblzma",
- "mooligan-protocol",
- "roxmltree",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "unicode-normalization",
- "ureq",
- "uuid",
-]
-
-[[package]]
-name = "mooligan-desktop"
-version = "0.1.0"
-dependencies = [
- "clap",
- "futures",
- "gpui-kit",
- "mooligan-core",
- "rusqlite",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "mooligan-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "mooligan-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "getrandom 0.4.4",
- "hmac 0.13.0",
- "http-body-util",
- "mooligan-core",
- "mooligan-protocol",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "thiserror 2.0.21",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "ureq",
- "uuid",
-]
-
-[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7010,6 +6931,85 @@ dependencies = [
  "objc-foundation",
  "objc_id",
  "once_cell",
+]
+
+[[package]]
+name = "scrollrack-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rusqlite",
+ "scrollrack-core",
+ "serde_json",
+]
+
+[[package]]
+name = "scrollrack-core"
+version = "0.1.0"
+dependencies = [
+ "dotenvy",
+ "fancy-regex",
+ "flate2",
+ "gethostname",
+ "keyring",
+ "liblzma",
+ "roxmltree",
+ "rusqlite",
+ "scrollrack-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "scrollrack-desktop"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures",
+ "gpui-kit",
+ "rusqlite",
+ "scrollrack-core",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "scrollrack-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "scrollrack-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "getrandom 0.4.4",
+ "hmac 0.13.0",
+ "http-body-util",
+ "rusqlite",
+ "scrollrack-core",
+ "scrollrack-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+ "uuid",
 ]
 
 [[package]]

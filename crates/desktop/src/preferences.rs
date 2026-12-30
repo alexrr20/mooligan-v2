@@ -5,7 +5,7 @@
 use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{App, Context, Global, Hsla, Rgba, Subscription, Window, rgb};
-use mooligan_core::model::{Marketplace, format};
+use scrollrack_core::model::{Marketplace, format};
 
 use crate::app::Tab;
 use crate::ui::{self, SegmentColors};

@@ -33,13 +33,13 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Svg, Task,
     TestSupportExt as _, Window, div, linear_color_stop, linear_gradient, px, rems, svg,
 };
-use mooligan_core::decklist::Style;
-use mooligan_core::decks::arrange::{GroupBy, Sort, SortBy, TypeGroup};
-use mooligan_core::decks::price::DeckPrice;
-use mooligan_core::decks::shopping::{Missing, missing_copies};
-use mooligan_core::decks::{Deck, DeckCard, Slot};
-use mooligan_core::model::{Board, CardSummary, Finish, Marketplace};
-use mooligan_core::sync::protocol::PublicDeck;
+use scrollrack_core::decklist::Style;
+use scrollrack_core::decks::arrange::{GroupBy, Sort, SortBy, TypeGroup};
+use scrollrack_core::decks::price::DeckPrice;
+use scrollrack_core::decks::shopping::{Missing, missing_copies};
+use scrollrack_core::decks::{Deck, DeckCard, Slot};
+use scrollrack_core::model::{Board, CardSummary, Finish, Marketplace};
+use scrollrack_core::sync::protocol::PublicDeck;
 
 use self::banner::Reposition;
 use self::cards::{Layout, View};
@@ -1257,7 +1257,7 @@ fn type_symbol(kind: TypeGroup, size: f32, color: Hsla) -> Option<Svg> {
 
 fn is_commander_format(format: Option<&str>) -> bool {
     format
-        .and_then(mooligan_core::legality::rules)
+        .and_then(scrollrack_core::legality::rules)
         .is_some_and(|r| r.commander.is_some())
 }
 

@@ -1,18 +1,18 @@
-//! `mooligan account …` and `mooligan sync`
+//! `scrollrack account …` and `scrollrack sync`
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use mooligan_core::sync::account::{self, Conflict};
-use mooligan_core::sync::client::{SERVER_ENV, default_server, device_name};
-use mooligan_core::sync::protocol::{Device, ErrorCode, VerifyResponse};
-use mooligan_core::sync::{
+use rusqlite::Connection;
+use scrollrack_core::sync::account::{self, Conflict};
+use scrollrack_core::sync::client::{SERVER_ENV, default_server, device_name};
+use scrollrack_core::sync::protocol::{Device, ErrorCode, VerifyResponse};
+use scrollrack_core::sync::{
     self, ApiError, Client, CollectionChoice, Error, TokenStore, engine, sign_in, sign_out,
 };
-use mooligan_core::{decks, friends};
-use rusqlite::Connection;
+use scrollrack_core::{decks, friends};
 
 use crate::common::date;
 
@@ -53,7 +53,7 @@ pub struct LoginArgs {
     /// Your email address (default: asks for it).
     #[arg(long)]
     email: Option<String>,
-    /// The account server (default: $MOOLIGAN_SERVER).
+    /// The account server (default: $SCROLLRACK_SERVER).
     #[arg(long, value_name = "URL")]
     server: Option<String>,
     /// If this device and the account both have a collection, add them up.
@@ -130,7 +130,7 @@ fn delete(conn: &Connection, tokens: &TokenStore, confirm: Option<&str>) -> Resu
             eprintln!(
                 "This deletes the account {} and everything the server keeps for it, on \
                  every device. Decks and collection stay on the devices themselves. It can't \
-                 be undone; `mooligan account export` saves a copy first.",
+                 be undone; `scrollrack account export` saves a copy first.",
                 link.email
             );
             ask("Type your email address to delete it: ")?.unwrap_or_default()
@@ -147,7 +147,7 @@ fn delete(conn: &Connection, tokens: &TokenStore, confirm: Option<&str>) -> Resu
     Ok(())
 }
 
-/// `mooligan sync`
+/// `scrollrack sync`
 pub fn sync(conn: &Connection, tokens: &TokenStore) -> Result<()> {
     let outcome = sync::sync_account(conn, tokens).map_err(explain)?;
     println!(
@@ -170,7 +170,7 @@ pub(crate) fn connect(conn: &Connection, tokens: &TokenStore) -> Result<Client> 
 
 pub(crate) fn explain(e: Error) -> anyhow::Error {
     match e {
-        Error::SignedOut => anyhow::anyhow!("not signed in; see `mooligan account login`"),
+        Error::SignedOut => anyhow::anyhow!("not signed in; see `scrollrack account login`"),
         e => e.into(),
     }
 }
@@ -186,7 +186,7 @@ fn login(conn: &Connection, tokens: &TokenStore, args: &LoginArgs) -> Result<()>
         };
         if !over {
             bail!(
-                "already signed in as {}; `mooligan account logout` first to use another account",
+                "already signed in as {}; `scrollrack account logout` first to use another account",
                 link.email
             );
         }
@@ -218,7 +218,7 @@ fn login(conn: &Connection, tokens: &TokenStore, args: &LoginArgs) -> Result<()>
     if let Some(path) = backup {
         println!("your data from before is kept in {}", path.display());
     }
-    sync(conn, tokens).context("signed in, but the first sync failed; run `mooligan sync` later")
+    sync(conn, tokens).context("signed in, but the first sync failed; run `scrollrack sync` later")
 }
 
 fn is_signed_out<T>(result: Result<T, ApiError>) -> bool {
@@ -322,7 +322,7 @@ fn status(conn: &Connection, tokens: &TokenStore) -> Result<()> {
         None => println!("never synced"),
     }
     if engine::has_local_changes(conn)? {
-        println!("there are changes to send; run `mooligan sync`");
+        println!("there are changes to send; run `scrollrack sync`");
     }
     match connect(conn, tokens).and_then(|client| Ok(client.account()?)) {
         Ok(account) => println!(

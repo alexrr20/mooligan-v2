@@ -17,8 +17,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, px, svg, uniform_list,
 };
-use mooligan_core::date;
-use mooligan_core::sets::{self, CardSet, Period};
+use scrollrack_core::date;
+use scrollrack_core::sets::{self, CardSet, Period};
 
 use crate::catalog::Catalog;
 use crate::decks_view::art_key;
@@ -326,7 +326,7 @@ impl Render for SetsView {
             State::Loading => message("Loading sets…", cx),
             State::Failed(e) => message(format!("Couldn't load the sets: {e}"), cx),
             State::Loaded(sets) if sets.is_empty() => message(
-                "The catalog has no set list yet. Download it with `mooligan sets`.",
+                "The catalog has no set list yet. Download it with `scrollrack sets`.",
                 cx,
             ),
             State::Loaded(sets) if self.rows.is_empty() => {

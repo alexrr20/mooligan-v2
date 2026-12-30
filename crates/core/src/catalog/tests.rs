@@ -31,7 +31,7 @@ fn imported() -> Connection {
 
 /// A scratch file path unique to this test process.
 fn temp_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("mooligan-catalog-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("scrollrack-catalog-{}-{name}", std::process::id()))
 }
 
 fn card_id(id_suffix: u8) -> String {

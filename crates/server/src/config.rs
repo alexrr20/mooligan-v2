@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
 use axum::http::HeaderName;
-use mooligan_protocol::MAX_PAGE_ROWS;
+use scrollrack_protocol::MAX_PAGE_ROWS;
 
 use crate::mail::{self, Mailer};
 
@@ -156,7 +156,7 @@ mod tests {
     use super::*;
 
     const GOOD: &[(&str, &str)] = &[
-        ("DATABASE_URL", "postgres://localhost/mooligan"),
+        ("DATABASE_URL", "postgres://localhost/scrollrack"),
         ("AUTH_SECRET", "0123456789abcdef0123456789abcdef"),
         ("EMAIL_PROVIDER", "log"),
     ];

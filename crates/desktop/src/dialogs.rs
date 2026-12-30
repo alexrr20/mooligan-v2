@@ -20,10 +20,10 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use mooligan_core::collection::ImportMode;
-use mooligan_core::deck_sites::{self, Link, SiteDeck};
-use mooligan_core::decklist::{self, Exported, ImportReport, ParsedEntry};
-use mooligan_core::groups::{ImportFrom, Kind};
+use scrollrack_core::collection::ImportMode;
+use scrollrack_core::deck_sites::{self, Link, SiteDeck};
+use scrollrack_core::decklist::{self, Exported, ImportReport, ParsedEntry};
+use scrollrack_core::groups::{ImportFrom, Kind};
 
 use crate::preferences::Preferences;
 use crate::ui::{self, DialogPresentation as _};

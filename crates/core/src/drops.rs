@@ -143,7 +143,7 @@ mod tests {
 
     /// Imports `json`, as a file named after the test.
     fn import_json(conn: &mut Connection, name: &str, json: &str) -> Result<usize, Error> {
-        let file = format!("mooligan-drops-{}-{name}.json", std::process::id());
+        let file = format!("scrollrack-drops-{}-{name}.json", std::process::id());
         let path = std::env::temp_dir().join(file);
         fs::write(&path, json).unwrap();
         let result = import(conn, &path);

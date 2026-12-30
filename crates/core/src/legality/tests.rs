@@ -1574,10 +1574,10 @@ fn reads_real_rows_shape() {
 // Real catalog
 
 fn real_db() -> Option<Connection> {
-    let path = std::env::var("MOOLIGAN_DB")
+    let path = std::env::var("SCROLLRACK_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/scrollrack.sqlite")
         });
     if !path.exists() {
         eprintln!("no database at {}", path.display());
@@ -1629,7 +1629,7 @@ fn timed_check(conn: &Connection, format: &str, deck: &[Entry]) -> Vec<Issue> {
     issues
 }
 
-/// `cargo test --release -p mooligan-core --lib legality::tests::real_db -- --ignored --nocapture`
+/// `cargo test --release -p scrollrack-core --lib legality::tests::real_db -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn real_db_decks() {

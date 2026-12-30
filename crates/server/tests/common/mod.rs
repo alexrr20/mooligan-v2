@@ -9,12 +9,12 @@
 use std::sync::{Arc, Mutex};
 
 use axum::{Json, Router, routing::post};
-use mooligan_core::sync::Client;
-use mooligan_core::sync::protocol::{
+use scrollrack_core::sync::Client;
+use scrollrack_core::sync::protocol::{
     Account, Batch, Changes, CollectionChange, DeckChange, ErrorBody, ErrorCode, GroupCardChange,
     GroupChange, MAX_PAGE_ROWS, PROTOCOL_VERSION, ProfileUpdate, VERSION_HEADER, VerifyResponse,
 };
-use mooligan_server::{App, Config, mail::Mailer};
+use scrollrack_server::{App, Config, mail::Mailer};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, Executor as _, PgConnection};
@@ -51,7 +51,7 @@ impl Server {
         let url = std::env::var("TEST_DATABASE_URL")
             .expect("TEST_DATABASE_URL must be set; run tools/test-server.sh");
         let admin: PgConnectOptions = url.parse().unwrap();
-        let database = format!("mooligan_test_{}", Uuid::now_v7().simple());
+        let database = format!("scrollrack_test_{}", Uuid::now_v7().simple());
         let runtime = Runtime::new().unwrap();
         let mails: Arc<Mutex<Vec<Value>>> = Arc::default();
         let mail_api = runtime.block_on(async {

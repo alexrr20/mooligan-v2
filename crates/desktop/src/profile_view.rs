@@ -16,10 +16,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     black, div, linear_color_stop, linear_gradient, px, rgb, svg, white,
 };
-use mooligan_core::art::Art;
-use mooligan_core::collection::{CollectionEntry, ListOptions, Sort, Stats};
-use mooligan_core::decks::DeckSummary;
-use mooligan_core::model::Marketplace;
+use scrollrack_core::art::Art;
+use scrollrack_core::collection::{CollectionEntry, ListOptions, Sort, Stats};
+use scrollrack_core::decks::DeckSummary;
+use scrollrack_core::model::Marketplace;
 
 use crate::account_dialog;
 use crate::app::Tab;

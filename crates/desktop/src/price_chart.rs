@@ -13,7 +13,7 @@ use gpui_kit::{
     Bounds, Canvas, Corners, Edges, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled as _,
     canvas, fill, linear_color_stop, linear_gradient, point, px, size,
 };
-use mooligan_core::prices::PricePoint;
+use scrollrack_core::prices::PricePoint;
 
 /// Room above and below the line so the stroke and hover dot aren't clipped.
 const INSET_Y: f32 = 8.;

@@ -14,8 +14,8 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
     Window, div, px,
 };
-use mooligan_core::decks::shopping::{self, Cart, Missing};
-use mooligan_core::model::Marketplace;
+use scrollrack_core::decks::shopping::{self, Cart, Missing};
+use scrollrack_core::model::Marketplace;
 
 use crate::preferences::Preferences;
 use crate::ui::{self, DialogPresentation as _};

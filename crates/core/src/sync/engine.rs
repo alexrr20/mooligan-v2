@@ -25,13 +25,13 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use mooligan_protocol::validate::clip;
-use mooligan_protocol::{
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use scrollrack_protocol::validate::clip;
+use scrollrack_protocol::{
     Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
     DeckRow, GroupCardChange, GroupCardRow, GroupChange, GroupRow, MAX_BATCH_CHANGES,
     MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, SyncResponse,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::Error;
 use super::account::Identity;
@@ -302,7 +302,7 @@ pub fn finish(
 /// nor its batch dropped. An error if the round's sign-in isn't the
 /// database's any more.
 ///
-/// [`ErrorCode::Resync`]: mooligan_protocol::ErrorCode::Resync
+/// [`ErrorCode::Resync`]: scrollrack_protocol::ErrorCode::Resync
 pub fn reconcile(
     conn: &Connection,
     round: &Round,

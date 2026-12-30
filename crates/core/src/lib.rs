@@ -1,4 +1,4 @@
-//! Shared domain logic for Mooligan: card catalog, search, decks,
+//! Shared domain logic for Scroll Rack: card catalog, search, decks,
 //! collection, sync and friends. UIs (GPUI desktop, SwiftUI/Compose via
 //! UniFFI) sit on top.
 //!

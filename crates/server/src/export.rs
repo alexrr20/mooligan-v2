@@ -1,6 +1,6 @@
 //! `GET /v1/export`: everything the server keeps for an account.
 
-use mooligan_protocol::{CollectionRow, Export, GivenLike, GroupRow, WrittenComment};
+use scrollrack_protocol::{CollectionRow, Export, GivenLike, GroupRow, WrittenComment};
 use uuid::Uuid;
 
 use crate::auth::{self, Session};

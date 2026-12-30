@@ -146,20 +146,20 @@ A one-time code by email. It works the same in the CLI, on desktop and later on 
 cp .env.example .env                          # points debug builds at the local server
 docker compose up --build                     # server on :8787, Postgres
 docker compose logs server | grep 'sign-in code'
-cargo run -p mooligan-cli -- account login
-cargo run -p mooligan-desktop
+cargo run -p scrollrack-cli -- account login
+cargo run -p scrollrack-desktop
 tools/test-server.sh                          # the server's tests, with a throwaway Postgres
 ```
 
 Debug builds of the apps read `.env` from the current directory or one above it; variables already set win. Release builds ignore it.
 
-Server settings are described in `crates/server/src/config.rs`. `MOOLIGAN_TOKEN_STORE=file` keeps tokens in files instead of the keychain. Setting `MOOLIGAN_SERVER` while building makes that server the default of the build.
+Server settings are described in `crates/server/src/config.rs`. `SCROLLRACK_TOKEN_STORE=file` keeps tokens in files instead of the keychain. Setting `SCROLLRACK_SERVER` while building makes that server the default of the build.
 
 ## Milestones
 
 - **A. Sync engine in the core.** *Done.*
 - **B. Server.** *Done.*
-- **C. Accounts and CLI.** *Done:* `mooligan account login|logout|status|devices` and `mooligan sync`.
+- **C. Accounts and CLI.** *Done:* `scrollrack account login|logout|status|devices` and `scrollrack sync`.
 - **D. Desktop.** *Done.* Syncs on start, on window focus, 3 seconds after an edit, and every minute while open.
 - **E. Going live.** *Built:*
   - account deletion and export, in the CLI and the app;

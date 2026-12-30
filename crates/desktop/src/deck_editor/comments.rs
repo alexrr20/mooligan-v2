@@ -17,9 +17,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     div, px,
 };
-use mooligan_core::ids::{new_id, now_ms};
-use mooligan_core::sync::protocol::validate::comment_text;
-use mooligan_core::sync::protocol::{
+use scrollrack_core::ids::{new_id, now_ms};
+use scrollrack_core::sync::protocol::validate::comment_text;
+use scrollrack_core::sync::protocol::{
     COMMENTS_PER_PAGE, Comment, ErrorCode, MAX_COMMENT, NewComment,
 };
 
@@ -195,7 +195,7 @@ impl Comments {
         &self,
         before: Option<i64>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<mooligan_core::sync::protocol::CommentsPage, Failure>> {
+    ) -> Task<Result<scrollrack_core::sync::protocol::CommentsPage, Failure>> {
         let (owner, deck) = (self.owner.clone(), self.deck.clone());
         self.friends.update(cx, |friends, cx| {
             friends.ask(
