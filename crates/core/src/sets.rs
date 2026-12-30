@@ -117,6 +117,15 @@ pub fn get(conn: &Connection, code: &str) -> rusqlite::Result<Option<CardSet>> {
         .optional()
 }
 
+/// What there is of `set` now, a drop included, if it's still known.
+pub fn current(conn: &Connection, set: &CardSet) -> rusqlite::Result<Option<CardSet>> {
+    if set.is_drop {
+        let drops = drops::list(conn)?;
+        return Ok(drops.into_iter().find(|drop| drop.name == set.name));
+    }
+    get(conn, &set.code)
+}
+
 /// Every printing in `set`, tokens and other extras
 /// included, in collector number order: numerically (`"9"` < `"10"`), then
 /// as text (`"10"` < `"10a"`). Other-language printings are left out.

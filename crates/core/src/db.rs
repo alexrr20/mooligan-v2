@@ -28,6 +28,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(SCHEMA_V8),
 ];
 
+/// In the name of the imported file after an upgrade: what's new in the schema
+/// takes an import to fill, even of the same file. The kind of file is kept.
+const OUTDATED: &str = "outdated";
+
 /// Schema version of a fully migrated database.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
@@ -886,6 +890,14 @@ fn migrate_to(conn: &mut Connection, version: usize) -> rusqlite::Result<()> {
         match step {
             Migration::Sql(sql) => tx.execute_batch(sql)?,
             Migration::Refold => refold(&tx)?,
+        }
+        // There's nothing imported before the first step.
+        if i > 0 {
+            tx.execute(
+                "UPDATE meta SET value = substr(value, 1, instr(value, '-')) || ?1
+                 WHERE key = 'catalog.source_file'",
+                [OUTDATED],
+            )?;
         }
         tx.pragma_update(None, "user_version", i + 1)?;
         tx.commit()?;

@@ -781,6 +781,14 @@ impl ScrollRackApp {
     }
 
     #[cfg(test)]
+    pub fn set_page(&self) -> Option<Entity<SetPage>> {
+        match &self.content {
+            Content::Ready(ready) => ready.set_page.clone(),
+            Content::NoCatalog(_) => None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn editor(&self) -> Option<Entity<DeckEditor>> {
         self.user_views_for_test().editor.clone()
     }

@@ -194,10 +194,12 @@ impl Catalog {
         guard(|| sets::featured(&conn, today, limit)).map_err(|e| e.to_string())
     }
 
-    /// Every card in a set, see [`sets::cards`].
-    pub fn set_cards(&self, set: &CardSet) -> Result<Vec<CardSummary>, String> {
+    /// What there is of a set now, if it's still known, and every card in it,
+    /// see [`sets::cards`].
+    pub fn set_page(&self, set: &CardSet) -> Result<(Option<CardSet>, Vec<CardSummary>), String> {
         let conn = self.lock();
-        guard(|| sets::cards(&conn, set)).map_err(|e| e.to_string())
+        guard(|| Ok::<_, rusqlite::Error>((sets::current(&conn, set)?, sets::cards(&conn, set)?)))
+            .map_err(|e| e.to_string())
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

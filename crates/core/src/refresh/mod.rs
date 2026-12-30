@@ -141,13 +141,30 @@ impl Record {
 pub struct State {
     cards: Record,
     prices: Record,
+    /// When the sets and the drops were last imported, which `scrollrack sets`
+    /// does without the cards. It has no say in what's due.
+    sets: [Option<i64>; 2],
+}
+
+/// When each thing in a catalog was last imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Imported {
+    parts: [Option<i64>; 2],
+    sets: [Option<i64>; 2],
 }
 
 impl State {
     pub fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        let time = |key: &str| -> rusqlite::Result<Option<i64>> {
+            Ok(meta(conn, key)?.and_then(|v| v.parse().ok()))
+        };
         Ok(State {
             cards: Record::read(conn, Part::Cards)?,
             prices: Record::read(conn, Part::Prices)?,
+            sets: [
+                time("catalog.sets_imported_at")?,
+                time("catalog.drops_imported_at")?,
+            ],
         })
     }
 
@@ -158,10 +175,12 @@ impl State {
         }
     }
 
-    /// When each part was last imported: something else than before means that
-    /// the catalog has changed.
-    pub fn imported(&self) -> [Option<i64>; 2] {
-        Part::ALL.map(|part| self.record(part).imported_at)
+    /// Something else than before means that the catalog has changed.
+    pub fn imported(&self) -> Imported {
+        Imported {
+            parts: Part::ALL.map(|part| self.record(part).imported_at),
+            sets: self.sets,
+        }
     }
 
     /// What to update at `now` (Unix seconds).
@@ -256,9 +275,6 @@ pub struct Lock {
     _file: File,
 }
 
-/// Says in the name of the imported file that it was for an older schema.
-const OUTDATED: &str = "outdated";
-
 /// Take the lock for the catalog at `path`, or fail with [`Error::Busy`]. It's an
 /// advisory lock on a file next to it, which the system lets go of when the
 /// holder exits, crashes included.
@@ -302,14 +318,6 @@ pub fn update(
         return Err(Error::Newer);
     }
     let mut conn = db::open(path)?;
-    if (1..db::SCHEMA_VERSION).contains(&found) {
-        // What's new in the schema takes an import, even of the same file.
-        conn.execute(
-            "UPDATE meta SET value = substr(value, 1, instr(value, '-')) || ?1
-             WHERE key = 'catalog.source_file'",
-            [OUTDATED],
-        )?;
-    }
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -335,9 +343,10 @@ fn update_cards(
     downloading(Bytes::default());
     let have = meta(conn, "catalog.source_file")?;
     // More of the same: a catalog with every language keeps them.
-    let kind = (have.as_deref())
-        .and_then(BulkKind::of_file)
-        .unwrap_or(BulkKind::DefaultCards);
+    let kind = match have.as_deref().and_then(BulkKind::of_file) {
+        Some(kind) => kind,
+        None => kind_of_cards(conn)?,
+    };
     let cards = source.cards(kind, have.as_deref(), dir, &mut downloading)?;
     // The cards are worth having without these, and there are those from last
     // time.
@@ -372,6 +381,20 @@ fn update_cards(
         discard(&e, &[file]);
     }
     Ok(true)
+}
+
+/// The kind of file the cards are from, by the cards: a file that wasn't
+/// downloaded here can be called anything.
+fn kind_of_cards(conn: &Connection) -> rusqlite::Result<BulkKind> {
+    let translated: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM cards WHERE is_default = 0)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(match translated {
+        true => BulkKind::AllCards,
+        false => BulkKind::DefaultCards,
+    })
 }
 
 fn update_prices(

@@ -910,8 +910,18 @@ fn print_bracket(
     if clear {
         list.deck = decks::update_deck(conn, &list.deck.id, &update)?;
     }
-    let store = combos::Store::open(store)?;
-    let Some(estimate) = bracket::estimate(conn, Some(&store), &list)? else {
+    let estimate = combos::Store::open(store)
+        .map_err(anyhow::Error::from)
+        .and_then(|store| Ok(bracket::estimate(conn, Some(&store), &list)?));
+    let estimate = match estimate {
+        // What was asked for is done.
+        Err(e) if clear => {
+            eprintln!("warning: can't estimate the bracket: {e:#}");
+            None
+        }
+        estimate => estimate?,
+    };
+    let Some(estimate) = estimate else {
         if clear {
             println!("{} has no bracket", list.deck.name);
             return Ok(());
@@ -1096,6 +1106,13 @@ mod tests {
         assert!(give(Some(Some(Bracket::HighPower))).is_err());
         assert_eq!(list().deck.bracket, Some(Bracket::Clash));
         give(Some(None)).unwrap();
+        assert_eq!(list().deck.bracket, None);
+
+        // Even if the combos can't be read, here as it's a directory.
+        decks::update_deck(&conn, &id, &update).unwrap();
+        let broken = std::env::temp_dir();
+        assert!(print_bracket(&conn, &broken, list(), None).is_err());
+        print_bracket(&conn, &broken, list(), Some(None)).unwrap();
         assert_eq!(list().deck.bracket, None);
     }
 }

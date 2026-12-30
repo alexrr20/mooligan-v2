@@ -15,7 +15,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 use scrollrack_core::catalog::Bytes;
-use scrollrack_core::refresh::{self, Part, Source, Stage, State};
+use scrollrack_core::refresh::{self, Imported, Part, Source, Stage, State};
 
 use crate::catalog::{Catalog, OpenError, guard};
 use crate::preferences::Preferences;
@@ -63,7 +63,7 @@ pub struct CardData {
     /// Whether any of that is about a failure.
     failed: bool,
     /// Of what the views show.
-    imported: Option<[Option<i64>; 2]>,
+    imported: Option<Imported>,
     /// Looking up what's due, or updating it.
     work: Option<Task<()>>,
     /// Until the next look.
@@ -74,13 +74,17 @@ struct GlobalCardData(Entity<CardData>);
 
 impl Global for GlobalCardData {}
 
-/// Without this the card data stays as it is.
+/// Without this the card data stays as it is. Comes before the views load
+/// anything, to notice what changes after that.
 pub fn init(
     source: Arc<dyn Source + Send + Sync>,
     path: PathBuf,
     catalog: Option<Catalog>,
     cx: &mut App,
 ) {
+    let imported = (catalog.as_ref())
+        .and_then(|catalog| catalog.refresh_state().ok())
+        .map(|state| state.imported());
     let data = cx.new(|cx| {
         cx.observe_global::<Preferences>(CardData::preferences_changed)
             .detach();
@@ -92,7 +96,7 @@ pub fn init(
             running: None,
             notes: Default::default(),
             failed: false,
-            imported: None,
+            imported,
             work: None,
             timer: None,
         };

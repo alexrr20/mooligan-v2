@@ -92,13 +92,14 @@ impl SetPage {
         self.load = Some(run(
             cx,
             move || {
-                let cards = catalog.set_cards(&shown)?;
+                let (set, cards) = catalog.set_page(&shown)?;
                 let prices = Marketplace::ALL.map(|m| (m, sets::price(&cards, m)));
-                Ok::<_, String>((cards, prices.to_vec()))
+                Ok::<_, String>((set.unwrap_or(shown), cards, prices.to_vec()))
             },
             |this, result, cx| {
                 this.state = match result {
-                    Ok((cards, prices)) => {
+                    Ok((set, cards, prices)) => {
+                        this.set = set;
                         let count = cards.len();
                         this.grid
                             .update(cx, |grid, cx| grid.update_cards(Arc::from(cards), cx));
@@ -109,6 +110,11 @@ impl SetPage {
                 cx.notify();
             },
         ));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self) -> &CardSet {
+        &self.set
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {

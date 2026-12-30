@@ -7143,6 +7143,45 @@ fn new_sets_show_up_on_their_own(cx: &mut TestAppContext) {
     ui.sees("$45.00");
 }
 
+/// Imports from elsewhere show up without anything being due.
+#[gpui_kit::test]
+fn what_scrollrack_imports_shows_up(cx: &mut TestAppContext) {
+    let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    ui.click_id(("tabs", 5usize));
+    assert!(!ui.has("set-tst"));
+    let catalog = db::open(ui.dir.join("catalog.sqlite")).unwrap();
+    let note = |key: &str, at: i64| {
+        let sql = "INSERT OR REPLACE INTO meta VALUES (?1, ?2)";
+        catalog.execute(sql, [key, &at.to_string()]).unwrap();
+    };
+    // Between the start and the first look.
+    let sql = "INSERT INTO sets (code, name, set_type, released_at)
+               VALUES ('tst', 'Test Set', 'expansion', '2998-01-01')";
+    catalog.execute(sql, []).unwrap();
+    note("catalog.imported_at", refresh::now());
+    note("prices.imported_at", refresh::now());
+    ui.wait(11.);
+    assert!(ui.has("set-tst"));
+    ui.click("set-tst");
+    let shown = |ui: &mut Ui| {
+        ui.frame();
+        let page = ui.app.read_with(ui.cx, |app, _| app.set_page().unwrap());
+        page.read_with(ui.cx, |page, _| {
+            let set = page.set();
+            (set.name.clone(), set.released_at.clone().unwrap())
+        })
+    };
+    assert_eq!(shown(&mut ui), ("Test Set".into(), "2998-01-01".into()));
+
+    // Only the sets, on the page that's open.
+    let sql = "UPDATE sets SET name = 'Renamed Set', released_at = '2999-02-01'";
+    catalog.execute(sql, []).unwrap();
+    note("catalog.sets_imported_at", refresh::now());
+    ui.wait(3601.);
+    assert_eq!(shown(&mut ui), ("Renamed Set".into(), "2999-02-01".into()));
+    assert_eq!(source.take(), [""; 0]);
+}
+
 #[gpui_kit::test]
 fn a_search_is_done_again_with_new_cards(cx: &mut TestAppContext) {
     let (mut ui, _, _) = with_new_cards(cx, Setup::default());

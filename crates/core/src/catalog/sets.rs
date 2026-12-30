@@ -131,6 +131,7 @@ pub(super) fn import_sets(conn: &mut Connection, path: &Path) -> Result<usize, E
             [source],
         )?;
     }
+    super::note_import(&tx, "catalog.sets_imported_at")?;
     tx.commit()?;
     Ok(n)
 }

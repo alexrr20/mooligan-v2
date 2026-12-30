@@ -5,7 +5,11 @@ use super::*;
 const NOW: i64 = 1_798_600_000;
 
 fn state(cards: Record, prices: Record) -> State {
-    State { cards, prices }
+    State {
+        cards,
+        prices,
+        ..State::default()
+    }
 }
 
 fn imported(at: i64) -> Record {
@@ -230,7 +234,7 @@ fn updates_what_is_new() {
     assert!(place.update(&source, Part::Cards).unwrap());
     assert_eq!(place.count("cards"), 3);
     assert_eq!(place.count("price_history"), 1, "left alone");
-    assert!(place.state().imported() >= before);
+    assert!(place.state().imported().parts >= before.parts);
 }
 
 #[test]
@@ -247,7 +251,7 @@ fn a_look_without_news_is_not_an_import() {
     .unwrap();
     assert_eq!(place.state().due(now()), Part::ALL);
     assert!(!place.update(&source, Part::Cards).unwrap());
-    assert_eq!(place.state().imported()[0], Some(old));
+    assert_eq!(place.state().imported().parts[0], Some(old));
     assert_eq!(place.state().due(now()), [Part::Prices]);
 }
 
@@ -296,6 +300,47 @@ fn a_catalog_keeps_its_kind_of_cards() {
 }
 
 #[test]
+fn a_file_of_any_name_keeps_its_languages() {
+    let place = Place::new("languages");
+    let source = Made::default();
+    let file = place.0.join("bulk.json");
+    let import = |langs: &[&str]| {
+        let cards = langs.iter().map(|lang| {
+            serde_json::json!({
+                "id": format!("card-{lang}"), "name": "Card", "lang": lang,
+                "layout": "normal", "set": "one", "set_name": "One", "rarity": "rare",
+                "collector_number": "1", "released_at": "2026-01-01",
+            })
+        });
+        fs::write(&file, serde_json::Value::from_iter(cards).to_string()).unwrap();
+        catalog::import_file(&mut db::open(place.catalog()).unwrap(), &file).unwrap();
+        place.update(&source, Part::Cards).unwrap();
+        source.asked.take()[0].0
+    };
+    assert_eq!(import(&["en", "ja"]), BulkKind::AllCards);
+    assert_eq!(import(&["en"]), BulkKind::DefaultCards);
+}
+
+#[test]
+fn a_set_list_alone_is_a_change_but_not_an_update() {
+    let place = Place::new("sets");
+    let source = Made::default();
+    place.update(&source, Part::Cards).unwrap();
+    let conn = db::open(place.catalog()).unwrap();
+    let change = |key: &str| {
+        let before = place.state();
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?1, '1')", [key])
+            .unwrap();
+        let after = place.state();
+        assert_ne!(after.imported(), before.imported());
+        assert_eq!(after.cards, before.cards);
+    };
+    assert!(place.state().sets[0].is_some());
+    change("catalog.sets_imported_at");
+    change("catalog.drops_imported_at");
+}
+
+#[test]
 fn an_outdated_catalog_is_imported_again() {
     let place = Place::new("outdated");
     let source = Made::default();
@@ -314,6 +359,23 @@ fn an_outdated_catalog_is_imported_again() {
     assert!(place.update(&source, Part::Cards).unwrap());
     let have = Some("default_cards-outdated".to_string());
     assert_eq!(source.asked.take(), [(BulkKind::DefaultCards, have)]);
+    assert!(!place.update(&source, Part::Cards).unwrap());
+}
+
+#[test]
+fn a_catalog_upgraded_elsewhere_is_imported_again() {
+    let place = Place::new("upgraded");
+    let source = Made::default();
+    db::create_outdated(&place.catalog())
+        .unwrap()
+        .execute(
+            "INSERT INTO meta VALUES ('catalog.source_file', 'default_cards-0.jsonl.gz')",
+            [],
+        )
+        .unwrap();
+    // As `scrollrack search` does.
+    drop(db::open(place.catalog()).unwrap());
+    assert!(place.update(&source, Part::Cards).unwrap());
     assert!(!place.update(&source, Part::Cards).unwrap());
 }
 

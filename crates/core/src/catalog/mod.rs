@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, Transaction};
 
 use crate::date;
 
@@ -92,6 +92,15 @@ impl BulkKind {
         let (kind, _) = name.split_once('-')?;
         all.into_iter().find(|k| k.scryfall_type() == kind)
     }
+}
+
+/// Note in `meta` that something was imported just now, as part of the import.
+pub(crate) fn note_import(tx: &Transaction, key: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        [key, &crate::refresh::now().to_string()],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -190,7 +199,7 @@ pub fn newest_sets_file(dir: &Path) -> Option<PathBuf> {
 /// Replace the `sets` table with the sets in a Scryfall set list JSON file
 /// (the `/sets` response), returning how many were stored. Codes are stored
 /// lowercase. The cards are left alone. Also writes the `meta` row
-/// `catalog.sets_source_file`.
+/// `catalog.sets_source_file` and `catalog.sets_imported_at`.
 pub fn import_sets(conn: &mut Connection, path: &Path) -> Result<usize, Error> {
     sets::import_sets(conn, path)
 }
