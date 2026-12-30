@@ -1,10 +1,12 @@
 //! One deck: its cards in one of several views ([`cards`]), the tokens they
 //! need ([`tokens`]), its combos ([`combos`]) and its primer ([`primer`]), under a [`banner`] and beside
-//! its mana curve, legality issues and a search box to add cards ([`sidebar`]).
+//! its mana curve, legality issues, [`bracket`] and a search box to add cards
+//! ([`sidebar`]).
 //! With an account, it can be made public, for others to like and comment on
 //! ([`social`], [`comments`]).
 
 mod banner;
+mod bracket;
 mod cards;
 mod combos;
 mod comments;
@@ -33,6 +35,7 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Svg, Task,
     TestSupportExt as _, Window, div, linear_color_stop, linear_gradient, px, rems, svg,
 };
+use scrollrack_core::bracket::Estimate;
 use scrollrack_core::decklist::Style;
 use scrollrack_core::decks::arrange::{GroupBy, Sort, SortBy, TypeGroup};
 use scrollrack_core::decks::price::DeckPrice;
@@ -176,6 +179,8 @@ pub struct DeckEditor {
     /// Since they were first looked at.
     comments: Option<Entity<Comments>>,
     state: State,
+    /// Of the deck as it was loaded.
+    bracket: Result<Option<Estimate>, String>,
     revision: Revision,
     load: Option<Task<()>>,
     search: Entity<InputState>,
@@ -288,6 +293,7 @@ impl DeckEditor {
             standing: None,
             comments: None,
             state: State::Loading,
+            bracket: Ok(None),
             revision: Revision::current(cx),
             load: None,
             search,
@@ -444,6 +450,12 @@ impl DeckEditor {
         let id = self.deck_id.clone();
         let preview = self.preview.clone();
         let market = Preferences::current(cx).marketplace;
+        // Those of two cards count for the bracket.
+        let combos = Combos::global(cx).map(|combos| {
+            let combos = combos.read(cx);
+            self.combos.version = combos.version;
+            combos.store.clone()
+        });
         self.load = Some(run(
             cx,
             move || {
@@ -451,9 +463,14 @@ impl DeckEditor {
                     Some(preview) => (preview.load)(&user, market).map(Some),
                     None => user.deck_page(&id, market),
                 };
-                (page, View::load(&user))
+                let bracket = match &page {
+                    Ok(Some(page)) => user.bracket(combos.as_deref(), &page.list),
+                    _ => Ok(None),
+                };
+                (page, bracket, View::load(&user))
             },
-            |this, (result, view), cx| {
+            |this, (result, bracket, view), cx| {
+                this.bracket = bracket;
                 // Later it's what was picked here.
                 if !matches!(this.state, State::Loaded(_)) {
                     this.view = view;

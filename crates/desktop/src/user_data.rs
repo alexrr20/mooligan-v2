@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task, Window};
 use rusqlite::Connection;
 use scrollrack_core::art::{self, Art};
+use scrollrack_core::bracket::{self, Bracket, Estimate};
 use scrollrack_core::buildable::{self, Found, Pool, Search, Site, Store};
 use scrollrack_core::collection::{
     self, CollectionEntry, CollectionPage, ImportMode, ListOptions, Slot, Stats,
@@ -308,6 +309,17 @@ impl UserData {
         })
     }
 
+    /// The bracket a deck is likely in; `None` if they aren't for it. `store` is
+    /// as for [`Self::combos`], if there are any.
+    pub fn bracket(&self, store: Option<&Path>, list: &DeckList) -> Result<Option<Estimate>> {
+        call!(self, |c| {
+            // Opening it would make it.
+            let store = store.filter(|path| path.exists());
+            let store = store.map(combos::Store::open).transpose()?;
+            bracket::estimate(c, store.as_ref(), list)
+        })
+    }
+
     pub fn deck(&self, id: &str) -> Result<Option<DeckList>> {
         call!(self, |c| decks::deck(c, id))
     }
@@ -419,6 +431,15 @@ impl UserData {
     /// whose prices.
     pub fn missing_cards(&self, id: &str, market: Marketplace) -> Result<Vec<Missing>> {
         call!(self, |c| missing_cards(c, id, market))
+    }
+
+    /// Say which bracket the deck is; `None` goes back to the estimate.
+    pub fn set_deck_bracket(&self, id: &str, bracket: Option<Bracket>) -> Result<()> {
+        let update = DeckUpdate {
+            bracket: Some(bracket),
+            ..Default::default()
+        };
+        call!(self, |c| decks::update_deck(c, id, &update).map(drop))
     }
 
     /// Let everyone with an account see the deck, or only the user.

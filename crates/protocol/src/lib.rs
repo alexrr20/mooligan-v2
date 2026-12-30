@@ -128,7 +128,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// - 4: decks have banners. As with groups, ignoring them would lose them.
 /// - 5: likewise for what part of a banner shows.
 /// - 6: likewise for whether a deck is public.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// - 7: likewise for the bracket picked for a deck.
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Request header with the client's [`PROTOCOL_VERSION`].
 pub const VERSION_HEADER: &str = "x-scrollrack-protocol";
 
@@ -144,6 +145,8 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DECK_NAME: usize = 500;
 /// See [`DeckChange::banner_position`].
 pub const MAX_BANNER_POSITION: i64 = 1000;
+/// Commander brackets, by number.
+pub const BRACKETS: std::ops::RangeInclusive<i64> = 1..=5;
 /// In characters.
 pub const MAX_DECK_DESCRIPTION: usize = 20_000;
 /// In characters.
@@ -409,6 +412,14 @@ pub struct DeckChange {
         deserialize_with = "present"
     )]
     pub banner_position: Option<Option<i64>>,
+    /// The Commander bracket picked for the deck, one of [`BRACKETS`].
+    /// `Some(None)` (JSON `null`) goes back to none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub bracket: Option<Option<i64>>,
     /// Whether others can see it. A new deck is private.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
@@ -517,6 +528,9 @@ pub struct DeckRow {
     pub description: String,
     pub banner_card_id: Option<String>,
     pub banner_position: Option<i64>,
+    /// The Commander bracket picked for it, one of [`BRACKETS`].
+    #[serde(default)]
+    pub bracket: Option<i64>,
     /// Whether others can see it.
     #[serde(default)]
     pub public: bool,
@@ -919,6 +933,7 @@ mod tests {
             description: None,
             banner_card_id: Some(None),
             banner_position: Some(None),
+            bracket: Some(None),
             public: None,
             deleted: false,
             created_at: 0,

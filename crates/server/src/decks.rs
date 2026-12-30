@@ -149,8 +149,8 @@ pub async fn read(app: &App, reader: Uuid, key: Key) -> ApiResult<PublicDeck> {
     let mut tx = app.db.begin_with(READ_ONLY).await?;
     let username = visible(&mut tx, reader, key, Hold::No).await?;
     let deck: Deck = sqlx::query_as(
-        "SELECT id, name, format, description, banner_card_id, banner_position, public, deleted,
-                created_at, updated_at
+        "SELECT id, name, format, description, banner_card_id, banner_position, bracket, public,
+                deleted, created_at, updated_at
          FROM decks WHERE user_id = $1 AND id = $2",
     )
     .bind(key.owner)

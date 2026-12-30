@@ -339,6 +339,7 @@ pub fn deck(id: &str, name: &str) -> DeckChange {
         description: None,
         banner_card_id: None,
         banner_position: None,
+        bracket: None,
         public: None,
         deleted: false,
         created_at: 1,

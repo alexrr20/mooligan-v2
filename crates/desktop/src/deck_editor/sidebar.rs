@@ -1,5 +1,5 @@
-//! Beside the deck: its mana curve, legality issues, and a search box to add
-//! cards, or what's known of a deck that isn't the user's.
+//! Beside the deck: its mana curve, legality issues, bracket, and a search box
+//! to add cards, or what's known of a deck that isn't the user's.
 
 use std::collections::HashMap;
 
@@ -29,6 +29,12 @@ const CURVE_BUCKETS: usize = 8;
 const CURVE_HEIGHT: f32 = 44.;
 /// In windows shorter than this, the search results need its room.
 const CURVE_MIN_HEIGHT: f32 = 680.;
+/// The same, for what puts the deck in its bracket, and by how much every
+/// legality issue but the first adds to it.
+const FOUND_MIN_HEIGHT: f32 = 820.;
+const ISSUE_HEIGHT: f32 = 40.;
+/// Of all the legality issues; the rest scroll.
+const ISSUES_HEIGHT: f32 = 220.;
 
 impl DeckEditor {
     pub(super) fn render_sidebar(
@@ -38,9 +44,13 @@ impl DeckEditor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let curve = (window.viewport_size().height >= px(CURVE_MIN_HEIGHT))
+        let height = window.viewport_size().height;
+        let curve = (height >= px(CURVE_MIN_HEIGHT))
             .then(|| mana_curve(&page.list.cards, cx))
             .flatten();
+        let issues = page.issues.len().saturating_sub(1) as f32 * ISSUE_HEIGHT;
+        let found_height = FOUND_MIN_HEIGHT + issues.min(ISSUES_HEIGHT);
+        let bracket = self.render_bracket(page.list.deck.bracket, height >= px(found_height), cx);
         let boards: &[(&str, Board)] = &[
             ("Main", Board::Main),
             ("Side", Board::Sideboard),
@@ -141,6 +151,7 @@ impl DeckEditor {
             .gap_6()
             .children(curve)
             .child(self.render_legality(page, cx))
+            .children(bracket)
             .when_some(self.preview.clone(), |sidebar, preview| {
                 sidebar.children(render_about(&preview.origin, cx))
             })
@@ -271,7 +282,7 @@ impl DeckEditor {
             Some(_) => v_flex()
                 .id("legality-issues")
                 .w_full()
-                .max_h(px(220.))
+                .max_h(px(ISSUES_HEIGHT))
                 .overflow_y_scroll()
                 .gap_1()
                 .children(page.issues.iter().map(|issue| {
@@ -301,45 +312,8 @@ impl DeckEditor {
                 cx,
             ))
             .child(body)
-            .children(game_changers(page, cx))
             .into_any_element()
     }
-}
-
-/// How many game changers a Commander deck plays, and the brackets that allow
-/// as many. Without a format it's only said of a deck that has some; in other
-/// formats they mean nothing.
-fn game_changers(page: &DeckPage, cx: &App) -> Option<AnyElement> {
-    let copies: u32 = (page.list.cards.iter())
-        .filter(|c| matches!(c.board, Board::Main | Board::Commander))
-        .filter(|c| c.card.as_ref().is_some_and(|c| c.game_changer))
-        .map(|c| c.quantity)
-        .sum();
-    match page.list.deck.format.as_deref() {
-        Some("commander") => {}
-        None if copies > 0 => {}
-        _ => return None,
-    }
-    let count = match copies {
-        0 => "No game changers".to_string(),
-        n => ui::plural(n, "game changer", "game changers"),
-    };
-    let brackets = match copies {
-        0 => "Any bracket",
-        1..=3 => "Bracket 3 or higher",
-        _ => "Bracket 4 or higher",
-    };
-    let line = h_flex()
-        .id("deck-game-changers")
-        .gap_2()
-        .child(Label::new(count).text_sm())
-        .child(
-            Label::new(brackets)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        )
-        .test_support();
-    Some(line.into_any_element())
 }
 
 /// Bars of the main deck's (and commander's) non-land cards by mana value,

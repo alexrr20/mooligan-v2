@@ -296,6 +296,47 @@ impl Store {
         Ok(found)
     }
 
+    /// The combos of two cards and nothing else of which a deck has both, the
+    /// most popular first, going by Oracle ids.
+    pub(super) fn pairs(
+        &self,
+        copies: &HashMap<&str, u32>,
+        commanders: &BTreeSet<&str>,
+    ) -> rusqlite::Result<Vec<Row>> {
+        let json = |ids: Vec<&str>| serde_json::Value::from(ids).to_string();
+        self.conn
+            .prepare_cached(
+                "SELECT c.id, c.identity, c.formats, c.popularity,
+                        min(k.oracle_id), max(k.oracle_id)
+                 FROM json_each(?1) deck
+                 JOIN cards k ON k.oracle_id = deck.value
+                 JOIN pieces p ON p.card = k.id
+                 JOIN combos c ON c.id = p.combo
+                 WHERE c.pieces = 2 AND p.quantity = 1
+                   AND (NOT p.commander OR k.oracle_id IN (SELECT value FROM json_each(?2)))
+                   AND NOT EXISTS (SELECT 1 FROM needs n WHERE n.combo = c.id)
+                 GROUP BY c.id HAVING count(*) = 2
+                 ORDER BY c.popularity DESC, c.id",
+            )?
+            .query_map(
+                [
+                    json(copies.keys().copied().collect()),
+                    json(commanders.iter().copied().collect()),
+                ],
+                |r| {
+                    Ok(Row {
+                        id: r.get(0)?,
+                        identity: r.get(1)?,
+                        formats: r.get(2)?,
+                        popularity: r.get(3)?,
+                        cards: vec![(r.get(4)?, 1), (r.get(5)?, 1)],
+                        missing: None,
+                    })
+                },
+            )?
+            .collect()
+    }
+
     /// The one card of a combo that isn't among `has`, with its Oracle id and
     /// the copies there are in the deck. `None` if adding one isn't what it
     /// takes: it needs more, or has to be the commander.

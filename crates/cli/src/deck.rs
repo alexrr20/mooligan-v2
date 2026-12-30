@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use rusqlite::Connection;
+use scrollrack_core::bracket::{self, Bracket};
 use scrollrack_core::buildable::{self, Archidekt, Match, Pool, Search, Store};
 use scrollrack_core::combos::{self, Combo, Lack};
 use scrollrack_core::deck_sites::Having;
@@ -158,6 +159,15 @@ pub enum DeckCommand {
         /// Show this many cards that would add combos.
         #[arg(long, default_value_t = 10)]
         near: usize,
+    },
+    /// Estimate a Commander deck's bracket, or say which it is. Takes two-card
+    /// combos into account once `scrollrack combos` got them.
+    Bracket {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+        /// The bracket to give the deck, 1 to 5, or `none` to go by the
+        /// estimate again.
+        bracket: Option<String>,
     },
     /// Check a deck's legality (exit code 1 when it isn't legal).
     Check {
@@ -393,6 +403,11 @@ pub fn run(
         DeckCommand::Combos { deck, steps, near } => {
             let list = load(conn, &find_deck(conn, deck)?)?;
             list_combos(conn, &stores.combos, &list, *steps, *near)?;
+        }
+        DeckCommand::Bracket { deck, bracket } => {
+            let list = load(conn, &find_deck(conn, deck)?)?;
+            let pick = bracket.as_deref().map(parse_bracket).transpose()?;
+            print_bracket(conn, &stores.combos, list, pick)?;
         }
         DeckCommand::Check { deck, format } => {
             let deck = find_deck(conn, deck)?;
@@ -865,6 +880,75 @@ fn with(combo: &Combo) -> String {
     let cards = combo.cards.iter().map(|c| c.name.clone());
     let kinds = combo.kinds.iter().map(|kind| format!("[{kind}]"));
     cards.chain(kinds).collect::<Vec<_>>().join(" + ")
+}
+
+/// `None` for "none".
+fn parse_bracket(bracket: &str) -> Result<Option<Bracket>> {
+    if bracket.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let known = bracket.parse().ok().and_then(Bracket::from_number);
+    match known {
+        Some(bracket) => Ok(Some(bracket)),
+        None => bail!("{bracket:?} isn't a bracket: use 1 to 5, or none"),
+    }
+}
+
+/// Give the deck the bracket `pick` first, if there's one.
+fn print_bracket(
+    conn: &Connection,
+    store: &Path,
+    mut list: DeckList,
+    pick: Option<Option<Bracket>>,
+) -> Result<()> {
+    let store = combos::Store::open(store)?;
+    let Some(estimate) = bracket::estimate(conn, Some(&store), &list)? else {
+        bail!("{} isn't a Commander deck, or has no cards", list.deck.name);
+    };
+    if pick.is_some() {
+        let update = DeckUpdate {
+            bracket: pick,
+            ..Default::default()
+        };
+        list.deck = decks::update_deck(conn, &list.deck.id, &update)?;
+    }
+    let called = |b: Bracket| format!("{}, {}", b.number(), b.name());
+    let picked = list.deck.bracket;
+    let bracket = picked.unwrap_or(estimate.bracket);
+    println!("Bracket {}", called(bracket));
+    println!("{}", bracket.pace());
+    if picked.is_some() {
+        println!("picked; by its cards it's {}", called(estimate.bracket));
+    }
+    for found in &estimate.found {
+        let least = match found.least {
+            Bracket::Battlecruiser => "any bracket".to_string(),
+            Bracket::Unlimited => "bracket 5".to_string(),
+            least => format!("bracket {} or higher", least.number()),
+        };
+        println!("\n{}: {least}", found.title());
+        for what in &found.what {
+            println!("  {what}");
+        }
+    }
+    let over = estimate.too_much_for(bracket);
+    if !over.is_empty() {
+        eprintln!(
+            "\nthe cards don't match bracket {}: {}",
+            bracket.number(),
+            over.join(", ")
+        );
+    }
+    if !estimate.combos_known {
+        eprintln!("\ntwo-card combos aren't counted; run `scrollrack combos` to get them");
+    }
+    eprintln!(
+        "\nan estimate of the lowest bracket for these cards, by the rules of {}; how the deck \
+         is meant to play can put it higher\n{}",
+        bracket::SINCE,
+        bracket::URL
+    );
+    Ok(())
 }
 
 fn check(conn: &Connection, list: &DeckList, format: &str) -> Result<Vec<Issue>> {

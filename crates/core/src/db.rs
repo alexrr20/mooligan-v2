@@ -296,6 +296,7 @@ const USER_MIGRATIONS: &[&str] = &[
     USER_SCHEMA_V10,
     USER_SCHEMA_V11,
     USER_SCHEMA_V12,
+    USER_SCHEMA_V13,
 ];
 
 /// Schema version of a fully migrated user database.
@@ -668,6 +669,13 @@ CREATE TABLE social_decks (
     likes    INTEGER NOT NULL,
     comments INTEGER NOT NULL
 ) WITHOUT ROWID;
+"#;
+
+/// `bracket` is the number of the Commander bracket picked for the deck; NULL to
+/// go by [`crate::bracket::estimate`].
+const USER_SCHEMA_V13: &str = r#"
+ALTER TABLE decks ADD COLUMN bracket INTEGER;
+ALTER TABLE sync_decks ADD COLUMN bracket INTEGER;
 "#;
 
 /// Why [`open_user`] failed.

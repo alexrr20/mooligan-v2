@@ -9,6 +9,7 @@ use scrollrack_protocol::{
 use super::account::{self, CollectionChoice, Conflict};
 use super::testkit::*;
 use super::*;
+use crate::bracket::Bracket;
 use crate::collection::{self, Slot};
 use crate::decks::{self, DeckUpdate};
 use crate::groups::{self, Kind};
@@ -239,6 +240,52 @@ fn whether_a_deck_is_public_syncs_like_its_name() {
     sync(&b, &server).unwrap();
     sync(&a, &server).unwrap();
     assert!(!is_public(&a, &deck));
+}
+
+#[test]
+fn the_bracket_picked_for_a_deck_syncs_like_its_name() {
+    let server = MemoryServer::default();
+    let (a, b) = (signed_in(), signed_in());
+    let deck = decks::create_deck(&a, "Theme", Some("commander"))
+        .unwrap()
+        .id;
+    let pick = |conn: &Connection, bracket| {
+        let update = DeckUpdate {
+            bracket: Some(bracket),
+            ..Default::default()
+        };
+        decks::update_deck(conn, &deck, &update).unwrap();
+    };
+    let picked = |conn: &Connection| decks::deck(conn, &deck).unwrap().unwrap().deck.bracket;
+    // With a new deck, and to another device.
+    pick(&a, Some(Bracket::Exhibition));
+    sync(&a, &server).unwrap();
+    sync(&b, &server).unwrap();
+    assert_eq!(picked(&b), Some(Bracket::Exhibition));
+
+    pick(&a, Some(Bracket::Clash));
+    let round = engine::begin(&a, &me(&a)).unwrap();
+    let change = &round.batch.as_ref().unwrap().changes.decks[0];
+    assert_eq!(
+        (change.bracket, change.name.as_deref()),
+        (Some(Some(3)), None)
+    );
+    sync(&a, &server).unwrap();
+    // A rename elsewhere meanwhile doesn't undo it.
+    let update = DeckUpdate {
+        name: Some("Chairs".into()),
+        ..Default::default()
+    };
+    decks::update_deck(&b, &deck, &update).unwrap();
+    for conn in [&b, &a] {
+        sync(conn, &server).unwrap();
+        assert_eq!(picked(conn), Some(Bracket::Clash));
+    }
+
+    pick(&b, None);
+    sync(&b, &server).unwrap();
+    sync(&a, &server).unwrap();
+    assert_eq!(picked(&a), None);
 }
 
 #[test]
