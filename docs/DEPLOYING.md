@@ -1,17 +1,20 @@
 # Deploying the account server
 
-The server runs on [Railway](https://railway.com), on the Hobby plan: the container from the `Dockerfile` and a Postgres database, in one project. Email goes through Cloudflare Email Service, and Cloudflare also serves the domain's DNS.
+The server runs on [Railway](https://railway.com), on the Hobby plan: the container from the `Dockerfile` and a Postgres database, in one project. Email goes through [Resend](https://resend.com), and Cloudflare serves the domain's DNS.
 
-Cost, from Railway's pricing in December 2026: $5 a month, which includes $5 of usage. Memory is $10 per GB a month, CPU $20 per vCPU, storage $0.15 per GB and outgoing traffic $0.05 per GB. The server uses about 10 MB of memory, so with few users the total should stay within the $5; check the usage page after the first week. Email is billed by Cloudflare.
+Cost, from Railway's pricing in December 2026: $5 a month, which includes $5 of usage. Memory is $10 per GB a month, CPU $20 per vCPU, storage $0.15 per GB and outgoing traffic $0.05 per GB. The server uses about 10 MB of memory, so with few users the total should stay within the $5; check the usage page after the first week. Email is free up to 100 a day and 3,000 a month, on Resend's free plan; the next one is $20 a month.
 
 The Free plan is only good for a trial: it has no custom domain for the server, no choice of region, and it sleeps when idle.
 
 ## 1. Email
 
 1. Put the domain's DNS on Cloudflare.
-2. In Cloudflare, onboard the domain for **Email Sending** (Email Service). Cloudflare adds the SPF and DKIM records itself.
-3. Create an API token with the **Email Sending: Edit** permission, for that account only.
-4. Note the account id (on the account's overview page) and choose the sender, e.g. `codes@yourdomain`.
+2. In Resend, add the domain, in the region **Ireland (eu-west-1)**. **Sign in to Cloudflare** there adds the DNS records by itself. If you add them by hand, any CNAME has to be **DNS only** (grey cloud).
+3. Wait until Resend shows the domain as verified: usually minutes, at most 72 hours. Leave open and click tracking off.
+4. Create an API key that can only send (**Sending access**), for that domain only.
+5. Choose the sender, e.g. `codes@yourdomain`. It has to be on the verified domain.
+
+The server can also send through Cloudflare Email Service, which needs the Workers Paid plan (about $5 a month, with 3,000 emails, then $0.35 per 1,000): cheaper than Resend once the free plan is too small. Onboard the domain for **Email Sending**, create an API token with only the **Email Sending: Edit** permission, and set `EMAIL_PROVIDER` to `cloudflare`, with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` instead of `RESEND_API_KEY`.
 
 ## 2. Server and database
 
@@ -40,16 +43,15 @@ Railway's settings are made in its dashboard. (Its config file, `railway.toml`, 
    |---|---|
    | `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` |
    | `AUTH_SECRET` | the output of `openssl rand -hex 32` |
-   | `EMAIL_PROVIDER` | `cloudflare` |
+   | `EMAIL_PROVIDER` | `resend` |
    | `EMAIL_FROM` | the sender from step 1 |
-   | `CLOUDFLARE_ACCOUNT_ID` | from step 1 |
-   | `CLOUDFLARE_API_TOKEN` | from step 1 |
-   | `EMAIL_DAILY_LIMIT` | `500` |
+   | `RESEND_API_KEY` | from step 1 |
+   | `EMAIL_DAILY_LIMIT` | `90` |
    | `CLIENT_IP_HEADER` | `x-real-ip` |
    | `CLIENT_IP_HOPS` | `1` |
    | `RUST_LOG` | `info` |
 
-   Railway sets `PORT` itself. Seal `AUTH_SECRET` and `CLOUDFLARE_API_TOKEN` (**⋮ → Seal**) to hide them for good, after saving the secret in a password manager. Changing `AUTH_SECRET` ends sign-ins under way and resets the rate limits; signed-in devices stay.
+   Railway sets `PORT` itself. Seal `AUTH_SECRET` and `RESEND_API_KEY` (**⋮ → Seal**) to hide them for good, after saving the secret in a password manager. Changing `AUTH_SECRET` ends sign-ins under way and resets the rate limits; signed-in devices stay.
 4. **Deploy**. The first build takes a few minutes. The server creates its tables when it starts. It logs that the connection to Postgres isn't verified: that's expected, as it stays on Railway's private network.
 
 ### Spending
@@ -120,7 +122,9 @@ A change to the protocol that old apps can't follow means raising `PROTOCOL_VERS
 
 ### Limits
 
-Registration is open, so `EMAIL_DAILY_LIMIT` (500) caps the emails sent per day, to anyone. When it's reached, sign-ins wait until it resets, and the log says `the daily limit of … emails is reached`. Raise it if real use gets near it.
+Registration is open, so `EMAIL_DAILY_LIMIT` (90; 500 if unset) caps the emails sent per day, to anyone. When it's reached, sign-ins wait until it resets, and the log says `the daily limit of … emails is reached`. If real use gets near it, move to a paid plan and raise it: Resend's free plan refuses more than 100 a day. Its month allows 3,000, so 90 every day would reach that too.
+
+Resend's day starts at midnight UTC and the server's with the first email, so a burst can still reach Resend's limit first. Sign-ins then say the email couldn't be sent, and the log says `daily_quota_exceeded`.
 
 Each account can hold 2,000 decks and 200,000 collection entries and deck slots, 400,000 counting emptied ones, plus 1,000 groups with as many cards (`MAX_DECKS` and the others in `crates/protocol`). A device that goes past this keeps its data and says the account is full; removals still sync.
 

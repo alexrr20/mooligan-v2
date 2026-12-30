@@ -2,7 +2,7 @@
 
 Plan for roadmap step 4. Status: **milestones A to D are built, and E is ready to deploy** (December 2026). What's left of E needs accounts and a domain: see "Before going live".
 
-Decided: our own sync endpoint instead of Electric, sign-in by email code, registration open to anyone, hosting on Railway with email through Cloudflare. How to deploy is in [DEPLOYING.md](DEPLOYING.md).
+Decided: our own sync endpoint instead of Electric, sign-in by email code, registration open to anyone, hosting on Railway with email through Resend. How to deploy is in [DEPLOYING.md](DEPLOYING.md).
 
 ## Goal
 
@@ -134,7 +134,7 @@ New crates: `crates/protocol` (request and response types shared by client and s
 
 ### Sign-in
 
-A one-time code by email. It works the same in the CLI, on desktop and later on iOS, with no passwords to store or reset. The server can send through Cloudflare's email API; in development it prints the code.
+A one-time code by email. It works the same in the CLI, on desktop and later on iOS, with no passwords to store or reset. The server can send through Resend or Cloudflare; in development it prints the code.
 
 - Codes are short-lived, single-use and limited in attempts. Requests are rate-limited per email and per IP, and responses don't reveal whether an account exists.
 - Each device gets a random token. The server stores only its hash; the client keeps it in the OS keychain.
@@ -173,7 +173,7 @@ Server settings are described in `crates/server/src/config.rs`. `SCROLLRACK_TOKE
 These need accounts, a domain and a deploy; [DEPLOYING.md](DEPLOYING.md) has the steps.
 
 - Set up the server and database on Railway; add the domain.
-- Onboard the sending domain in Cloudflare and send a real email. Only a fake mail server was tested.
+- Verify the sending domain in Resend and send a real email. Only a fake mail server was tested.
 - Check that Railway's proxy replaces an `X-Real-IP` header the client made up. Railway doesn't document it.
 - Check that the Hobby plan has point-in-time recovery, and turn on backups.
 - Do one test restore, with `tools/after-restore.sql`.
@@ -190,4 +190,4 @@ These need accounts, a domain and a deploy; [DEPLOYING.md](DEPLOYING.md) has the
 
 ## Hosting
 
-Railway runs the server and Postgres, on its Hobby plan: $5 a month including $5 of usage, which should cover a few users, always on, in Amsterdam. Backups have to be turned on; with point-in-time recovery they reach back about 4 weeks. The alternatives were Render (about $13 a month plus storage, restorable to any point in the last 3 days without setup), Cloudflare Containers with Neon Postgres (from $5, two providers, slow first request after sleeping) and an own server (from about €5.50 plus VAT, backups and updates up to us). Cloudflare handles DNS and email. Prices are from the providers' pages in December 2026.
+Railway runs the server and Postgres, on its Hobby plan: $5 a month including $5 of usage, which should cover a few users, always on, in Amsterdam. Backups have to be turned on; with point-in-time recovery they reach back about 4 weeks. The alternatives were Render (about $13 a month plus storage, restorable to any point in the last 3 days without setup), Cloudflare Containers with Neon Postgres (from $5, two providers, slow first request after sleeping) and an own server (from about €5.50 plus VAT, backups and updates up to us). Cloudflare handles DNS. Resend sends the email, as its free plan is enough for a few users; Cloudflare's email needs a paid plan. Prices are from the providers' pages in December 2026.

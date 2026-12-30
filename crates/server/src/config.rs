@@ -83,18 +83,27 @@ impl Config {
         if auth_secret.len() < MIN_SECRET {
             return Err(Invalid("AUTH_SECRET", "use at least 32 characters"));
         }
+        let sender = || {
+            let from = require("EMAIL_FROM", "the sender's address")?;
+            if !from.contains('@') {
+                return Err(Invalid("EMAIL_FROM", "expected an email address"));
+            }
+            Ok(from)
+        };
         let mailer = match require(
             "EMAIL_PROVIDER",
-            "`cloudflare`, or `log` to only write codes to the log (development)",
+            "`resend` or `cloudflare`, or `log` to only write codes to the log (development)",
         )?
         .as_str()
         {
             "log" => Mailer::Log,
+            "resend" => {
+                let from = sender()?;
+                let key = require("RESEND_API_KEY", "needed to send email")?;
+                Mailer::resend(mail::RESEND_API, key, from)
+            }
             "cloudflare" => {
-                let from = require("EMAIL_FROM", "the sender's address")?;
-                if !from.contains('@') {
-                    return Err(Invalid("EMAIL_FROM", "expected an email address"));
-                }
+                let from = sender()?;
                 let account = require("CLOUDFLARE_ACCOUNT_ID", "needed to send email")?;
                 if !account.bytes().all(|b| b.is_ascii_alphanumeric()) {
                     return Err(Invalid(
@@ -105,7 +114,12 @@ impl Config {
                 let token = require("CLOUDFLARE_API_TOKEN", "needed to send email")?;
                 Mailer::cloudflare(mail::CLOUDFLARE_API, &account, token, from)
             }
-            _ => return Err(Invalid("EMAIL_PROVIDER", "expected `cloudflare` or `log`")),
+            _ => {
+                return Err(Invalid(
+                    "EMAIL_PROVIDER",
+                    "expected `resend`, `cloudflare` or `log`",
+                ));
+            }
         };
         let email_daily_limit = number(var("EMAIL_DAILY_LIMIT"), 500)
             .filter(|n| (1..=1_000_000).contains(n))
@@ -216,14 +230,22 @@ mod tests {
     }
 
     #[test]
-    fn cloudflare_needs_all_its_settings() {
-        let all = [
+    fn email_providers_need_all_their_settings() {
+        needs_all(&[
+            ("EMAIL_PROVIDER", "resend"),
+            ("EMAIL_FROM", "codes@example.com"),
+            ("RESEND_API_KEY", "k"),
+        ]);
+        needs_all(&[
             ("EMAIL_PROVIDER", "cloudflare"),
             ("EMAIL_FROM", "codes@example.com"),
             ("CLOUDFLARE_ACCOUNT_ID", "abc123"),
             ("CLOUDFLARE_API_TOKEN", "t"),
-        ];
-        assert!(read(&all).is_ok());
+        ]);
+    }
+
+    fn needs_all(all: &[(&str, &str)]) {
+        assert!(read(all).is_ok());
         for missing in 1..all.len() {
             let mut some = all.to_vec();
             let (name, _) = some.remove(missing);
