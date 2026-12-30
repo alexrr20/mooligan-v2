@@ -9,8 +9,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     Styled as _, Subscription, Task, Window, div, px,
 };
-use mooligan_core::date;
-use mooligan_core::sets::CardSet;
+use scrollrack_core::date;
+use scrollrack_core::sets::CardSet;
 
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::Catalog;
@@ -171,9 +171,9 @@ impl Render for SetPage {
         let body = match &self.state {
             State::Loading => message("Loading cards…", cx),
             State::Failed(e) => message(format!("Couldn't load the cards: {e}"), cx),
-            // The set list can be newer than the cards (`mooligan sets`).
+            // The set list can be newer than the cards (`scrollrack sets`).
             State::Loaded(0) => message(
-                "The catalog has no cards from this set yet. Get the latest with `mooligan import`.",
+                "The catalog has no cards from this set yet. Get the latest with `scrollrack import`.",
                 cx,
             ),
             State::Loaded(_) => div()

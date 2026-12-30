@@ -15,7 +15,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, anchored, deferred, div, img, linear_color_stop,
     linear_gradient, px, rgb, uniform_list,
 };
-use mooligan_core::model::{CardSummary, Finish};
+use scrollrack_core::model::{CardSummary, Finish};
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;

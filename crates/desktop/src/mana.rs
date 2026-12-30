@@ -13,7 +13,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, RenderImage, Rgba, Styled as _, StyledText, SvgSize, Window,
     canvas, div, point, px, rgb, size,
 };
-use mooligan_core::model::color;
+use scrollrack_core::model::color;
 
 use crate::ui::svg_aspect;
 

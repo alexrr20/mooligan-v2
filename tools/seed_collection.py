@@ -1,7 +1,7 @@
 """Replace the local collection with a realistic, larger one (~1500 unique cards).
 
 Usage: python3 seed_collection.py <data dir>
-Picks real paper printings from mooligan.sqlite and writes user.sqlite.
+Picks real paper printings from scrollrack.sqlite and writes user.sqlite.
 """
 import json
 import os
@@ -15,7 +15,7 @@ DATA = sys.argv[1]
 TARGET_UNIQUE = 1500
 rng = random.Random(20261225)
 
-cat = sqlite3.connect(os.path.join(DATA, "mooligan.sqlite"))
+cat = sqlite3.connect(os.path.join(DATA, "scrollrack.sqlite"))
 cat.row_factory = sqlite3.Row
 user = sqlite3.connect(os.path.join(DATA, "user.sqlite"))
 

@@ -14,7 +14,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Styled as _, TestSupportExt as _, Window, canvas, div,
     linear_color_stop, linear_gradient, px, relative,
 };
-use mooligan_core::decks::MAX_BANNER_POSITION;
+use scrollrack_core::decks::MAX_BANNER_POSITION;
 
 use super::{DeckEditor, State};
 use crate::art_picker::{self, Purpose, art_banner};

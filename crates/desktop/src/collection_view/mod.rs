@@ -26,9 +26,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, px,
 };
-use mooligan_core::collection::{CollectionEntry, ListOptions, Slot, Sort};
-use mooligan_core::decklist::Style;
-use mooligan_core::groups::{Added, Group, GroupSummary, Kind};
+use scrollrack_core::collection::{CollectionEntry, ListOptions, Slot, Sort};
+use scrollrack_core::decklist::Style;
+use scrollrack_core::groups::{Added, Group, GroupSummary, Kind};
 
 use self::cards::Layout;
 use crate::dialogs::{self, ImportTarget};

@@ -12,7 +12,7 @@ For a group, distinguish **missing from this box** from **need to buy**. If the 
 
 ## A. Prove the match offline
 
-**First deliverable** — a proposed CLI command, `mooligan discover --lists <directory> --format pauper --max-missing 5`. Read one exported list per file. Add `--group <id>` to restrict the pool. Return a ranked list, source filenames and rejected-list diagnostics without writing to the user database.
+**First deliverable** — a proposed CLI command, `scrollrack discover --lists <directory> --format pauper --max-missing 5`. Read one exported list per file. Add `--group <id>` to restrict the pool. Return a ranked list, source filenames and rejected-list diagnostics without writing to the user database.
 
 - [ ] Add `crates/core/src/discovery/` and a thin CLI command. Reuse [decklist parsing and resolution](../crates/core/src/decklist/mod.rs) and extract the [importer's commander handling](../crates/core/src/decks/mod.rs) for unsaved lists. Reject unreadable required lines, unresolved identities, unsupported required boards and empty decks. A partial import must never score as complete.
 - [ ] Normalize each candidate to format, title, source reference and rows of `(board, oracle_id, quantity)`. Keep a valid printing ID for [legality checks](../crates/core/src/legality/mod.rs) and saving. Combine repeated rows. Validate the full list once per catalog and rules version. Separate failed or unknown checks from recommendations. Flag companion conditions the checker cannot verify.
@@ -52,7 +52,7 @@ The likely JavaScript reference is [MarioMH8/moxfield-api](https://github.com/Ma
 - [ ] If redistribution is covered, run one catalog builder for all installations. Prefer an approved bulk feed when available. Otherwise request one public search page each for Pauper and Commander. Use summary IDs and revisions to skip unchanged lists. Prioritize scheduled visibility checks, then new or changed budget lists, rotating commanders and archetypes to diversify the sample.
 - [ ] Keep provider credentials on the builder. Publish compact versioned snapshots with source links. Devices check a small manifest at most daily when updates are enabled and download only changed versions. Never send collections, group contents or personalized queries upstream.
 
-**Proposed pilot limits per provider** — these are Mooligan's starting limits. Apply any stricter provider instructions.
+**Proposed pilot limits per provider** — these are Scroll Rack's starting limits. Apply any stricter provider instructions.
 
 | Control | Starting value |
 |---|---|

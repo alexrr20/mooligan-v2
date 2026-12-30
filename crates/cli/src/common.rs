@@ -4,11 +4,11 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use mooligan_core::cards;
-use mooligan_core::deck_sites::{self, SiteDeck};
-use mooligan_core::decklist::{self, ImportReport};
-use mooligan_core::model::{Finish, color};
 use rusqlite::Connection;
+use scrollrack_core::cards;
+use scrollrack_core::deck_sites::{self, SiteDeck};
+use scrollrack_core::decklist::{self, ImportReport};
+use scrollrack_core::model::{Finish, color};
 
 /// A card named on the command line, resolved to a catalog printing.
 pub struct CardRef {

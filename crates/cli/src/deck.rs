@@ -1,21 +1,21 @@
-//! `mooligan deck …`
+//! `scrollrack deck …`
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
-use mooligan_core::buildable::{self, Archidekt, Match, Pool, Search, Store};
-use mooligan_core::combos::{self, Combo, Lack};
-use mooligan_core::deck_sites::Having;
-use mooligan_core::decklist::{self, Style};
-use mooligan_core::decks::shopping::{self, Cart};
-use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot};
-use mooligan_core::friends;
-use mooligan_core::legality::{self, Issue};
-use mooligan_core::model::{Board, Finish, Marketplace, format};
-use mooligan_core::sync::{Error, TokenStore, account};
 use rusqlite::Connection;
+use scrollrack_core::buildable::{self, Archidekt, Match, Pool, Search, Store};
+use scrollrack_core::combos::{self, Combo, Lack};
+use scrollrack_core::deck_sites::Having;
+use scrollrack_core::decklist::{self, Style};
+use scrollrack_core::decks::shopping::{self, Cart};
+use scrollrack_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot};
+use scrollrack_core::friends;
+use scrollrack_core::legality::{self, Issue};
+use scrollrack_core::model::{Board, Finish, Marketplace, format};
+use scrollrack_core::sync::{Error, TokenStore, account};
 
 use crate::account::{connect, explain, sync, time};
 use crate::common::{
@@ -148,7 +148,7 @@ pub enum DeckCommand {
         deck: String,
     },
     /// List the combos in a deck, and the cards that would add more. Get them
-    /// with `mooligan combos` first.
+    /// with `scrollrack combos` first.
     Combos {
         /// Deck id, unambiguous id prefix, or name.
         deck: String,
@@ -432,7 +432,7 @@ pub fn run(
             let profile = connect(conn, tokens)?.social()?.profile;
             if profile.username.is_none() {
                 bail!(
-                    "pick a username first, to publish decks under: `mooligan friends username NAME`"
+                    "pick a username first, to publish decks under: `scrollrack friends username NAME`"
                 );
             }
             set_public(conn, tokens, &deck, true)?;
@@ -474,7 +474,7 @@ fn set_public(conn: &Connection, tokens: &TokenStore, deck: &Deck, public: bool)
     sync(conn, tokens).with_context(|| {
         let now = if public { "private" } else { "public" };
         format!(
-            "the server hasn't heard yet, so {} is still {now} there; `mooligan sync` tries again",
+            "the server hasn't heard yet, so {} is still {now} there; `scrollrack sync` tries again",
             deck.name
         )
     })
@@ -509,7 +509,7 @@ fn find_deck(conn: &Connection, query: &str) -> Result<Deck> {
         })
         .collect();
     match matches.as_slice() {
-        [] => bail!("no deck matches `{q}` (see `mooligan deck list`)"),
+        [] => bail!("no deck matches `{q}` (see `scrollrack deck list`)"),
         [d] => Ok((*d).clone()),
         many => {
             let list: Vec<String> = many
@@ -545,7 +545,7 @@ pub fn prefix_len(ids: &[&str]) -> usize {
 fn list(conn: &Connection) -> Result<()> {
     let all = decks::list_decks(conn)?;
     if all.is_empty() {
-        eprintln!("no decks (create one with `mooligan deck new` or `mooligan deck import`)");
+        eprintln!("no decks (create one with `scrollrack deck new` or `scrollrack deck import`)");
         return Ok(());
     }
     let ids: Vec<&str> = all.iter().map(|d| d.deck.id.as_str()).collect();
@@ -700,7 +700,7 @@ fn find_more(conn: &Connection, store: &Path, pool: Pool, commander: Option<&str
         Some(commander) => Search::led_by(Archidekt, decks, conn, pool, commander)?,
         None => {
             if pool.is_empty() {
-                bail!("there are no cards to build with; see `mooligan collection import`");
+                bail!("there are no cards to build with; see `scrollrack collection import`");
             }
             Search::new(Archidekt, decks, conn, pool)?
         }
@@ -783,7 +783,7 @@ fn list_found(decks: &[Match], limit: usize, market: Marketplace) {
 
 fn list_tokens(conn: &Connection, deck: &Deck) -> Result<()> {
     let Some(tokens) = decks::tokens::tokens(conn, &deck.id)? else {
-        bail!("the catalog has no tokens yet; run `mooligan import` again");
+        bail!("the catalog has no tokens yet; run `scrollrack import` again");
     };
     if tokens.is_empty() {
         println!("{} needs no tokens.", deck.name);
@@ -809,7 +809,7 @@ fn list_combos(
 ) -> Result<()> {
     let store = combos::Store::open(store)?;
     let Some(info) = store.info()? else {
-        bail!("there are no combos yet; run `mooligan combos` to get them");
+        bail!("there are no combos yet; run `scrollrack combos` to get them");
     };
     let found = combos::find(conn, &store, list)?;
     match found.included.len() {

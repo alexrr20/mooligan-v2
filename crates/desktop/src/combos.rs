@@ -1,5 +1,5 @@
 //! Commander Spellbook's combos, for the decks: getting them, which goes on
-//! whatever is shown meanwhile. See [`mooligan_core::combos`].
+//! whatever is shown meanwhile. See [`scrollrack_core::combos`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
-use mooligan_core::combos::{self, Source, Store};
+use scrollrack_core::combos::{self, Source, Store};
 
 use crate::catalog::guard;
 

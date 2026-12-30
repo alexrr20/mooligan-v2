@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use mooligan_protocol::{
+use scrollrack_protocol::{
     Account, CodeRequest, Comment, CommentsPage, DeckStats, Device, ErrorBody, ErrorCode, Export,
     FriendCollectionPage, FriendCollectionRequest, FriendRequestSent, MAX_DEVICE_NAME, NewComment,
     NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
@@ -14,12 +14,12 @@ use mooligan_protocol::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use mooligan_protocol::{MAX_USERNAME, MIN_USERNAME};
+use scrollrack_protocol::{MAX_USERNAME, MIN_USERNAME};
 
 use super::Transport;
 
 /// Overrides the server to use, e.g. `http://localhost:8787`.
-pub const SERVER_ENV: &str = "MOOLIGAN_SERVER";
+pub const SERVER_ENV: &str = "SCROLLRACK_SERVER";
 
 /// Largest response read. A full page is about 1.5 MB, more with long deck
 /// descriptions.
@@ -56,7 +56,7 @@ fn describe(body: &ErrorBody) -> String {
         ErrorCode::Unauthorized => "this device is signed out; sign in again".into(),
         ErrorCode::RateLimited => "too many attempts; wait a while and try again".into(),
         ErrorCode::UpdateRequired => {
-            "this version of Mooligan is too old to sync; please update".into()
+            "this version of Scroll Rack is too old to sync; please update".into()
         }
         ErrorCode::EmailFailed => "the email couldn't be sent; try again later".into(),
         ErrorCode::Resync => "the server was restored from a backup; sync again".into(),
@@ -87,7 +87,7 @@ fn describe(body: &ErrorBody) -> String {
 pub fn default_server() -> Option<String> {
     std::env::var(SERVER_ENV)
         .ok()
-        .or_else(|| option_env!("MOOLIGAN_SERVER").map(Into::into))
+        .or_else(|| option_env!("SCROLLRACK_SERVER").map(Into::into))
         .filter(|s| !s.trim().is_empty())
 }
 
@@ -332,7 +332,7 @@ impl Client {
         let request = request
             .header(
                 "User-Agent",
-                concat!("Mooligan/", env!("CARGO_PKG_VERSION")),
+                concat!("ScrollRack/", env!("CARGO_PKG_VERSION")),
             )
             .header(VERSION_HEADER, PROTOCOL_VERSION.to_string());
         match &self.token {

@@ -15,7 +15,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, StyledText, Subscription, Task, UnderlineStyle,
     Window, div, px,
 };
-use mooligan_core::model::CardSummary;
+use scrollrack_core::model::CardSummary;
 
 use crate::catalog::{Catalog, RESULT_LIMIT, SearchError, SearchResults};
 use crate::query_box;

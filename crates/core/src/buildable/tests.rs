@@ -55,7 +55,7 @@ impl TempStore {
     fn new() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mooligan-decks-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scrollrack-decks-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         TempStore(dir)
     }
@@ -668,11 +668,11 @@ fn old_decks_are_forgotten() {
     assert_eq!((count("decks"), count("cards")), (0, 0));
 }
 
-/// `cargo test --release -p mooligan-core -- --ignored --nocapture every_card`
+/// `cargo test --release -p scrollrack-core -- --ignored --nocapture every_card`
 #[test]
 #[ignore = "needs the real catalog, and measures"]
 fn every_card_there_is() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/mooligan.sqlite");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/scrollrack.sqlite");
     let conn = crate::db::open_read_only(path).unwrap();
     let copies: HashMap<String, u32> = conn
         .prepare("SELECT DISTINCT coalesce(oracle_id, id), 1 FROM cards")

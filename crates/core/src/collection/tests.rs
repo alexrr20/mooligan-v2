@@ -632,20 +632,20 @@ fn export_lists_printings_and_finishes() {
 }
 
 /// Smoke test on the real catalog with a scratch user database:
-/// `cargo test --release -p mooligan-core collection_real_db -- --ignored --nocapture`.
+/// `cargo test --release -p scrollrack-core collection_real_db -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn collection_real_db() {
-    let catalog = std::env::var("MOOLIGAN_DB")
+    let catalog = std::env::var("SCROLLRACK_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/scrollrack.sqlite")
         });
     if !catalog.exists() {
         eprintln!("no database at {}", catalog.display());
         return;
     }
-    let dir = std::env::temp_dir().join(format!("mooligan-coll-bench-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-coll-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let conn = crate::db::open_user(dir.join("user.sqlite"), &catalog).unwrap();

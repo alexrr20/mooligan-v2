@@ -18,9 +18,9 @@ use gpui_kit::{
     Subscription, Task, TimedTransformation, Transformation, Window, div, linear_color_stop,
     linear_gradient, point, px, radians, rgb, size, svg, white,
 };
-use mooligan_core::sync::CollectionChoice;
-use mooligan_core::sync::account::Conflict;
-use mooligan_core::sync::protocol::CODE_LENGTH;
+use scrollrack_core::sync::CollectionChoice;
+use scrollrack_core::sync::account::Conflict;
+use scrollrack_core::sync::protocol::CODE_LENGTH;
 
 use crate::app::TITLE_BAR_HEIGHT;
 use crate::sync::{AccountEvent, AccountSync, PendingSignIn};
@@ -576,7 +576,7 @@ impl Render for SignInPage {
                                 .text_color(white()),
                         )
                         .child(
-                            Label::new("Mooligan")
+                            Label::new("Scroll Rack")
                                 .line_height(px(28.))
                                 .text_color(white()),
                         ),

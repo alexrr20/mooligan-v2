@@ -1416,14 +1416,14 @@ fn blank_query_and_errors() {
 }
 
 /// Timings against the real catalog, if imported. Run with
-/// `cargo test --release -p mooligan-core real_db_bench -- --ignored --nocapture`.
+/// `cargo test --release -p scrollrack-core real_db_bench -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn real_db_bench() {
-    let path = std::env::var("MOOLIGAN_DB")
+    let path = std::env::var("SCROLLRACK_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/scrollrack.sqlite")
         });
     if !path.exists() {
         eprintln!("no database at {}", path.display());
@@ -2073,11 +2073,11 @@ fn sets_blocks_groups_dates_and_in() {
 /// Result counts and names for parity checks against Scryfall. Reads one
 /// query per line from `PARITY_QUERIES` (a file), prints
 /// `query\tcount\tid|set|cn|name;…` (all results, in order) per line.
-/// `cargo test --release -p mooligan-core parity_dump -- --ignored --nocapture`
+/// `cargo test --release -p scrollrack-core parity_dump -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn parity_dump() {
-    let Ok(db) = std::env::var("MOOLIGAN_DB") else {
+    let Ok(db) = std::env::var("SCROLLRACK_DB") else {
         return;
     };
     let conn = db::open_read_only(&db).unwrap();

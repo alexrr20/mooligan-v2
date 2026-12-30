@@ -1,5 +1,5 @@
 //! Usernames, friend requests, friends, blocks, and reading a friend's
-//! collection and groups. The rules are in [`mooligan_protocol`].
+//! collection and groups. The rules are in [`scrollrack_protocol`].
 //!
 //! # Locks
 //!
@@ -21,7 +21,7 @@
 //! change then finds the account gone. A sync's lock doesn't conflict with
 //! `KEY SHARE`.
 
-use mooligan_protocol::{
+use scrollrack_protocol::{
     BlockedPerson, ErrorCode, Friend, FriendCollectionPage, FriendCollectionRequest, FriendRequest,
     MAX_BLOCKS, MAX_FRIENDS, MAX_OUTGOING_REQUESTS, Profile, ProfileUpdate, RequestOutcome,
     SharedCollection, Social, Visibility, validate::is_uuid, validate::normalize_username,

@@ -16,20 +16,21 @@ use gpui_kit::{
     PlatformInput, ScrollDelta, ScrollEvent, SharedString, TestAppContext, TouchPhase,
     VisualTestContext, Window, point, px, size,
 };
-use mooligan_core::buildable;
-use mooligan_core::collection::{self, ListOptions, Slot};
-use mooligan_core::combos;
-use mooligan_core::deck_sites::{self, Having, Listing, SiteDeck};
-use mooligan_core::decks::{self, DeckUpdate};
-use mooligan_core::friends;
-use mooligan_core::groups::{self, Kind};
-use mooligan_core::model::{Board, Finish, Marketplace};
-use mooligan_core::news::{self, Feed};
-use mooligan_core::settings;
-use mooligan_core::sync::account::{self, CollectionChoice};
-use mooligan_core::sync::protocol::MAX_DECK_DESCRIPTION;
-use mooligan_core::sync::protocol::validate::normalize_username;
-use mooligan_core::sync::protocol::{
+use rusqlite::Connection;
+use scrollrack_core::buildable;
+use scrollrack_core::collection::{self, ListOptions, Slot};
+use scrollrack_core::combos;
+use scrollrack_core::deck_sites::{self, Having, Listing, SiteDeck};
+use scrollrack_core::decks::{self, DeckUpdate};
+use scrollrack_core::friends;
+use scrollrack_core::groups::{self, Kind};
+use scrollrack_core::model::{Board, Finish, Marketplace};
+use scrollrack_core::news::{self, Feed};
+use scrollrack_core::settings;
+use scrollrack_core::sync::account::{self, CollectionChoice};
+use scrollrack_core::sync::protocol::MAX_DECK_DESCRIPTION;
+use scrollrack_core::sync::protocol::validate::normalize_username;
+use scrollrack_core::sync::protocol::{
     Account, BlockedPerson, CollectionRow, Comment, CommentsPage, DeckCardRow, DeckRow, DeckStats,
     Device, ErrorBody, ErrorCode, Export, Friend, FriendCollectionPage, FriendCollectionRequest,
     FriendRequest, GroupCardRow, GroupRow, NewComment, OwnDeckStats, Profile, ProfileUpdate,
@@ -37,11 +38,10 @@ use mooligan_core::sync::protocol::{
     RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse, VerifyResponse,
     Visibility,
 };
-use mooligan_core::sync::testkit::{self, MemoryServer, card_id};
-use mooligan_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
-use rusqlite::Connection;
+use scrollrack_core::sync::testkit::{self, MemoryServer, card_id};
+use scrollrack_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
 
-use crate::app::{self, MooliganApp, Startup, Tab};
+use crate::app::{self, ScrollRackApp, Startup, Tab};
 use crate::buildable_view::DeckSource;
 use crate::catalog::Catalog;
 use crate::deck_editor::{DeckEditor, EditorEvent};
@@ -369,7 +369,7 @@ impl Fake {
                 updated_at: 0,
             };
             let deck = PublicDeck {
-                owner: mooligan_core::sync::protocol::Person {
+                owner: scrollrack_core::sync::protocol::Person {
                     id: owner,
                     username: username.into(),
                 },
@@ -396,7 +396,7 @@ impl Fake {
     /// `username` writes about the deck `name`.
     fn comments(&self, username: &str, name: &str, text: &str) {
         self.world(|w| {
-            let author = mooligan_core::sync::protocol::Person {
+            let author = scrollrack_core::sync::protocol::Person {
                 id: w.named(username).id.clone(),
                 username: username.into(),
             };
@@ -756,7 +756,7 @@ impl Server for Connected {
         let (deck, comments) = state.world.deck(owner, deck)?;
         let comment = Comment {
             id: comment.id.clone(),
-            author: mooligan_core::sync::protocol::Person {
+            author: scrollrack_core::sync::protocol::Person {
                 id: the_account().id,
                 username,
             },
@@ -796,7 +796,7 @@ fn account_b() -> Account {
     }
 }
 
-/// What `mooligan account login` with another account does.
+/// What `scrollrack account login` with another account does.
 fn sign_into_b(user: &UserData, dir: &Path) {
     TokenStore::Files(dir.to_path_buf())
         .save("key-b", "token-b")
@@ -839,7 +839,7 @@ impl Other {
 struct Ui<'a> {
     cx: &'a mut TestAppContext,
     window: AnyWindowHandle,
-    app: Entity<MooliganApp>,
+    app: Entity<ScrollRackApp>,
     user: UserData,
     fake: Arc<Fake>,
     dir: PathBuf,
@@ -873,7 +873,7 @@ struct Setup {
 fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "mooligan-desktop-{}-{}",
+        "scrollrack-desktop-{}-{}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -946,7 +946,7 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
                 ..Startup::default()
             };
             cx.new(|cx| {
-                MooliganApp::new(
+                ScrollRackApp::new(
                     Ok(catalog),
                     Some(Ok((user, config))),
                     news,
@@ -1443,7 +1443,7 @@ fn a_first_sync_cut_short_still_shows_what_came_in(cx: &mut TestAppContext) {
         },
     );
     Other::new(&ui.fake).edit(|c| decks::create_deck(c, "From afar", None).unwrap());
-    // `mooligan account login`, then the first sync merges the account's
+    // `scrollrack account login`, then the first sync merges the account's
     // decks but sending is refused: the device was signed out meanwhile.
     TokenStore::Files(ui.dir.clone())
         .save("key", "token-0")
@@ -2763,7 +2763,7 @@ fn a_deck_format_is_in_its_menu(cx: &mut TestAppContext) {
         ui.press(key);
     }
     let picked = format(&ui).expect("a format");
-    let name = mooligan_core::model::format::display_name(&picked).unwrap();
+    let name = scrollrack_core::model::format::display_name(&picked).unwrap();
     ui.sees(&format!("{name} · 2 cards"));
 }
 
@@ -5510,7 +5510,7 @@ fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
     ui.sees("US dollars");
     ui.click_id(("settings-marketplace", 1usize));
     ui.sees("in euros");
-    ui.sees_no("mooligan import");
+    ui.sees_no("scrollrack import");
     assert_eq!(ui.saved("marketplace").as_deref(), Some("cardmarket"));
 
     ui.open_card(&card_id(0));
@@ -5536,9 +5536,9 @@ fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
 fn cardmarket_says_when_foil_prices_are_missing(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     ui.click("settings-button");
-    ui.sees_no("mooligan import");
+    ui.sees_no("scrollrack import");
     ui.click_id(("settings-marketplace", 1usize));
-    ui.sees("mooligan import");
+    ui.sees("scrollrack import");
 }
 
 #[gpui_kit::test]

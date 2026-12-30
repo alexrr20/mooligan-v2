@@ -1,12 +1,12 @@
-//! `mooligan collection …`
+//! `scrollrack collection …`
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use mooligan_core::collection::{self, CollectionEntry, ImportMode, ListOptions, Slot, Sort};
-use mooligan_core::model::{Condition, Finish, Marketplace};
 use rusqlite::Connection;
+use scrollrack_core::collection::{self, CollectionEntry, ImportMode, ListOptions, Slot, Sort};
+use scrollrack_core::model::{Condition, Finish, Marketplace};
 
 use crate::common::{
     CardRef, parse_count, print_report, read_list, resolve_card, usd, write_output,
@@ -15,7 +15,7 @@ use crate::common::{
 #[derive(Subcommand)]
 pub enum CollectionCommand {
     /// List owned cards, optionally filtered by a search query
-    /// (`mooligan collection list 't:creature c:g'`).
+    /// (`scrollrack collection list 't:creature c:g'`).
     List {
         #[arg(allow_hyphen_values = true)]
         query: Option<String>,

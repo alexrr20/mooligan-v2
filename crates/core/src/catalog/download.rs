@@ -11,7 +11,7 @@ use super::{BulkKind, Error};
 
 const BULK_INDEX_URL: &str = "https://api.scryfall.com/bulk-data";
 /// Scryfall requires a descriptive User-Agent and an Accept header.
-pub(super) const USER_AGENT: &str = "mooligan/0.1";
+pub(super) const USER_AGENT: &str = "scrollrack/0.1";
 pub(super) const ACCEPT: &str = "application/json";
 /// Scryfall asks for 50–100 ms between API requests.
 const REQUEST_SPACING: Duration = Duration::from_millis(100);

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode, Uri};
-use mooligan_server::mail::{MailError, Mailer};
+use scrollrack_server::mail::{MailError, Mailer};
 use serde_json::{Value, json};
 
 #[derive(Default)]

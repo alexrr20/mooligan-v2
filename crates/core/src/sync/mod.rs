@@ -2,7 +2,7 @@
 //!
 //! Signing in is optional; nothing here runs or touches the network until
 //! the user does. See docs/ARCHITECTURE.md for the design and
-//! [`mooligan_protocol`] for the messages.
+//! [`scrollrack_protocol`] for the messages.
 //!
 //! - [`engine`]: what to send, and merging what comes back. No network.
 //! - [`account`]: which account this database belongs to.
@@ -27,15 +27,15 @@ pub mod token;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mooligan_protocol::{ErrorCode, SyncRequest, SyncResponse, VerifyResponse};
 use rusqlite::Connection;
+use scrollrack_protocol::{ErrorCode, SyncRequest, SyncResponse, VerifyResponse};
 
 use account::Link;
 
 pub use account::{CollectionChoice, Identity};
 pub use client::{ApiError, Client};
 pub use lock::{SyncLock, lock};
-pub use mooligan_protocol as protocol;
+pub use scrollrack_protocol as protocol;
 pub use token::TokenStore;
 
 #[derive(Debug, thiserror::Error)]

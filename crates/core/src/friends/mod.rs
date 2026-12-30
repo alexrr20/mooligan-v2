@@ -1,7 +1,7 @@
 //! Friends: the signed-in account's friends, requests and blocks, how its public
 //! decks are doing, and local, read-only copies of the collections friends share, with their groups.
 //!
-//! The server decides who sees what ([`mooligan_protocol`] has the rules);
+//! The server decides who sees what ([`scrollrack_protocol`] has the rules);
 //! this keeps the last answer in the user database so the Friends views work
 //! offline, and keeps friends' cards apart from the user's own
 //! (`friend_*` tables, see `USER_SCHEMA_V3` and later in [`crate::db`]). A friend's
@@ -23,13 +23,13 @@ mod tests;
 
 use std::collections::HashMap;
 
-use mooligan_protocol::{
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use scrollrack_protocol::{
     BlockedPerson, CollectionRow, DeckStats, ErrorCode, Friend, FriendCollectionPage,
     FriendCollectionRequest, FriendRequest, GroupCardRow, GroupRow, MAX_QUANTITY, OwnDeckStats,
     Profile, SharedCollection, Social, Visibility,
 };
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::collection::{self, CollectionPage, ListOptions, Source, Stats, known_keys};
 use crate::groups::{self, GroupSummary};

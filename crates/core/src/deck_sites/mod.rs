@@ -14,7 +14,7 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-const USER_AGENT: &str = "mooligan/0.1";
+const USER_AGENT: &str = "scrollrack/0.1";
 /// Archidekt says a lot about every card: 100 of them take about 300 KB.
 const MAX_BYTES: u64 = 32 << 20;
 
@@ -102,7 +102,7 @@ pub enum Error {
         "{0} doesn't let apps read its decks. Export the deck there as text, and paste the list."
     )]
     Closed(&'static str),
-    #[error("that isn't a link to a deck Mooligan can read. Archidekt's and Scryfall's work.")]
+    #[error("that isn't a link to a deck Scroll Rack can read. Archidekt's and Scryfall's work.")]
     Unknown,
     #[error("{0} has no such deck, or it's private")]
     NotFound(&'static str),

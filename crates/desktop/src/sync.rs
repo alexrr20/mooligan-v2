@@ -18,15 +18,15 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{AppContext as _, BackgroundExecutor, Context, EventEmitter, SharedString, Task};
-use mooligan_core::friends::{self, Refreshed, SocialServer};
-use mooligan_core::sync::account::{self, Conflict, Identity, Link};
-use mooligan_core::sync::protocol::{
+use scrollrack_core::friends::{self, Refreshed, SocialServer};
+use scrollrack_core::sync::account::{self, Conflict, Identity, Link};
+use scrollrack_core::sync::protocol::{
     Comment, CommentsPage, DeckStats, Device, ErrorCode, Export, FriendCollectionPage,
     FriendCollectionRequest, NewComment, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
     PublicDecksRequest, RequestOutcome, Social, SyncRequest, SyncResponse, VerifyResponse,
     Visibility,
 };
-use mooligan_core::sync::{
+use scrollrack_core::sync::{
     self, ApiError, Client, CollectionChoice, Db as _, Outcome, SyncLock, TokenStore, Transport,
     client,
 };
@@ -957,7 +957,7 @@ impl AccountSync {
         if self.link.is_some() {
             self.request(Trigger::Focus, cx);
         } else {
-            // `mooligan login` may have been run meanwhile.
+            // `scrollrack login` may have been run meanwhile.
             self.look_up(cx);
         }
     }

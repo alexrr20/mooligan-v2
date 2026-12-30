@@ -4,7 +4,7 @@ Replay HanClinto's Sol Ring videos against the complete MTG index on CPU. See th
 
 ## Prepare once with a network connection
 
-From the repository root, use Python 3.12–3.14, Git with `clone --revision`, Git LFS and uv. Have an imported Mooligan catalog at `data/mooligan.sqlite`. Only this catalog is opened, read-only.
+From the repository root, use Python 3.12–3.14, Git with `clone --revision`, Git LFS and uv. Have an imported Scroll Rack catalog at `data/scrollrack.sqlite`. Only this catalog is opened, read-only.
 
 ```sh
 cd tools/scanner

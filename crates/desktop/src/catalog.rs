@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use mooligan_core::cards::{self, CardDetail};
-use mooligan_core::catalog::{self, Info};
-use mooligan_core::db;
-use mooligan_core::model::CardSummary;
-use mooligan_core::prices::{self, PriceSeries};
-use mooligan_core::search::{self, SearchOptions};
-use mooligan_core::sets::{self, CardSet, Featured};
 use rusqlite::Connection;
+use scrollrack_core::cards::{self, CardDetail};
+use scrollrack_core::catalog::{self, Info};
+use scrollrack_core::db;
+use scrollrack_core::model::CardSummary;
+use scrollrack_core::prices::{self, PriceSeries};
+use scrollrack_core::search::{self, SearchOptions};
+use scrollrack_core::sets::{self, CardSet, Featured};
 
 /// Maximum number of results shown in the grid.
 pub const RESULT_LIMIT: usize = 120;
@@ -61,7 +61,7 @@ pub struct CardPage {
     /// The sets of all the printings that the set list has, by code.
     pub sets: HashMap<String, CardSet>,
     pub printings: Vec<CardSummary>,
-    /// The printing's price history; empty until `mooligan prices` has run.
+    /// The printing's price history; empty until `scrollrack prices` has run.
     pub prices: Vec<PriceSeries>,
 }
 
@@ -76,7 +76,7 @@ impl Catalog {
         let conn = db::open_read_only(path).map_err(|e| match e {
             db::OpenError::SchemaVersion { .. } => OpenError::Failed(
                 path.to_path_buf(),
-                format!("{e}; running `mooligan import` upgrades it"),
+                format!("{e}; running `scrollrack import` upgrades it"),
             ),
             db::OpenError::Db(e) => failed(e),
         })?;

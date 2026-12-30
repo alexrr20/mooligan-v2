@@ -17,10 +17,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, TestSupportExt as _,
     Window, canvas, div, point, px, size, svg,
 };
-use mooligan_core::date::civil_from_days;
-use mooligan_core::decks::arrange::TypeGroup;
-use mooligan_core::groups::{GroupSummary, Kind};
-use mooligan_core::model::{Currency, format};
+use scrollrack_core::date::civil_from_days;
+use scrollrack_core::decks::arrange::TypeGroup;
+use scrollrack_core::groups::{GroupSummary, Kind};
+use scrollrack_core::model::{Currency, format};
 
 use crate::preferences::Preferences;
 

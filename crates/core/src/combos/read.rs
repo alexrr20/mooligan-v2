@@ -15,7 +15,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use super::Error;
 
 const URL: &str = "https://json.commanderspellbook.com/variants.json.gz";
-const USER_AGENT: &str = "mooligan/0.1";
+const USER_AGENT: &str = "scrollrack/0.1";
 const BUF_SIZE: usize = 1 << 20;
 
 /// The file on its way.

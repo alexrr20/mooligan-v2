@@ -9,7 +9,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
     div, px,
 };
-use mooligan_core::decks::tokens::Token;
+use scrollrack_core::decks::tokens::Token;
 
 use super::cards::PADDING;
 use super::{DeckEditor, SIDEBAR_WIDTH};
@@ -28,7 +28,7 @@ impl DeckEditor {
         let Some(all) = &page.tokens else {
             return super::empty(
                 "No tokens in the catalog yet",
-                "It's from before Mooligan kept them. Run `mooligan import` to get them.",
+                "It's from before Scroll Rack kept them. Run `scrollrack import` to get them.",
                 cx,
             )
             .into_any_element();

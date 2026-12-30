@@ -1,6 +1,6 @@
 # Scryfall parity tools
 
-Compare Mooligan's offline search against Scryfall's live search. See
+Compare Scroll Rack's offline search against Scryfall's live search. See
 [`docs/SEARCH_PARITY.md`](../../docs/SEARCH_PARITY.md) for the known differences.
 
 - `probe.py`: query Scryfall's API with an on-disk cache (`cache/`, git-ignored).
@@ -20,10 +20,10 @@ From the repo root, with a catalog imported by the current code:
 
 ```sh
 export PATH="$(brew --prefix rustup)/bin:$PATH"
-MOOLIGAN_DB=data/mooligan.sqlite \
+SCROLLRACK_DB=data/scrollrack.sqlite \
 PARITY_QUERIES=tools/scryfall-parity/queries.txt \
 PARITY_OUT=tools/scryfall-parity/ours.tsv \
-  cargo test --release -p mooligan-core parity_dump -- --ignored
+  cargo test --release -p scrollrack-core parity_dump -- --ignored
 cd tools/scryfall-parity
 python3 -I parity.py count   # new queries cost one API request each
 python3 -I parity.py > results-$(date +%F).txt

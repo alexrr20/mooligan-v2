@@ -22,10 +22,10 @@ mod tests;
 
 use std::collections::HashMap;
 
-use mooligan_protocol::MAX_GROUP_NAME;
-use mooligan_protocol::validate::clip;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use scrollrack_protocol::MAX_GROUP_NAME;
+use scrollrack_protocol::validate::clip;
 
 use crate::collection::{
     self, CollectionEntry, CollectionPage, ListOptions, Slot, SlotKey, Source, Stats, check_finish,

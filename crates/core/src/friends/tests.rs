@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use mooligan_protocol::{Account, ErrorBody};
 use rusqlite::{Connection, params};
+use scrollrack_protocol::{Account, ErrorBody};
 
 use super::*;
 use crate::collection::{CollectionEntry, Slot, Sort};
@@ -974,7 +974,7 @@ fn every_refresh_can_be_told_apart() {
 
 #[test]
 fn an_unauthorized_refresh_signs_out() {
-    let dir = std::env::temp_dir().join(format!("mooligan-friends-{}", ids::new_id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-friends-{}", ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = TokenStore::Files(dir.clone());
     let conn = signed_in();

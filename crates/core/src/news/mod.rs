@@ -24,7 +24,7 @@ mod tests;
 /// The official news page, to link to.
 pub const OFFICIAL_URL: &str = "https://magic.wizards.com/en/news";
 
-const USER_AGENT: &str = "mooligan/0.1";
+const USER_AGENT: &str = "scrollrack/0.1";
 /// The largest feed is around 700 KB, as it has whole articles.
 const MAX_FEED_BYTES: u64 = 8 << 20;
 /// Stories kept per source.

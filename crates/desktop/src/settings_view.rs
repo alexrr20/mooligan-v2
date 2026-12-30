@@ -15,8 +15,8 @@ use gpui_kit::{
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Task, TestSupportExt as _, Window, div, px,
 };
-use mooligan_core::catalog::Info;
-use mooligan_core::model::{Currency, Marketplace};
+use scrollrack_core::catalog::Info;
+use scrollrack_core::model::{Currency, Marketplace};
 
 use crate::app::Tab;
 use crate::catalog::Catalog;
@@ -268,7 +268,7 @@ impl SettingsView {
         };
         let mut text = format!("Prices and totals are {}'s, in {currency}.", market.name());
         if market == Marketplace::Cardmarket && self.info.as_ref().is_some_and(|i| !i.eur_foils) {
-            text.push_str(" Foil prices need fresh card data: run `mooligan import`.");
+            text.push_str(" Foil prices need fresh card data: run `scrollrack import`.");
         }
         text
     }
@@ -416,7 +416,7 @@ impl Render for SettingsView {
                 vec![
                     row(
                         "Open on",
-                        "The tab you see when Mooligan starts.",
+                        "The tab you see when Scroll Rack starts.",
                         Some(self.render_start(now.start, cx)),
                         cx,
                     ),
@@ -467,7 +467,7 @@ impl Render for SettingsView {
                 .children(groups)
                 .child(ui::muted(
                     concat!(
-                        "Mooligan ",
+                        "Scroll Rack ",
                         env!("CARGO_PKG_VERSION"),
                         " · These settings are for this device and aren't synced."
                     ),

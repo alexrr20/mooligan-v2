@@ -21,7 +21,7 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, canvas, div, img, px,
     uniform_list,
 };
-use mooligan_core::art::Art;
+use scrollrack_core::art::Art;
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::sync::Picture;

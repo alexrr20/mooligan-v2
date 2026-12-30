@@ -1,12 +1,12 @@
-//! `mooligan group …`
+//! `scrollrack group …`
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use mooligan_core::collection::{self, CollectionEntry, ListOptions, Slot};
-use mooligan_core::groups::{self, Group, GroupSummary, ImportFrom, Kind};
 use rusqlite::Connection;
+use scrollrack_core::collection::{self, CollectionEntry, ListOptions, Slot};
+use scrollrack_core::groups::{self, Group, GroupSummary, ImportFrom, Kind};
 
 use crate::collection::{SlotArgs, SortArg, list_options, matching, print_entry};
 use crate::common::{
@@ -115,7 +115,7 @@ pub fn run(conn: &Connection, cmd: &GroupCommand) -> Result<()> {
         GroupCommand::List => {
             let all = groups::list(conn)?;
             if all.is_empty() {
-                eprintln!("no groups (create one with `mooligan group new`)");
+                eprintln!("no groups (create one with `scrollrack group new`)");
             } else {
                 print_groups(&all);
             }
@@ -239,7 +239,7 @@ pub fn print_groups(all: &[GroupSummary]) {
 }
 
 pub fn find_group(conn: &Connection, query: &str) -> Result<Group> {
-    pick_group(&groups::list(conn)?, query, "mooligan group list")
+    pick_group(&groups::list(conn)?, query, "scrollrack group list")
 }
 
 /// The one of `all` with this id, unambiguous id prefix, or case-insensitive
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn removes_a_printing_that_left_the_catalog() {
-        let conn = mooligan_core::db::open_user_in_memory().unwrap();
+        let conn = scrollrack_core::db::open_user_in_memory().unwrap();
         let wish = groups::create(&conn, "Wishlist", Kind::Wanted).unwrap();
         let id = "0a1b2c3d-0000-4000-8000-000000000001";
         conn.execute(

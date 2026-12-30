@@ -23,4 +23,4 @@ until docker exec "$container" pg_isready -q -h 127.0.0.1 -U postgres; do
 done
 
 TEST_DATABASE_URL="postgres://postgres:test@127.0.0.1:$port/postgres" \
-    cargo test -p mooligan-server -- --include-ignored "$@"
+    cargo test -p scrollrack-server -- --include-ignored "$@"

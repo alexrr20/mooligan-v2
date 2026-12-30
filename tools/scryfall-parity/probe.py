@@ -19,7 +19,7 @@ def fetch(url):
     while True:
         wait = LAST[0] + 1.3 - time.time()
         if wait > 0: time.sleep(wait)
-        req = urllib.request.Request(url, headers={"User-Agent": "mooligan-dev/0.1", "Accept": "application/json"})
+        req = urllib.request.Request(url, headers={"User-Agent": "scrollrack-dev/0.1", "Accept": "application/json"})
         LAST[0] = time.time()
         n1 = count() + 1
         open(COUNT, "w").write(str(n1))

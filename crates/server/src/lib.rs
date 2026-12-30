@@ -1,6 +1,6 @@
 //! The account server: sign-in with emailed codes, sync of decks and
 //! collections, friends (usernames, requests, blocks, and reading the
-//! collections friends share), and public decks (views, likes and comments). [`mooligan_protocol`] describes what it does
+//! collections friends share), and public decks (views, likes and comments). [`scrollrack_protocol`] describes what it does
 //! for a client.
 //!
 //! It keeps nothing in memory between requests. Any number of instances can
@@ -49,7 +49,7 @@ impl App {
         let options = PgConnectOptions::from_str(&config.database_url)
             // Without the cause, which could repeat the password.
             .map_err(|_| anyhow::anyhow!("DATABASE_URL isn't a Postgres URL"))?
-            .application_name("mooligan-server");
+            .application_name("scrollrack-server");
         if !matches!(
             options.get_ssl_mode(),
             PgSslMode::Disable | PgSslMode::VerifyFull

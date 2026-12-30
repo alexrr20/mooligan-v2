@@ -91,13 +91,13 @@ struct Delivery {
 
 impl Cloudflare {
     fn send_code(&self, to: &str, code: &str) -> Result<(), MailError> {
-        let intro = "Your code to sign in to Mooligan:";
+        let intro = "Your code to sign in to Scroll Rack:";
         let outro = "It works once, for 10 minutes. If you didn't ask for it, ignore this email: \
                      nobody can sign in without the code.";
         let body = json!({
             "to": to,
             "from": self.from,
-            "subject": format!("{code} is your Mooligan sign-in code"),
+            "subject": format!("{code} is your Scroll Rack sign-in code"),
             "text": format!("{intro}\n\n{code}\n\n{outro}\n"),
             "html": format!(
                 "<p>{intro}</p><p style=\"font-size:28px;letter-spacing:4px\"><b>{code}</b></p>\

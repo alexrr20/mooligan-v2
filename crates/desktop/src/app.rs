@@ -15,9 +15,9 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
     Subscription, TitlebarOptions, WeakFocusHandle, Window, WindowOptions, div, point, px,
 };
-use mooligan_core::decks::Slot;
-use mooligan_core::news::Feed;
-use mooligan_core::sets::CardSet;
+use scrollrack_core::decks::Slot;
+use scrollrack_core::news::Feed;
+use scrollrack_core::sets::CardSet;
 
 use crate::account_dialog;
 use crate::buildable_view::{BuildableEvent, BuildableView, DeckSource};
@@ -72,7 +72,7 @@ pub fn window_options() -> WindowOptions {
     let base = TitleBar::window_options();
     WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some("Mooligan".into()),
+            title: Some("Scroll Rack".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(inset), px(inset))),
         }),
@@ -104,7 +104,7 @@ fn title_bar(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child(start.unwrap_or_else(|| "Mooligan".into_any_element())),
+                .child(start.unwrap_or_else(|| "Scroll Rack".into_any_element())),
         )
         .child(
             h_flex()
@@ -222,7 +222,7 @@ impl Tab {
     }
 }
 
-pub struct MooliganApp {
+pub struct ScrollRackApp {
     content: Content,
     sign_in: Option<Entity<SignInPage>>,
     /// Has the focus when nothing in particular does: shortcuts only reach
@@ -353,7 +353,7 @@ impl Ready {
     }
 }
 
-impl MooliganApp {
+impl ScrollRackApp {
     pub fn new(
         catalog: Result<Catalog, OpenError>,
         user: Option<Result<(UserData, sync::Config), String>>,
@@ -1151,7 +1151,7 @@ impl MooliganApp {
     }
 }
 
-impl Render for MooliganApp {
+impl Render for ScrollRackApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(page) = &self.sign_in {
             return page.clone().into_any_element();
@@ -1297,7 +1297,7 @@ impl Render for MooliganApp {
 }
 
 gpui_kit::actions!(
-    mooligan,
+    scrollrack,
     [
         ShowHome,
         ShowSearch,
@@ -1323,7 +1323,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-fn no_user_data(error: &str, cx: &Context<MooliganApp>) -> impl IntoElement {
+fn no_user_data(error: &str, cx: &Context<ScrollRackApp>) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
         .size_full()
@@ -1344,20 +1344,17 @@ fn no_user_data(error: &str, cx: &Context<MooliganApp>) -> impl IntoElement {
                 .text_color(theme.muted_foreground)
                 .child(format!("Couldn't open the user database: {error}")),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Point Mooligan at another file with --user-db <path> or MOOLIGAN_USER_DB."),
-        )
+        .child(div().text_sm().text_color(theme.muted_foreground).child(
+            "Point Scroll Rack at another file with --user-db <path> or SCROLLRACK_USER_DB.",
+        ))
 }
 
-fn no_catalog(error: &OpenError, cx: &Context<MooliganApp>) -> impl IntoElement {
+fn no_catalog(error: &OpenError, cx: &Context<ScrollRackApp>) -> impl IntoElement {
     let theme = cx.theme();
     let (title, detail) = match error {
         OpenError::Missing(path) => (
             "No card catalog yet".to_string(),
-            format!("Mooligan looked for it at {}.", path.display()),
+            format!("Scroll Rack looked for it at {}.", path.display()),
         ),
         OpenError::Empty(path) => (
             "The card catalog is empty".to_string(),
@@ -1396,10 +1393,10 @@ fn no_catalog(error: &OpenError, cx: &Context<MooliganApp>) -> impl IntoElement 
                 .bg(theme.muted)
                 .font_family(theme.mono_font_family.clone())
                 .text_sm()
-                .child("cargo run --release -p mooligan-cli -- import"),
+                .child("cargo run --release -p scrollrack-cli -- import"),
         )
         .child(div().text_sm().text_color(theme.muted_foreground).child(
-            "Then restart Mooligan, or point it at a catalog with --db <path> or MOOLIGAN_DB.",
+            "Then restart Scroll Rack, or point it at a catalog with --db <path> or SCROLLRACK_DB.",
         ));
     v_flex()
         .size_full()

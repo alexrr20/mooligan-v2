@@ -966,10 +966,10 @@ fn round_trips() {
 // ------------------------------------------------------- real catalog
 
 fn real_db() -> Option<Connection> {
-    let path = std::env::var("MOOLIGAN_DB")
+    let path = std::env::var("SCROLLRACK_DB")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mooligan.sqlite")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/scrollrack.sqlite")
         });
     if !path.exists() {
         eprintln!("no database at {}", path.display());
@@ -1086,7 +1086,7 @@ const REAL_MTGO: &str = "4 Ragavan, Nimble Pilferer
 ";
 
 /// Realistic lists against the real catalog, with timings.
-/// `cargo test --release -p mooligan-core --lib decklist::tests::real_db -- --ignored --nocapture`.
+/// `cargo test --release -p scrollrack-core --lib decklist::tests::real_db -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn real_db_lists() {
@@ -1282,7 +1282,7 @@ fn csv_export_format() {
 
 #[test]
 fn files_are_decoded() {
-    let dir = std::env::temp_dir().join(format!("mooligan-lists-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-lists-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let read = |name: &str, bytes: &[u8]| {
         let path = dir.join(name);

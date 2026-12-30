@@ -1,7 +1,7 @@
 //! Decks to build, from the Decks tab: Commander decks other people made, the
 //! ones the user has most of the cards of first, and popular ones before others.
 //! Which decks there are to compare grows with every search the user asks for,
-//! until the cards have changed a lot (see [`mooligan_core::buildable`]).
+//! until the cards have changed a lot (see [`scrollrack_core::buildable`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,11 +21,11 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div,
     px, relative,
 };
-use mooligan_core::buildable::{Found, Match, Progress, Search, Site, front};
-use mooligan_core::deck_sites::Having;
-use mooligan_core::groups::{GroupSummary, Kind};
-use mooligan_core::model::text::fold;
-use mooligan_core::sync::protocol::DeckStats;
+use scrollrack_core::buildable::{Found, Match, Progress, Search, Site, front};
+use scrollrack_core::deck_sites::Having;
+use scrollrack_core::groups::{GroupSummary, Kind};
+use scrollrack_core::model::text::fold;
+use scrollrack_core::sync::protocol::DeckStats;
 
 use crate::deck_editor::{Origin, Preview};
 use crate::deck_stats;
@@ -46,7 +46,7 @@ const AT_LEAST: [(&str, u32); 4] = [("All", 0), ("50%", 50), ("75%", 75), ("90%"
 #[derive(Clone)]
 pub struct DeckSource {
     pub site: Arc<dyn Site + Send + Sync>,
-    /// The file for [`mooligan_core::buildable::Store`].
+    /// The file for [`scrollrack_core::buildable::Store`].
     pub store: PathBuf,
 }
 
@@ -705,7 +705,7 @@ fn bar(deck: &Match, cx: &App) -> Div {
         )
 }
 
-fn to_buy(deck: &Match, currency: mooligan_core::model::Currency) -> String {
+fn to_buy(deck: &Match, currency: scrollrack_core::model::Currency) -> String {
     match deck.to_buy() {
         0 => "nothing to buy".into(),
         n if n == deck.unpriced => format!("{n} to buy"),

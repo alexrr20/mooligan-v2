@@ -13,8 +13,8 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _,
     Window, px,
 };
-use mooligan_core::decks::Deck;
-use mooligan_core::sync::protocol::{DeckStats, ErrorCode, PublicDeck};
+use scrollrack_core::decks::Deck;
+use scrollrack_core::sync::protocol::{DeckStats, ErrorCode, PublicDeck};
 
 use super::comments::{Comments, CommentsEvent};
 use super::{DeckEditor, EditorEvent, Origin, Pane, Preview, State};

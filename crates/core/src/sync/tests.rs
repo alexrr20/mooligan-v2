@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 
-use mooligan_protocol::{
+use rusqlite::Connection;
+use scrollrack_protocol::{
     Account, CollectionRow, DeckCardRow, DeckRow, MAX_BATCH_CHANGES, SyncRequest, SyncResponse,
     VerifyResponse,
 };
-use rusqlite::Connection;
 
 use super::account::{self, CollectionChoice, Conflict};
 use super::testkit::*;
@@ -398,7 +398,7 @@ fn large_uploads_go_in_batches_without_orphaned_cards() {
     assert_eq!(outcome.sent, 2 * n);
     for r in spy.requests.borrow().iter() {
         let size = serde_json::to_vec(r).unwrap().len();
-        assert!(size < mooligan_protocol::MAX_BODY_BYTES / 2, "{size}");
+        assert!(size < scrollrack_protocol::MAX_BODY_BYTES / 2, "{size}");
     }
     sync(&b, &server).unwrap();
     assert_eq!(decks_of(&a), decks_of(&b));
@@ -409,7 +409,7 @@ fn large_uploads_go_in_batches_without_orphaned_cards() {
 fn local_data_the_server_would_refuse_does_not_block_the_rest() {
     let server = MemoryServer::default();
     let a = signed_in();
-    let name = format!("a\0{}", "é".repeat(mooligan_protocol::MAX_DECK_NAME * 2));
+    let name = format!("a\0{}", "é".repeat(scrollrack_protocol::MAX_DECK_NAME * 2));
     decks::create_deck(&a, &name, None).unwrap();
     a.execute_batch(
         "INSERT INTO collection_cards (id, card_id, oracle_id, finish, condition, lang,
@@ -428,7 +428,7 @@ fn local_data_the_server_would_refuse_does_not_block_the_rest() {
     );
     let b = signed_in();
     sync(&b, &server).unwrap();
-    assert_eq!(owned(&b), mooligan_protocol::MAX_QUANTITY);
+    assert_eq!(owned(&b), scrollrack_protocol::MAX_QUANTITY);
     assert_eq!(decks_of(&b).len(), 1);
 }
 
@@ -584,7 +584,7 @@ impl<T: Transport, F: FnOnce()> Transport for Meanwhile<'_, T, F> {
         if let Some(during) = self.during.borrow_mut().take() {
             during();
             if let Some(code) = self.answer {
-                return Err(ApiError::Server(mooligan_protocol::ErrorBody {
+                return Err(ApiError::Server(scrollrack_protocol::ErrorBody {
                     code,
                     message: String::new(),
                 }));
@@ -611,7 +611,7 @@ struct Refuse(ErrorCode);
 
 impl Transport for Refuse {
     fn sync(&self, _: &SyncRequest) -> Result<SyncResponse, ApiError> {
-        Err(ApiError::Server(mooligan_protocol::ErrorBody {
+        Err(ApiError::Server(scrollrack_protocol::ErrorBody {
             code: self.0,
             message: String::new(),
         }))
@@ -621,7 +621,7 @@ impl Transport for Refuse {
 /// Two connections to one user database in a new folder, as two processes
 /// would have. The folder is the first; remove it when done.
 fn shared_db() -> (std::path::PathBuf, Connection, Connection) {
-    let dir = std::env::temp_dir().join(format!("mooligan-shared-{}", crate::ids::new_id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-shared-{}", crate::ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (catalog, user) = (dir.join("cards.sqlite"), dir.join("user.sqlite"));
     add_test_cards(&crate::db::open(&catalog).unwrap());
@@ -677,7 +677,7 @@ fn signing_in_returns_its_own_link() {
             result
         }
     }
-    let dir = std::env::temp_dir().join(format!("mooligan-sign-in-{}", crate::ids::new_id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-sign-in-{}", crate::ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = TokenStore::Files(dir.clone());
     let conn = device();
@@ -936,7 +936,7 @@ fn signing_into_another_account_meanwhile_stops_the_sync() {
 
 #[test]
 fn a_late_unauthorized_signs_out_only_its_own_sign_in() {
-    let dir = std::env::temp_dir().join(format!("mooligan-forget-{}", crate::ids::new_id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-forget-{}", crate::ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = TokenStore::Files(dir.clone());
     let server = MemoryServer::default();
@@ -1126,7 +1126,7 @@ fn coming_back_from_another_account_keeps_the_newer_deck() {
 
 #[test]
 fn backs_up_before_the_first_sign_in_only() {
-    let dir = std::env::temp_dir().join(format!("mooligan-sync-{}", crate::ids::new_id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-sync-{}", crate::ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (catalog, user) = (dir.join("cards.sqlite"), dir.join("user.sqlite"));
     crate::db::open(&catalog).unwrap();
@@ -1157,7 +1157,7 @@ fn backs_up_before_the_first_sign_in_only() {
 
 #[test]
 fn token_files_are_private() {
-    let dir = std::env::temp_dir().join(format!("mooligan-token-{}", crate::ids::new_id()));
+    let dir = std::env::temp_dir().join(format!("scrollrack-token-{}", crate::ids::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = TokenStore::Files(dir.clone());
     assert_eq!(store.load("k").unwrap(), None);
@@ -1180,7 +1180,7 @@ fn token_files_are_private() {
 }
 
 /// Uses the real keychain, so only on request:
-/// `cargo test -p mooligan-core keychain -- --ignored`.
+/// `cargo test -p scrollrack-core keychain -- --ignored`.
 #[test]
 #[ignore = "touches the system keychain"]
 fn keychain_round_trip() {
@@ -1195,8 +1195,11 @@ fn keychain_round_trip() {
 
 #[test]
 fn protocol_keys_match_the_model() {
-    assert_eq!(mooligan_protocol::GROUP_KINDS, Kind::ALL.map(Kind::as_str));
-    use mooligan_protocol::{BOARDS, CONDITIONS, FINISHES};
+    assert_eq!(
+        scrollrack_protocol::GROUP_KINDS,
+        Kind::ALL.map(Kind::as_str)
+    );
+    use scrollrack_protocol::{BOARDS, CONDITIONS, FINISHES};
     assert_eq!(BOARDS, Board::ALL.map(Board::as_str));
     assert_eq!(FINISHES, Finish::ALL.map(Finish::as_str));
     assert_eq!(CONDITIONS, Condition::ALL.map(Condition::as_str));

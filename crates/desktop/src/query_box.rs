@@ -24,7 +24,7 @@ use gpui_kit::{
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, px,
 };
-use mooligan_core::search::tags::{self, Kind};
+use scrollrack_core::search::tags::{self, Kind};
 
 use crate::ui;
 

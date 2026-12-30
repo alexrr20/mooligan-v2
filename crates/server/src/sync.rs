@@ -1,6 +1,6 @@
-//! `POST /v1/sync`. The rules are in [`mooligan_protocol`].
+//! `POST /v1/sync`. The rules are in [`scrollrack_protocol`].
 
-use mooligan_protocol::{
+use scrollrack_protocol::{
     Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
     DeckRow, ErrorCode, GroupCardChange, GroupCardRow, GroupChange, GroupRow,
     MAX_COLLECTION_ENTRIES, MAX_COLLECTION_RECORDS, MAX_DECK_RECORDS, MAX_DECK_SLOT_RECORDS,
@@ -491,7 +491,7 @@ impl Writer<'_> {
     }
 }
 
-/// How much of each [storage limit](mooligan_protocol::MAX_DECKS) an account
+/// How much of each [storage limit](scrollrack_protocol::MAX_DECKS) an account
 /// uses. Only what a batch can change is counted.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Usage {

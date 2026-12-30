@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use mooligan_protocol::{ErrorBody, ErrorCode};
+use scrollrack_protocol::{ErrorBody, ErrorCode};
 
 pub struct ApiError {
     code: ErrorCode,

@@ -44,14 +44,14 @@ use gpui_kit::{
     TouchPhase, UniformListScrollHandle, Window, black, div, img, linear_color_stop,
     linear_gradient, point, px, rems, uniform_list,
 };
-use mooligan_core::cards::{CardDetail, CardFace};
-use mooligan_core::collection::{CollectionEntry, Slot};
-use mooligan_core::decks::{self, DeckCard, DeckSummary};
-use mooligan_core::friends::Owner;
-use mooligan_core::groups::{GroupSummary, Kind};
-use mooligan_core::model::format::{self, Status};
-use mooligan_core::model::{Board, CardSummary, Condition, Currency, Finish};
-use mooligan_core::prices::{PricePoint, PriceSeries};
+use scrollrack_core::cards::{CardDetail, CardFace};
+use scrollrack_core::collection::{CollectionEntry, Slot};
+use scrollrack_core::decks::{self, DeckCard, DeckSummary};
+use scrollrack_core::friends::Owner;
+use scrollrack_core::groups::{GroupSummary, Kind};
+use scrollrack_core::model::format::{self, Status};
+use scrollrack_core::model::{Board, CardSummary, Condition, Currency, Finish};
+use scrollrack_core::prices::{PricePoint, PriceSeries};
 
 use crate::card_grid::{self, CARD_ASPECT};
 use crate::catalog::{CardPage, Catalog};
@@ -2277,7 +2277,7 @@ impl CardDetailView {
                 .h(px(82. + height))
                 .justify_center()
                 .child(
-                    Label::new("No price history. Run `mooligan prices` to download it.")
+                    Label::new("No price history. Run `scrollrack prices` to download it.")
                         .text_xs()
                         .text_color(muted),
                 )
@@ -2872,7 +2872,7 @@ fn render_printing_info(card: &CardDetail, cx: &App) -> AnyElement {
 
 /// A `YYYY-MM-DD` as it's written elsewhere.
 fn released(date: &str) -> String {
-    mooligan_core::date::parse_ymd(date).map_or_else(|| date.to_string(), long_date)
+    scrollrack_core::date::parse_ymd(date).map_or_else(|| date.to_string(), long_date)
 }
 
 /// How far back the price chart goes, counting back from the latest price.
@@ -2921,13 +2921,13 @@ const MONTHS: [&str; 12] = [
 
 /// `Dec 9`
 fn short_date(day: i32) -> String {
-    let (_, m, d) = mooligan_core::date::civil_from_days(i64::from(day));
+    let (_, m, d) = scrollrack_core::date::civil_from_days(i64::from(day));
     format!("{} {d}", MONTHS[m as usize - 1])
 }
 
 /// `Dec 9, 2026`
 fn long_date(day: i32) -> String {
-    let (y, _, _) = mooligan_core::date::civil_from_days(i64::from(day));
+    let (y, _, _) = scrollrack_core::date::civil_from_days(i64::from(day));
     format!("{}, {y}", short_date(day))
 }
 

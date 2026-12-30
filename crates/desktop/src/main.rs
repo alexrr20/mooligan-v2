@@ -1,4 +1,4 @@
-//! Mooligan desktop app (GPUI).
+//! Scroll Rack desktop app (GPUI).
 
 mod account_dialog;
 mod app;
@@ -47,26 +47,26 @@ use gpui_kit::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions,
     px, size,
 };
-use mooligan_core::buildable::{Archidekt, Store};
-use mooligan_core::combos::CommanderSpellbook;
-use mooligan_core::news::Feed;
-use mooligan_core::sync::{TokenStore, client};
+use scrollrack_core::buildable::{Archidekt, Store};
+use scrollrack_core::combos::CommanderSpellbook;
+use scrollrack_core::news::Feed;
+use scrollrack_core::sync::{TokenStore, client};
 
-use crate::app::{MooliganApp, Startup, Tab};
+use crate::app::{ScrollRackApp, Startup, Tab};
 use crate::buildable_view::DeckSource;
 use crate::catalog::Catalog;
 use crate::user_data::UserData;
 
-/// Mooligan, an MTG companion.
+/// Scroll Rack, an MTG companion.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Card catalog (SQLite) created by `mooligan import`.
-    #[arg(long, env = "MOOLIGAN_DB", default_value = "data/mooligan.sqlite")]
+    /// Card catalog (SQLite) created by `scrollrack import`.
+    #[arg(long, env = "SCROLLRACK_DB", default_value = "data/scrollrack.sqlite")]
     db: PathBuf,
     /// Your decks and collection (SQLite; created if missing). Defaults to
     /// `user.sqlite` next to the catalog.
-    #[arg(long, env = "MOOLIGAN_USER_DB")]
+    #[arg(long, env = "SCROLLRACK_USER_DB")]
     user_db: Option<PathBuf>,
     /// Account server to sign in to. Only used for accounts; nothing is sent
     /// to it until you sign in.
@@ -102,10 +102,10 @@ enum TabArg {
     Settings,
 }
 
-actions!(mooligan, [Quit]);
+actions!(scrollrack, [Quit]);
 
 fn main() {
-    mooligan_core::env::load_dotenv();
+    scrollrack_core::env::load_dotenv();
     let args = Args::parse();
     let catalog = Catalog::open(&args.db);
     let server = args
@@ -123,7 +123,7 @@ fn main() {
         site: Arc::new(Archidekt),
         store: path.with_file_name(Store::FILE),
     };
-    let combos = path.with_file_name(mooligan_core::combos::Store::FILE);
+    let combos = path.with_file_name(scrollrack_core::combos::Store::FILE);
     let user = catalog.is_ok().then(|| {
         let user =
             UserData::open(&path, &args.db).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -146,7 +146,7 @@ fn main() {
         }),
         deck: args.deck,
         import_deck: args.import_deck.as_deref().and_then(|p| {
-            match mooligan_core::decklist::read_file(p) {
+            match scrollrack_core::decklist::read_file(p) {
                 Ok(text) => Some(text),
                 Err(e) => {
                     eprintln!("can't read {}: {e}", p.display());
@@ -172,11 +172,11 @@ fn main() {
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu {
-                name: "Mooligan".into(),
+                name: "Scroll Rack".into(),
                 items: vec![
                     MenuItem::action("Settings…", app::ShowSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Mooligan", Quit),
+                    MenuItem::action("Quit Scroll Rack", Quit),
                 ],
                 disabled: false,
             }]);
@@ -201,7 +201,7 @@ fn main() {
             // the component library's `Root`.
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 let news = Feed::new(image_cache::cache_dir().join("news.json"));
-                cx.new(|cx| MooliganApp::new(catalog, user, news, startup, window, cx))
+                cx.new(|cx| ScrollRackApp::new(catalog, user, news, startup, window, cx))
             });
             cx.spawn(async move |cx| {
                 if let Err(e) = opened.await {

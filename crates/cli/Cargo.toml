@@ -1,16 +1,16 @@
 [package]
-name = "mooligan-cli"
+name = "scrollrack-cli"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "mooligan"
+name = "scrollrack"
 path = "src/main.rs"
 
 [dependencies]
-mooligan-core.workspace = true
+scrollrack-core.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true

@@ -7,9 +7,9 @@ use crate::ids;
 
 /// Set to `file` to keep tokens in a file only the user can read, next to the
 /// user database. For systems without a keychain, and for tests.
-pub const STORE_ENV: &str = "MOOLIGAN_TOKEN_STORE";
+pub const STORE_ENV: &str = "SCROLLRACK_TOKEN_STORE";
 
-const SERVICE: &str = "Mooligan";
+const SERVICE: &str = "Scroll Rack";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

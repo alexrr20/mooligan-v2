@@ -1,7 +1,7 @@
 //! The row of filters above the search results: colors, type, mana value
 //! and so on, for searching without knowing the query syntax.
 //!
-//! The filters live in the query itself (see [`mooligan_core::search::filters`]):
+//! The filters live in the query itself (see [`scrollrack_core::search::filters`]):
 //! a click edits the text in the search box, and typing there updates the
 //! controls.
 
@@ -19,10 +19,12 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use mooligan_core::model::{Currency, Marketplace, color, format};
-use mooligan_core::search::ast::{Direction, OrderKey, Rarity};
-use mooligan_core::search::filters::{Amount, Bound, CARD_TYPES, ColorMode, Colors, Filters, Sort};
-use mooligan_core::sets::CardSet;
+use scrollrack_core::model::{Currency, Marketplace, color, format};
+use scrollrack_core::search::ast::{Direction, OrderKey, Rarity};
+use scrollrack_core::search::filters::{
+    Amount, Bound, CARD_TYPES, ColorMode, Colors, Filters, Sort,
+};
+use scrollrack_core::sets::CardSet;
 
 use crate::catalog::Catalog;
 use crate::mana;
@@ -977,7 +979,7 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> Ui<'_> {
-        let conn = mooligan_core::db::open_in_memory().unwrap();
+        let conn = scrollrack_core::db::open_in_memory().unwrap();
         conn.execute_batch(
             "INSERT INTO sets (code, name, set_type, released_at, parent_set_code, digital, card_count)
              VALUES ('mh3', 'Modern Horizons 3', 'draft_innovation', '2024-06-14', NULL, 0, 500),

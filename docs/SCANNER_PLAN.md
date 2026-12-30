@@ -31,7 +31,7 @@ Record the source and permitted uses of each dataset, model and index before usi
 [Run the benchmark](../tools/scanner/README.md) with one command that can replay a fixed set of images offline and produce a report. No webcam, training run or changes to the app are needed for this step.
 
 - [x] Create the isolated Python project. Separate asset preparation from evaluation. Pin the dataset, model, preprocessing, reference index and catalog versions in each report.
-- [x] Open `data/mooligan.sqlite` read-only. Use paper printings from `cards`. Score identity by `oracle_id` and exact printing by `cards.id`. Record missing IDs and images. Never open the user database for evaluation.
+- [x] Open `data/scrollrack.sqlite` read-only. Use paper printings from `cards`. Score identity by `oracle_id` and exact printing by `cards.id`. Record missing IDs and images. Never open the user database for evaluation.
 - [x] Replay HanClinto's [Sol Ring dataset](https://huggingface.co/datasets/HanClinto/solring-eval) against the full available MTG reference index using [CollectorVision](https://github.com/HanClinto/CollectorVision) as a baseline. Keep ground truth out of the candidate search. Confirm all 21 IDs are in the index and report any gaps.
 - [x] Run first with the supplied corners, then with detected corners. Compare one frame against a rolling window of up to five frames in capture order. Reset between clips. Report failures to detect, top five candidates, exact hits and processing time per stage.
 - [x] Save a short report with the reproduction command and the most common confusions. A second offline run should reproduce the same decisions.
@@ -62,7 +62,7 @@ The 307 frames come from 21 printings of one card. This is a stress test for rep
 - [ ] For retrieval, start with a pretrained MobileNetV3 Small, 224-pixel inputs and a 128-dimensional embedding. Train it to bring photos close to the matching reference. Include similar reprints in each batch. Generate perspective, blur, lighting and occlusion variations on demand. Keep real camera footage for evaluation.
 - [ ] Compare against B on identical clips and index coverage. Keep the change only if it improves the measured failure without sacrificing acceptance precision or making the scanner too slow. Record the model, settings, seed and result.
 
-## D. Bring the winning approach into Mooligan
+## D. Bring the winning approach into Scroll Rack
 
 - [ ] Index reference faces by printing ID and face index. Use `card_images` for the front and `card_faces` for additional image-bearing faces. Both sides resolve to one printing. Refresh new printings by computing their vectors with the existing model.
 - [ ] Version the model, preprocessing and index together. Rebuild vectors when the embedding model changes. Verify downloads before switching, retain the last working pair and send unknown IDs to review. Test an interrupted update offline.

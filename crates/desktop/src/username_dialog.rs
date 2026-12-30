@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use gpui_kit::{App, Entity, Window};
-use mooligan_core::sync::protocol::validate::normalize_username;
+use scrollrack_core::sync::protocol::validate::normalize_username;
 
 use crate::dialogs;
 use crate::friends::Friends;

@@ -12,10 +12,10 @@
 //! nothing is kept but how the account's own are doing, in the snapshot.
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Subscription, Task};
-use mooligan_core::friends::Snapshot;
-use mooligan_core::sync::ApiError;
-use mooligan_core::sync::account::{Identity, Link};
-use mooligan_core::sync::protocol::ErrorCode;
+use scrollrack_core::friends::Snapshot;
+use scrollrack_core::sync::ApiError;
+use scrollrack_core::sync::account::{Identity, Link};
+use scrollrack_core::sync::protocol::ErrorCode;
 
 use crate::sync::{AccountEvent, AccountSync, Acted, Failure, FailureKind, FriendAction, Server};
 use crate::user_data::{UserData, run};

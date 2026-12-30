@@ -23,10 +23,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     div, px,
 };
-use mooligan_core::friends::{FriendSummary, Snapshot};
-use mooligan_core::ids::now_ms;
-use mooligan_core::sync::protocol::validate::normalize_username;
-use mooligan_core::sync::protocol::{
+use scrollrack_core::friends::{FriendSummary, Snapshot};
+use scrollrack_core::ids::now_ms;
+use scrollrack_core::sync::protocol::validate::normalize_username;
+use scrollrack_core::sync::protocol::{
     ErrorCode, MAX_USERNAME, MIN_USERNAME, RequestOutcome, Visibility,
 };
 
@@ -510,8 +510,8 @@ impl FriendsView {
             // the title bar.
             (
                 "Friends need an account",
-                "Mooligan was started without an account server, so there's nowhere to sign in. \
-                 Set MOOLIGAN_SERVER to the server's address and open Mooligan again.",
+                "Scroll Rack was started without an account server, so there's nowhere to sign in. \
+                 Set SCROLLRACK_SERVER to the server's address and open Scroll Rack again.",
             )
         } else {
             (

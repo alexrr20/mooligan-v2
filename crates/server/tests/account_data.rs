@@ -3,11 +3,11 @@
 mod common;
 
 use common::{Server, batch, copies, deck, group, in_group, new_id};
-use mooligan_core::sync::protocol::{
+use scrollrack_core::sync::protocol::{
     Changes, DeckCardChange, DeckChange, ErrorCode, GroupChange, MAX_BATCH_CHANGES,
     MAX_COLLECTION_RECORDS, MAX_DECK_SLOT_RECORDS, MAX_DECKS, SyncRequest,
 };
-use mooligan_core::sync::{ApiError, Client, Transport};
+use scrollrack_core::sync::{ApiError, Client, Transport};
 use serde_json::json;
 use std::thread;
 
@@ -347,8 +347,8 @@ fn emails_stop_at_the_daily_limit() {
 /// Sync two devices, the second time after a backup point; go back to that
 /// point the way a restore would.
 fn restore(after_restore: Option<&'static str>) {
-    use mooligan_core::collection::{self, Slot};
-    use mooligan_core::sync::testkit;
+    use scrollrack_core::collection::{self, Slot};
+    use scrollrack_core::sync::testkit;
 
     let server = Server::start();
     let (ca, account) = server.sign_in("restored@x.test");
@@ -358,8 +358,8 @@ fn restore(after_restore: Option<&'static str>) {
     testkit::link_device(&b, &account);
     let card = testkit::card_id;
     collection::add(&a, &Slot::new(card(0)), 1).unwrap();
-    mooligan_core::sync::sync(&a, &ca).unwrap();
-    mooligan_core::sync::sync(&b, &cb).unwrap();
+    scrollrack_core::sync::sync(&a, &ca).unwrap();
+    scrollrack_core::sync::sync(&b, &cb).unwrap();
     server.execute(
         "CREATE TABLE backup_users AS SELECT * FROM users;
          CREATE TABLE backup_collection AS SELECT * FROM collection_cards;",
@@ -367,8 +367,8 @@ fn restore(after_restore: Option<&'static str>) {
 
     collection::add(&a, &Slot::new(card(1)), 2).unwrap();
     collection::add(&a, &Slot::new(card(0)), 4).unwrap();
-    mooligan_core::sync::sync(&a, &ca).unwrap();
-    mooligan_core::sync::sync(&b, &cb).unwrap();
+    scrollrack_core::sync::sync(&a, &ca).unwrap();
+    scrollrack_core::sync::sync(&b, &cb).unwrap();
     server.execute(
         "DELETE FROM collection_cards;
          INSERT INTO collection_cards SELECT * FROM backup_collection;
@@ -380,7 +380,7 @@ fn restore(after_restore: Option<&'static str>) {
 
     collection::add(&b, &Slot::new(card(2)), 1).unwrap();
     for (conn, client) in [(&b, &cb), (&a, &ca), (&b, &cb)] {
-        mooligan_core::sync::sync(conn, client).unwrap();
+        scrollrack_core::sync::sync(conn, client).unwrap();
     }
     let want = [(card(0), 1), (card(1), 2), (card(2), 1)];
     for conn in [&a, &b] {

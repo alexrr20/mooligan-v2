@@ -45,7 +45,7 @@ them against Scryfall's counts.
 
 ### Expected: data scope and freshness
 - `lang:`, `lang:any`, `in:<language>`: need an `all_cards` import
-  (`mooligan import --kind all`). A `default_cards` catalog only has the few
+  (`scrollrack import --kind all`). A `default_cards` catalog only has the few
   cards printed solely in another language.
 - Off by a handful on large queries (`is:spell` 32714 vs 32717, `date>=…`,
   `year<=1994`, prices like `tix>15.00`): the bulk file is up to a day older

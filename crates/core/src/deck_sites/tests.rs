@@ -141,7 +141,7 @@ fn scryfall() {
     );
 }
 
-/// `cargo test -p mooligan-core -- --ignored real_decks` asks the sites.
+/// `cargo test -p scrollrack-core -- --ignored real_decks` asks the sites.
 #[test]
 #[ignore = "needs the network"]
 fn real_decks() {

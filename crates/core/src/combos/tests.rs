@@ -242,7 +242,7 @@ fn combos_can_lack_their_only_named_card() {
 
 #[test]
 fn a_snapshot_stays_as_it_is_during_an_update() {
-    let path = std::env::temp_dir().join(format!("mooligan-combos-{}", uuid::Uuid::now_v7()));
+    let path = std::env::temp_dir().join(format!("scrollrack-combos-{}", uuid::Uuid::now_v7()));
     let first = Site(vec![combo("one", 1, &["o-guide"])], "a");
     let mut writer = Store::open(&path).unwrap();
     update(&mut writer, &first, |_| ()).unwrap();
@@ -318,7 +318,7 @@ fn an_update_replaces_everything_or_nothing() {
 #[test]
 fn a_file_can_be_gzipped() {
     let site = Site(vec![combo("one", 1, &["o-guide"])], "a");
-    let path = std::env::temp_dir().join(format!("mooligan-combos-{}", uuid::Uuid::now_v7()));
+    let path = std::env::temp_dir().join(format!("scrollrack-combos-{}", uuid::Uuid::now_v7()));
     let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     zip.write_all(&site.json()).unwrap();
     let zipped = zip.finish().unwrap();

@@ -8,9 +8,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-mooligan-core = { path = "crates/core" }
+scrollrack-core = { path = "crates/core" }
 # Sync and account messages, shared by the app and the server.
-mooligan-protocol = { path = "crates/protocol" }
+scrollrack-protocol = { path = "crates/protocol" }
 # `functions`: custom SQL functions for search (regex, mana-cost comparisons).
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 # Regex search (`o:/.../`) needs lookarounds, which the `regex` crate lacks.

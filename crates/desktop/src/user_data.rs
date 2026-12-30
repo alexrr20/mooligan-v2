@@ -12,27 +12,27 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task, Window};
-use mooligan_core::art::{self, Art};
-use mooligan_core::buildable::{self, Found, Pool, Search, Site, Store};
-use mooligan_core::collection::{
+use rusqlite::Connection;
+use scrollrack_core::art::{self, Art};
+use scrollrack_core::buildable::{self, Found, Pool, Search, Site, Store};
+use scrollrack_core::collection::{
     self, CollectionEntry, CollectionPage, ImportMode, ListOptions, Slot, Stats,
 };
-use mooligan_core::combos;
-use mooligan_core::db;
-use mooligan_core::decklist::{Exported, ImportReport, Style};
-use mooligan_core::decks::price::{self, DeckPrice};
-use mooligan_core::decks::primer::{self, Primer};
-use mooligan_core::decks::shopping::{self, Missing};
-use mooligan_core::decks::tokens::{self, Token};
-use mooligan_core::decks::{self, Deck, DeckCard, DeckList, DeckSummary, DeckUpdate};
-use mooligan_core::friends::{self, Owner, Snapshot};
-use mooligan_core::groups::{self, Added, Group, GroupSummary, ImportFrom, Kind, Memberships};
-use mooligan_core::legality::Issue;
-use mooligan_core::model::{Board, Finish, Marketplace};
-use mooligan_core::settings;
-use mooligan_core::sync::Db;
-use mooligan_core::sync::protocol::PublicDeck;
-use rusqlite::Connection;
+use scrollrack_core::combos;
+use scrollrack_core::db;
+use scrollrack_core::decklist::{Exported, ImportReport, Style};
+use scrollrack_core::decks::price::{self, DeckPrice};
+use scrollrack_core::decks::primer::{self, Primer};
+use scrollrack_core::decks::shopping::{self, Missing};
+use scrollrack_core::decks::tokens::{self, Token};
+use scrollrack_core::decks::{self, Deck, DeckCard, DeckList, DeckSummary, DeckUpdate};
+use scrollrack_core::friends::{self, Owner, Snapshot};
+use scrollrack_core::groups::{self, Added, Group, GroupSummary, ImportFrom, Kind, Memberships};
+use scrollrack_core::legality::Issue;
+use scrollrack_core::model::{Board, Finish, Marketplace};
+use scrollrack_core::settings;
+use scrollrack_core::sync::Db;
+use scrollrack_core::sync::protocol::PublicDeck;
 
 use crate::buildable_view::Cards;
 use crate::catalog::guard;

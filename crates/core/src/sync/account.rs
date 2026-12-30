@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use mooligan_protocol::Account;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use scrollrack_protocol::Account;
 
 use super::Error;
 use crate::{friends, ids};

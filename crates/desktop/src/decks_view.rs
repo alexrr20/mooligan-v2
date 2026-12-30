@@ -13,7 +13,7 @@ use gpui_kit::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Task,
     TestSupportExt as _, Window, div, img, px, rems,
 };
-use mooligan_core::decks::DeckSummary;
+use scrollrack_core::decks::DeckSummary;
 
 use crate::buildable_view::DeckSource;
 use crate::deck_name::DeckNameEdit;

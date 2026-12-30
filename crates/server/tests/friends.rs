@@ -8,12 +8,12 @@ use std::sync::Barrier;
 use std::thread;
 
 use common::{Call, Server, batch, copies, deck, group, in_group, new_id};
-use mooligan_core::sync::protocol::{
+use scrollrack_core::sync::protocol::{
     Account, Changes, ErrorCode, FriendCollectionPage, FriendCollectionRequest, MAX_BLOCKS,
     MAX_FRIENDS, MAX_OUTGOING_REQUESTS, Profile, ProfileUpdate, RequestOutcome, Social,
     SyncRequest, SyncResponse, Visibility,
 };
-use mooligan_core::sync::{ApiError, Client, Transport};
+use scrollrack_core::sync::{ApiError, Client, Transport};
 use serde_json::json;
 use uuid::Uuid;
 

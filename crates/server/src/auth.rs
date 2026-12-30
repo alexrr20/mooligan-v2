@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use mooligan_protocol::{
+use scrollrack_protocol::{
     Account, Device, ErrorCode, MAX_DEVICE_NAME, VerifyRequest, VerifyResponse, validate::clip,
 };
 use sqlx::PgConnection;
