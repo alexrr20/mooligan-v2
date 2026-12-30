@@ -7,6 +7,7 @@
 //! [`db::open_user`]), which attaches the catalog read-only.
 
 pub mod art;
+pub mod bracket;
 pub mod buildable;
 pub mod cards;
 pub mod catalog;
@@ -27,6 +28,7 @@ pub mod mana;
 pub mod model;
 pub mod news;
 pub mod prices;
+pub mod refresh;
 pub mod search;
 pub mod sets;
 pub mod settings;

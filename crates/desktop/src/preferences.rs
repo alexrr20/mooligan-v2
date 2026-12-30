@@ -24,6 +24,8 @@ pub struct Preferences {
     pub news: bool,
     /// The format new decks start with, a [`format::ALL`] key.
     pub format: Option<&'static str>,
+    /// Whether new cards and prices are downloaded without being asked for.
+    pub card_updates: bool,
 }
 
 impl Default for Preferences {
@@ -36,6 +38,7 @@ impl Default for Preferences {
             start: Tab::Home,
             news: true,
             format: None,
+            card_updates: true,
         }
     }
 }
@@ -43,7 +46,7 @@ impl Default for Preferences {
 impl Global for Preferences {}
 
 /// The names of the settings, in the order of [`Preferences::values`].
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 8] = [
     "appearance",
     "accent",
     "motion",
@@ -51,6 +54,7 @@ const NAMES: [&str; 7] = [
     "start_tab",
     "home_news",
     "default_format",
+    "card_updates",
 ];
 
 impl Preferences {
@@ -64,7 +68,16 @@ impl Preferences {
             eprintln!("can't read the settings: {e}");
             Default::default()
         });
-        let [appearance, accent, motion, marketplace, start, news, format] = values;
+        let [
+            appearance,
+            accent,
+            motion,
+            marketplace,
+            start,
+            news,
+            format,
+            card_updates,
+        ] = values;
         let usual = Preferences::default();
         Preferences {
             appearance: picked(appearance, &Appearance::ALL, Appearance::key),
@@ -75,11 +88,12 @@ impl Preferences {
             start: (start.and_then(|key| Tab::from_key(&key))).unwrap_or(usual.start),
             news: news.map_or(usual.news, |news| news != "off"),
             format: format.and_then(|key| format::ALL.iter().copied().find(|f| *f == key)),
+            card_updates: card_updates.map_or(usual.card_updates, |on| on != "off"),
         }
     }
 
     /// As settings, in the order of [`NAMES`].
-    fn values(&self) -> [&'static str; 7] {
+    fn values(&self) -> [&'static str; 8] {
         [
             self.appearance.key(),
             self.accent.key(),
@@ -88,6 +102,7 @@ impl Preferences {
             self.start.key(),
             if self.news { "on" } else { "off" },
             self.format.unwrap_or_default(),
+            if self.card_updates { "on" } else { "off" },
         ]
     }
 

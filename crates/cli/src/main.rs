@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rusqlite::Connection;
 use scrollrack_core::buildable::Store;
 use scrollrack_core::sync::TokenStore;
-use scrollrack_core::{catalog, combos, db, drops, prices, search};
+use scrollrack_core::{catalog, combos, db, drops, prices, refresh, search};
 
 /// Scroll Rack dev CLI.
 #[derive(Parser)]
@@ -132,10 +132,12 @@ fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
         Command::Import { file, kind, sets } => {
+            let _lock = refresh::lock(&cli.db)?;
             let mut conn = open_catalog(&cli.db)?;
             import(&mut conn, &cli.db, file, kind, sets)?;
         }
         Command::Sets { file } => {
+            let _lock = refresh::lock(&cli.db)?;
             let mut conn = open_catalog(&cli.db)?;
             match file {
                 Some(file) => import_sets(&mut conn, &file)?,
@@ -147,6 +149,7 @@ fn run() -> Result<ExitCode> {
             }
         }
         Command::Prices { file, ids } => {
+            let _lock = refresh::lock(&cli.db)?;
             let mut conn = open_catalog(&cli.db)?;
             let files = match (file, ids) {
                 (Some(prices), Some(identifiers)) => prices::Files {

@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, Transaction};
 
 use crate::date;
 
@@ -22,7 +22,7 @@ mod reminder;
 mod scryfall;
 mod sets;
 
-pub(crate) use download::fetch_to;
+pub(crate) use download::{FILE_TIMEOUT, fetch_to};
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +52,14 @@ pub enum Error {
     EmptyCatalog,
 }
 
+/// How far a download is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bytes {
+    pub done: u64,
+    /// `None` if the server doesn't say.
+    pub total: Option<u64>,
+}
+
 /// Which Scryfall bulk file to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BulkKind {
@@ -73,6 +81,26 @@ impl BulkKind {
             BulkKind::AllCards => "all_cards",
         }
     }
+
+    /// The kind of a file by the name [`download`] gave it.
+    pub fn of_file(name: &str) -> Option<BulkKind> {
+        let all = [
+            BulkKind::DefaultCards,
+            BulkKind::OracleCards,
+            BulkKind::AllCards,
+        ];
+        let (kind, _) = name.split_once('-')?;
+        all.into_iter().find(|k| k.scryfall_type() == kind)
+    }
+}
+
+/// Note in `meta` that something was imported just now, as part of the import.
+pub(crate) fn note_import(tx: &Transaction, key: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        [key, &crate::refresh::now().to_string()],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,7 +152,19 @@ pub fn info(conn: &Connection) -> rusqlite::Result<Info> {
 /// exists the download is skipped. Older files of the same kind in `dest_dir` are removed
 /// after a successful download.
 pub fn download(kind: BulkKind, dest_dir: &Path) -> Result<PathBuf, Error> {
-    download::download(kind, dest_dir)
+    let file = download::download(kind, None, dest_dir, &mut |_| {})?;
+    Ok(file.expect("only a file there is already is left out"))
+}
+
+/// Like [`download`], unless the latest file is still the one called `have`.
+/// Tells `progress` how far it is.
+pub fn download_newer(
+    kind: BulkKind,
+    have: Option<&str>,
+    dest_dir: &Path,
+    progress: &mut dyn FnMut(Bytes),
+) -> Result<Option<PathBuf>, Error> {
+    download::download(kind, have, dest_dir, progress)
 }
 
 /// Replace the catalog with the contents of a Scryfall bulk file.
@@ -159,7 +199,7 @@ pub fn newest_sets_file(dir: &Path) -> Option<PathBuf> {
 /// Replace the `sets` table with the sets in a Scryfall set list JSON file
 /// (the `/sets` response), returning how many were stored. Codes are stored
 /// lowercase. The cards are left alone. Also writes the `meta` row
-/// `catalog.sets_source_file`.
+/// `catalog.sets_source_file` and `catalog.sets_imported_at`.
 pub fn import_sets(conn: &mut Connection, path: &Path) -> Result<usize, Error> {
     sets::import_sets(conn, path)
 }

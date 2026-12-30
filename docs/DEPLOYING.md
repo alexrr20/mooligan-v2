@@ -74,7 +74,7 @@ Rate limits count requests per address too. Behind Railway's proxy, the connecti
 
    ```
    curl -X POST https://api.yourdomain/v1/auth/code \
-     -H 'x-scrollrack-protocol: 6' -H 'content-type: application/json' \
+     -H 'x-scrollrack-protocol: 7' -H 'content-type: application/json' \
      -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7' -d '{"email":"x"}'
    ```
 

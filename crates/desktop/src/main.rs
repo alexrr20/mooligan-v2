@@ -4,6 +4,7 @@ mod account_dialog;
 mod app;
 mod art_picker;
 mod buildable_view;
+mod card_data;
 mod card_detail;
 mod card_grid;
 mod catalog;
@@ -50,6 +51,7 @@ use gpui_kit::{
 use scrollrack_core::buildable::{Archidekt, Store};
 use scrollrack_core::combos::CommanderSpellbook;
 use scrollrack_core::news::Feed;
+use scrollrack_core::refresh::Online;
 use scrollrack_core::sync::{TokenStore, client};
 
 use crate::app::{ScrollRackApp, Startup, Tab};
@@ -61,7 +63,7 @@ use crate::user_data::UserData;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Card catalog (SQLite) created by `scrollrack import`.
+    /// Card catalog (SQLite). The app offers to download it if it's missing.
     #[arg(long, env = "SCROLLRACK_DB", default_value = "data/scrollrack.sqlite")]
     db: PathBuf,
     /// Your decks and collection (SQLite; created if missing). Defaults to
@@ -124,13 +126,16 @@ fn main() {
         store: path.with_file_name(Store::FILE),
     };
     let combos = path.with_file_name(scrollrack_core::combos::Store::FILE);
-    let user = catalog.is_ok().then(|| {
-        let user =
-            UserData::open(&path, &args.db).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((
-            user,
-            sync::Config::new(server, TokenStore::for_database(&path)),
-        ))
+    let user = Box::new({
+        let catalog = args.db.clone();
+        move || {
+            let user =
+                UserData::open(&path, &catalog).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((
+                user,
+                sync::Config::new(server, TokenStore::for_database(&path)),
+            ))
+        }
     });
     let startup = Startup {
         query: args.query,
@@ -167,6 +172,8 @@ fn main() {
             user_data::init(cx);
             cx.set_global(source);
             combos::init(Arc::new(CommanderSpellbook), combos, cx);
+            let known = catalog.as_ref().ok().cloned();
+            card_data::init(Arc::new(Online), args.db, known, cx);
 
             app::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

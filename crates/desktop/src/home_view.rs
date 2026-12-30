@@ -141,6 +141,11 @@ impl HomeView {
                 this.reload_mine(cx);
             }
         }));
+        subscriptions.push(Revision::on_catalog(cx, |this, cx| {
+            if this.load_sets.is_some() {
+                this.reload_sets(cx);
+            }
+        }));
         if let Some((_, friends)) = &user {
             subscriptions.push(cx.observe(friends, |_, _, cx| cx.notify()));
         }
@@ -170,6 +175,15 @@ impl HomeView {
     /// to date.
     pub fn show(&mut self, cx: &mut Context<Self>) {
         self.today = date::today();
+        self.reload_sets(cx);
+        self.reload_mine(cx);
+        if Preferences::current(cx).news {
+            self.check_news(cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_sets(&mut self, cx: &mut Context<Self>) {
         let (catalog, today) = (self.catalog.clone(), self.today);
         self.load_sets = Some(run(
             cx,
@@ -179,11 +193,6 @@ impl HomeView {
                 cx.notify();
             },
         ));
-        self.reload_mine(cx);
-        if Preferences::current(cx).news {
-            self.check_news(cx);
-        }
-        cx.notify();
     }
 
     fn reload_mine(&mut self, cx: &mut Context<Self>) {

@@ -12,8 +12,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, label::Label, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Refineable as _, Rgba, SharedString,
+    AnyElement, App, Bounds, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Refineable as _, Rgba, SharedString, Stateful,
     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, TestSupportExt as _,
     Window, canvas, div, point, px, size, svg,
 };
@@ -63,6 +63,16 @@ pub fn svg_aspect(svg: &str) -> Option<f32> {
 /// An amount on the marketplace picked in the settings.
 pub fn price(amount: f64, cx: &App) -> String {
     money(Preferences::current(cx).marketplace.currency(), amount)
+}
+
+/// A line of a tooltip about a price: what `amount` is for, and how much it is.
+pub fn price_row(label: &'static str, amount: f64, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(label)
+        .justify_between()
+        .gap_6()
+        .child(Label::new(label).text_color(cx.theme().muted_foreground))
+        .child(Label::new(price(amount, cx)))
 }
 
 pub fn money(currency: Currency, amount: f64) -> String {

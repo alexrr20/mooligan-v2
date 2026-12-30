@@ -1,5 +1,5 @@
-//! Beside the deck: its mana curve, legality issues, and a search box to add
-//! cards, or what's known of a deck that isn't the user's.
+//! Beside the deck: its mana curve, legality issues, bracket, and a search box
+//! to add cards, or what's known of a deck that isn't the user's.
 
 use std::collections::HashMap;
 
@@ -16,6 +16,7 @@ use scrollrack_core::decks::arrange::TypeGroup;
 use scrollrack_core::decks::{DeckCard, Slot};
 use scrollrack_core::model::{Board, CardSummary};
 
+use super::bracket::Room;
 use super::{DeckEditor, MAX_RESULTS, Origin, Results, SIDEBAR_WIDTH};
 use crate::card_grid;
 use crate::mana;
@@ -27,8 +28,24 @@ use crate::user_data::DeckPage;
 const CURVE_BUCKETS: usize = 8;
 /// Of its tallest bar.
 const CURVE_HEIGHT: f32 = 44.;
-/// In windows shorter than this, the search results need its room.
+/// In windows shorter than this, the search results need its room. With a
+/// bracket they need some more.
 const CURVE_MIN_HEIGHT: f32 = 680.;
+const CURVE_BRACKET_HEIGHT: f32 = 40.;
+/// The same, for what puts the deck in its bracket, and by how much every
+/// legality issue but the first adds to it.
+const FOUND_MIN_HEIGHT: f32 = 820.;
+const ISSUE_HEIGHT: f32 = 40.;
+/// In windows shorter than this, everything has to be as small as it gets.
+const COMPACT_HEIGHT: f32 = 600.;
+/// Of all the legality issues; the rest scroll.
+const ISSUES_HEIGHT: f32 = 220.;
+/// What two lines of them take, with their title. If there are several they give
+/// way to the search results, but not beyond that.
+const LEGALITY_MIN_HEIGHT: f32 = 64.;
+/// What adding cards takes with some room for results, also without its title.
+const ADD_MIN_HEIGHT: f32 = 180.;
+const ADD_COMPACT_HEIGHT: f32 = 140.;
 
 impl DeckEditor {
     pub(super) fn render_sidebar(
@@ -38,7 +55,21 @@ impl DeckEditor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let curve = (window.viewport_size().height >= px(CURVE_MIN_HEIGHT))
+        let height = window.viewport_size().height;
+        let compact = height < px(COMPACT_HEIGHT);
+        let issues = page.issues.len().saturating_sub(1) as f32 * ISSUE_HEIGHT;
+        let found_height = FOUND_MIN_HEIGHT + issues.min(ISSUES_HEIGHT);
+        let room = match () {
+            _ if compact => Room::Line,
+            _ if height < px(found_height) => Room::Bracket,
+            _ => Room::Everything,
+        };
+        let bracket = self.render_bracket(&page.list.deck, room, cx);
+        let curve_height = match bracket {
+            Some(_) => CURVE_MIN_HEIGHT + CURVE_BRACKET_HEIGHT,
+            None => CURVE_MIN_HEIGHT,
+        };
+        let curve = (height >= px(curve_height))
             .then(|| mana_curve(&page.list.cards, cx))
             .flatten();
         let boards: &[(&str, Board)] = &[
@@ -138,9 +169,10 @@ impl DeckEditor {
             .pl_2()
             // Up to where the toolbar ends.
             .pr_4()
-            .gap_6()
+            .map(|s| if compact { s.gap_3() } else { s.gap_6() })
             .children(curve)
             .child(self.render_legality(page, cx))
+            .children(bracket)
             .when_some(self.preview.clone(), |sidebar, preview| {
                 sidebar.children(render_about(&preview.origin, cx))
             })
@@ -148,9 +180,12 @@ impl DeckEditor {
                 sidebar.child(
                     v_flex()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(match compact {
+                            true => ADD_COMPACT_HEIGHT,
+                            false => ADD_MIN_HEIGHT,
+                        }))
                         .gap_2()
-                        .child(ui::section_title("Add cards", cx))
+                        .when(!compact, |s| s.child(ui::section_title("Add cards", cx)))
                         .child(
                             crate::query_box::query_box(&self.search)
                                 .bordered(false)
@@ -177,7 +212,8 @@ impl DeckEditor {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .child(results),
+                                .child(results)
+                                .test_support(),
                         ),
                 )
             })
@@ -271,7 +307,8 @@ impl DeckEditor {
             Some(_) => v_flex()
                 .id("legality-issues")
                 .w_full()
-                .max_h(px(220.))
+                .min_h_0()
+                .max_h(px(ISSUES_HEIGHT))
                 .overflow_y_scroll()
                 .gap_1()
                 .children(page.issues.iter().map(|issue| {
@@ -289,9 +326,11 @@ impl DeckEditor {
                         )
                         .child(div().flex_1().min_w_0().child(issue.message.clone()))
                 }))
+                .test_support()
                 .into_any_element(),
         };
         v_flex()
+            .when(page.issues.len() > 1, |s| s.min_h(px(LEGALITY_MIN_HEIGHT)))
             .gap_2()
             .child(ui::section_title(
                 match page.issues.len() {
@@ -301,45 +340,8 @@ impl DeckEditor {
                 cx,
             ))
             .child(body)
-            .children(game_changers(page, cx))
             .into_any_element()
     }
-}
-
-/// How many game changers a Commander deck plays, and the brackets that allow
-/// as many. Without a format it's only said of a deck that has some; in other
-/// formats they mean nothing.
-fn game_changers(page: &DeckPage, cx: &App) -> Option<AnyElement> {
-    let copies: u32 = (page.list.cards.iter())
-        .filter(|c| matches!(c.board, Board::Main | Board::Commander))
-        .filter(|c| c.card.as_ref().is_some_and(|c| c.game_changer))
-        .map(|c| c.quantity)
-        .sum();
-    match page.list.deck.format.as_deref() {
-        Some("commander") => {}
-        None if copies > 0 => {}
-        _ => return None,
-    }
-    let count = match copies {
-        0 => "No game changers".to_string(),
-        n => ui::plural(n, "game changer", "game changers"),
-    };
-    let brackets = match copies {
-        0 => "Any bracket",
-        1..=3 => "Bracket 3 or higher",
-        _ => "Bracket 4 or higher",
-    };
-    let line = h_flex()
-        .id("deck-game-changers")
-        .gap_2()
-        .child(Label::new(count).text_sm())
-        .child(
-            Label::new(brackets)
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        )
-        .test_support();
-    Some(line.into_any_element())
 }
 
 /// Bars of the main deck's (and commander's) non-land cards by mana value,

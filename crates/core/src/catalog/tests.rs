@@ -1401,6 +1401,7 @@ fn sets_import() {
         meta(&conn, "catalog.sets_source_file"),
         s(p.file_name().unwrap().to_str().unwrap())
     );
+    assert!(meta(&conn, "catalog.sets_imported_at").is_some());
 
     // Importing cards keeps the sets, and importing sets keeps the cards.
     import_file(&mut conn, &fixture()).unwrap();

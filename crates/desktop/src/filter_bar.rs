@@ -31,7 +31,7 @@ use crate::mana;
 use crate::preferences::{self, Preferences};
 use crate::search_view::SearchView;
 use crate::ui;
-use crate::user_data::run;
+use crate::user_data::{Revision, run};
 
 /// Size of the color buttons.
 const COLOR: f32 = 22.;
@@ -127,6 +127,7 @@ fn sorts(market: Marketplace) -> [(Option<Sort>, &'static str); 10] {
 }
 
 pub struct FilterBar {
+    catalog: Catalog,
     search: Entity<SearchView>,
     /// The filters in the current query.
     filters: Filters,
@@ -141,7 +142,7 @@ pub struct FilterBar {
     /// The sets that match `set_filter`.
     set_rows: Rc<Vec<CardSet>>,
     set_scroll: UniformListScrollHandle,
-    _load: Task<()>,
+    load: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,17 +159,6 @@ impl FilterBar {
         let subtype = input("e.g. elf, equipment, aura");
         let text = input("e.g. draw a card");
         let set_filter = input("Find a set by name or code");
-        let load = run(
-            cx,
-            move || catalog.sets(),
-            |this: &mut Self, result, cx| match result {
-                Ok(sets) => {
-                    this.sets = sets;
-                    this.filter_sets(cx);
-                }
-                Err(e) => eprintln!("can't load the sets: {e}"),
-            },
-        );
         let subscriptions = vec![
             cx.observe_in(&search, window, |this, _, window, cx| this.sync(window, cx)),
             cx.subscribe_in(&subtype, window, |this, input, event, window, cx| {
@@ -188,8 +178,10 @@ impl FilterBar {
                     this.filter_sets(cx);
                 }
             }),
+            Revision::on_catalog(cx, Self::load_sets),
         ];
-        Self {
+        let mut this = Self {
+            catalog,
             search,
             filters: Filters::default(),
             color_mode: ColorMode::default(),
@@ -200,9 +192,26 @@ impl FilterBar {
             set_filter,
             set_rows: Rc::default(),
             set_scroll: UniformListScrollHandle::new(),
-            _load: load,
+            load: None,
             _subscriptions: subscriptions,
-        }
+        };
+        this.load_sets(cx);
+        this
+    }
+
+    fn load_sets(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.catalog.clone();
+        self.load = Some(run(
+            cx,
+            move || catalog.sets(),
+            |this, result, cx| match result {
+                Ok(sets) => {
+                    this.sets = sets;
+                    this.filter_sets(cx);
+                }
+                Err(e) => eprintln!("can't load the sets: {e}"),
+            },
+        ));
     }
 
     /// Show the filters of the query in the search box.
@@ -988,7 +997,10 @@ mod tests {
         )
         .unwrap();
         let catalog = Catalog::from_connection(conn);
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::user_data::init(cx);
+        });
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                 let search = cx.new(|cx| SearchView::new(catalog.clone(), window, cx));

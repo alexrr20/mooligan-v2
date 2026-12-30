@@ -58,18 +58,24 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 ### Card catalog (read-only, local)
 
 - Source: [Scryfall bulk data](https://scryfall.com/docs/api/bulk-data), not the per-request API.
-- Imported into local SQLite on each device and refreshed periodically. Not synced through Postgres.
+- Imported into local SQLite on each device. Not synced through Postgres.
+- **Kept up to date** by the desktop app while it's open (`crates/core/src/refresh`, `crates/desktop/src/card_data.rs`): the cards, sets and drops once they're a day old, the price history once it's a week old. It looks 10 seconds after the start and then at least every hour.
+  - When things were last imported, looked for in vain, or failed is in the catalog's `meta`, so a restart doesn't start over, and an import by the CLI counts. If Scryfall has nothing newer, it's asked again after 6 hours. After a failure it waits 15 minutes, then four times as long each time, up to a day.
+  - Each import is one transaction in WAL mode: searches go on with the old catalog, edits of decks aren't held up, and a failed or interrupted import changes nothing. A full one takes about 20 seconds. Then `Revision::catalog` has the open views load again.
+  - The [settings](#settings-page) can turn it off, and have buttons to update the cards or the prices at once. Updating the prices gets the cards too, as the current prices are in the same file; the history isn't downloaded again if that was done today.
+  - Without a catalog, or with one from before a schema change, the app opens on a start screen with a button to download the cards. Then it goes on without a restart, and the price history follows on its own. Nothing is downloaded before the button is clicked. A file that isn't a catalog, or one from a newer version, is left alone.
+  - A lock file next to the catalog keeps the CLI and other instances of the app from updating at the same time.
 - Searchable fully offline with Scryfall's full search syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`. Some results still differ slightly from scryfall.com; see [SEARCH_PARITY.md](SEARCH_PARITY.md).
 - For people who don't know the syntax, the Search tab has filter controls (colors, type, mana value, set, …). The query text is their only state: `crates/core/src/search/filters.rs` reads the filters out of a query and edits single terms in it, so typing and clicking stay in step and any UI can reuse it.
 - Card images are fetched on demand from Scryfall's image CDN and cached on disk.
 - Mana and card symbols are Scryfall's SVGs, bundled in the desktop app (`crates/desktop/assets/mana`) so they show offline and without a delay. Card type symbols are from the Mana font (`crates/desktop/assets/types`).
-- The set list (`/sets`, announced sets included) is imported along with the cards. `scrollrack sets` refreshes it alone, at most one request a day, to pick up new announcements. The Sets tab lays it out as a timeline (`crates/core/src/sets.rs`): upcoming sets first, then by year, with tokens, promos and other companions under their parent set. Each set has a page with every printing in it, in collector number order.
+- The set list (`/sets`, announced sets included) is imported along with the cards. `scrollrack sets` refreshes it alone, at most one request a day, to pick up new announcements. The Sets tab lays it out as a timeline (`crates/core/src/sets.rs`): upcoming sets first, then by year, with tokens, promos and other companions under their parent set. Each set has a page with every printing in it, in collector number order, and what they cost together on the marketplace picked in the settings (`sets::price`): each in the cheaper of its finishes, and in a tooltip also one of each card, as the rare versions make up most of the total.
 - **Secret Lair drops** (`crates/core/src/drops.rs`) are on the timeline one by one, each with its own date and page. A switch on the tab hides them, and is remembered (`sets_drops`). Scryfall has them all in one set from 2019, so which card is from which drop comes from [MTGJSON](https://mtgjson.com)'s `SLD.json` (1 MB), downloaded by `scrollrack import` and `scrollrack sets` at most once a day into `card_drops`. Bonus cards, tokens and some others aren't assigned to a drop there. They are only on the page of the whole set, which stays. Drops aren't sets to search for: `s:sld` finds them all.
 
 ### Price history (read-only, local)
 
 - Source: [MTGJSON](https://mtgjson.com) `AllPrices.json.xz` (the last 90 days of daily prices) and `csv/cardIdentifiers.csv.xz` (MTGJSON id → Scryfall id). xz rather than gzip: ~60 MB to download instead of ~165 MB, for about 2 s more decompression. Scryfall's bulk data only has today's prices.
-- `scrollrack prices` downloads both (~60 MB, reused for the rest of the day) and merges them into the catalog's `price_history` table (`crates/core/src/prices`). A catalog import doesn't touch that table, and each run merges into it instead of replacing it, so running it every few weeks keeps the history going past 90 days.
+- `scrollrack prices` downloads both (~60 MB, reused for the rest of the day) and merges them into the catalog's `price_history` table (`crates/core/src/prices`). A catalog import doesn't touch that table, and each run merges into it instead of replacing it, so running it every few weeks keeps the history going past 90 days. The desktop app does so every week, see above.
 - Kept series match Scryfall's price fields: USD from TCGplayer, EUR from Cardmarket, TIX from Cardhoarder, retail only, per finish. They are stored compactly (one varint per day, delta-encoded); 90 days for the whole catalog is about 55 MB.
 - An [open card](#open-card) in the desktop app draws the printing's history as an animated line chart with a series picker and hover readout.
 
@@ -101,12 +107,12 @@ A card opens in the middle of the window, over the dimmed page (`crates/desktop/
 
 ### Settings page
 
-Opened with the gear in the title bar or cmd-, (`crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, and how much room the downloaded card images take, with a button to clear them. Everything takes effect at once.
+Opened with the gear in the title bar or cmd-, (`crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. Everything takes effect at once.
 
 - What's picked is a GPUI global, `Preferences` (`crates/desktop/src/preferences.rs`), which views read when they render and observe if they have to load something again. It's kept as [settings](#user-data-synced), so it's per device.
 - The **accent** is one of six colors, or none, laid over the theme's own colors. The selected tab, buttons, checkboxes and charts have it. Lines and outlines get a darker shade where the color is too close to the background to be seen (3:1).
 - The **marketplace** (`model::Marketplace`) is whose prices the app shows, sums, sorts and filters by: TCGplayer in USD or Cardmarket in EUR. Nothing is converted: a card without a price there has none. An open card links to the card on the marketplace. The CLI uses TCGplayer's.
-- Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be imported again before the app opens it.
+- Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be updated before the app opens it, which the start screen offers.
 
 ### User data (synced)
 
@@ -117,7 +123,7 @@ User data lives in its own SQLite file (`user.sqlite`, next to the catalog by de
 - **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe), printing and finish, so foil and nonfoil copies of a card can be side by side. The finish counts for the price, not for legality. A deck's description is its **primer** (`decks/primer.rs`): Markdown in which `[[Card Name]]` links to the card. Its **banner**, the art behind the deck's header and on its tile, is picked like the [profile](#profile)'s and kept as a printing's id; without a pick it's the commander's art, or the main deck's most numerous card's (`decks::banner`). Dragging it moves the part of the art that shows, kept as a position until other art is picked. With an account, a deck is private or [public](#social-features).
 - **Deck views** (`decks/arrange.rs`; `crates/desktop/src/deck_editor`): a deck shows as a table, stacks or a grid. The main deck is grouped (type, mana value, color, rarity, set, or not), and every board sorted. How is a setting, the same for all decks.
 - **Prices** (`decks/price.rs`): the deck's total on the picked marketplace without the maybeboard, and in the tooltip beside it the sideboard's part, the total without basic lands, with every card's cheapest playable printing, and of the copies that aren't in the collection. *Use cheapest printings…* in the deck's menu, or `scrollrack deck cheapest`, changes every card to that printing, on all boards (`decks::use_cheapest_printings`); cards that already cost as little keep theirs.
-- **Tokens** (`decks/tokens.rs`): what the deck's cards make or use, from the related cards Scryfall lists for each printing. The import keeps those that are tokens, emblems, dungeons or markers in the catalog's `card_tokens`; catalogs from before that need another `scrollrack import`.
+- **Tokens** (`decks/tokens.rs`): what the deck's cards make or use, from the related cards Scryfall lists for each printing. The import keeps those that are tokens, emblems, dungeons or markers in the catalog's `card_tokens`; catalogs from before that get them with the next update.
 - **Collection** (`collection_cards`): one row per printing, finish, condition and language. The page (`crates/desktop/src/collection_view`) is a list, a table or a grid; the setting for friends' collections is apart from the user's own.
 - **Groups** (`card_groups`, `group_cards`): the user's own lists of cards, such as binders, a wishlist or cards to sell. A row in one is identified like a collection row and has its own quantity, and a card can be in several groups. A group's kind, picked when it's made, says what its cards are:
   - `owned`: copies in the collection. A group never holds more of them than the collection does; copies that leave the collection leave its groups (`groups::trim`, called by every collection write). A list imported into one takes copies from the collection and reports what it lacks, or adds new cards to both (`groups::import_text`).
@@ -143,6 +149,13 @@ User data lives in its own SQLite file (`user.sqlite`, next to the catalog by de
   - Some combos need any card of a kind, given as a Scryfall query, which is run on the deck's cards. Where there's no query, or one by Scryfall's tags (`otag:`), which the catalog doesn't have, the app says what to check for.
   - They ask to be credited with a link, which the pane and the CLI have.
 - **Legality** (`crates/core/src/legality`): per-format construction rules (deck and sideboard size, copy limits, commander and color identity) plus each card's legality from the catalog.
+- **Brackets** (`crates/core/src/bracket`): an estimate of a Commander deck's bracket, by [those of December 14, 2026](https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026) (Exhibition, Battlecruiser, Clash, High-Power, Unlimited). Beside the deck, or `scrollrack deck bracket`.
+  - It's the lowest bracket whose limits the deck keeps, with what puts it there. How a deck is meant to play can put it higher, which cards can't tell. The first two have the same limits, so the estimate is never Exhibition.
+  - Counted are game changers, those of them that are permanent fast mana, extra-turn cards, two-card combos that make a loop, a lock or a win, and mass land denial, by a card or by such a combo.
+  - Game changers come from the catalog, so a list that changes takes a new import. Fast mana and mass land denial are lists in the code, as Scryfall's data has neither; extra turns are found by the rules text. Combos are Commander Spellbook's, and only count once they were downloaded.
+  - A deck's bracket can be picked instead, which is the only way to Exhibition: from the menu beside the estimate, or with `scrollrack deck bracket DECK 1`. It's kept with the deck (`decks.bracket`, null for the estimate), synced like its name, and shown to those who see a public deck.
+  - A picked bracket can be higher than the estimate: that's how the deck is meant to play. If the deck has more than the bracket allows (`Estimate::too_much_for`), the app asks before it's picked, and marks it wherever the deck is opened. That's worked out from the cards each time, so it also shows once cards are added later, or on others' decks.
+  - The brackets are a beta. When they change, `Bracket::allows` and those lists have to.
 
 Rules that sync relies on:
 
@@ -185,7 +198,7 @@ They all need an account and build on sync. Friends (step 5) and public decks wo
 **Public decks** (`crates/server/src/decks.rs`, `crates/desktop/src/public_view.rs`, `deck_editor/social.rs` and `comments.rs`):
 
 - A deck is private until its owner makes it public, from the top of its page or with `scrollrack deck publish`. That's a field of the deck, synced like its name, so it takes effect with the next sync. Copies of a deck, imported ones and those brought into another account start out private.
-- **Who sees it:** everyone signed in, with its cards, primer and banner, under its owner's username. It isn't shown while the owner has no username, nor to anyone the owner blocked or who blocked the owner. Every refusal is the same "not found". There's no link for people without an account.
+- **Who sees it:** everyone signed in, with its cards, primer, banner and bracket, under its owner's username. It isn't shown while the owner has no username, nor to anyone the owner blocked or who blocked the owner. Every refusal is the same "not found". There's no link for people without an account.
 - **Views** count each person once a day, and never the owner. The owner sees how many, not who.
 - **Likes:** one per person, not on one's own decks. Only their number is told.
 - **Comments** are plain text of up to 2,000 characters, under the writer's username, 200 a day. The writer and the deck's owner can delete them. A comment is hidden from everyone if the deck's owner blocks its writer, and from a reader who blocks them. The app sends each with an id it keeps when trying again, so a lost answer doesn't post it twice.

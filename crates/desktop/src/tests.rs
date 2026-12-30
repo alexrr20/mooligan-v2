@@ -3,7 +3,7 @@
 //! friends.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use gpui_kit::{
     VisualTestContext, Window, point, px, size,
 };
 use rusqlite::Connection;
+use scrollrack_core::bracket::Bracket;
 use scrollrack_core::buildable;
 use scrollrack_core::collection::{self, ListOptions, Slot};
 use scrollrack_core::combos;
@@ -26,7 +27,8 @@ use scrollrack_core::friends;
 use scrollrack_core::groups::{self, Kind};
 use scrollrack_core::model::{Board, Finish, Marketplace};
 use scrollrack_core::news::{self, Feed};
-use scrollrack_core::settings;
+use scrollrack_core::prices::Files;
+use scrollrack_core::refresh;
 use scrollrack_core::sync::account::{self, CollectionChoice};
 use scrollrack_core::sync::protocol::MAX_DECK_DESCRIPTION;
 use scrollrack_core::sync::protocol::validate::normalize_username;
@@ -40,8 +42,9 @@ use scrollrack_core::sync::protocol::{
 };
 use scrollrack_core::sync::testkit::{self, MemoryServer, card_id};
 use scrollrack_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
+use scrollrack_core::{catalog, db, settings};
 
-use crate::app::{self, ScrollRackApp, Startup, Tab};
+use crate::app::{self, OpenUser, ScrollRackApp, Startup, Tab};
 use crate::buildable_view::DeckSource;
 use crate::catalog::Catalog;
 use crate::deck_editor::{DeckEditor, EditorEvent};
@@ -380,6 +383,7 @@ impl Fake {
                     description: "Attack.".into(),
                     banner_card_id: None,
                     banner_position: None,
+                    bracket: None,
                     public: true,
                     deleted: false,
                     created_at: 0,
@@ -868,6 +872,11 @@ struct Setup {
     offline: bool,
     /// Open on the tab from the settings, not on Decks.
     start: bool,
+    /// Keep the card data up to date from here. The databases are files then.
+    cards: Option<Arc<NewCards>>,
+    /// Start without a catalog that can be opened: makes what's there instead.
+    /// The user's database is one of its own then, not [`Ui::user`].
+    no_catalog: Option<fn(&Path)>,
 }
 
 fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
@@ -881,7 +890,19 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
     let tokens = TokenStore::Files(dir.clone());
     let fake = Arc::new(Fake::default());
 
-    let conn = testkit::device();
+    let files =
+        (setup.cards.is_some()).then(|| (dir.join("catalog.sqlite"), dir.join("user.sqlite")));
+    let conn = match &files {
+        Some((catalog, _)) if let Some(make) = setup.no_catalog => {
+            make(catalog);
+            testkit::device()
+        }
+        Some((catalog, user)) => {
+            testkit::add_test_cards(&db::open(catalog).unwrap());
+            db::open_user(user, catalog).unwrap()
+        }
+        None => testkit::device(),
+    };
     if setup.signed_in {
         testkit::link_device(&conn, &the_account());
         tokens.save("key", "token-0").unwrap();
@@ -921,7 +942,21 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
     if let Some(catalog) = setup.catalog {
         catalog(&conn);
     }
-    let catalog = Catalog::from_connection(conn);
+    let catalog = match &files {
+        Some((catalog, _)) => Catalog::open(catalog),
+        None => Ok(Catalog::from_connection(conn)),
+    };
+    assert_eq!(catalog.is_err(), setup.no_catalog.is_some());
+    let open_user: OpenUser = match &files {
+        Some((catalog, path)) if setup.no_catalog.is_some() => {
+            let (catalog, path) = (catalog.clone(), path.clone());
+            Box::new(move || Ok((UserData::open(&path, &catalog)?, config)))
+        }
+        _ => {
+            let user = user.clone();
+            Box::new(move || Ok((user, config)))
+        }
+    };
     let news = Feed::with_fetch(dir.join("news.json"), {
         let fake = fake.clone();
         move |source| {
@@ -937,24 +972,17 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
         app::bind_keys(cx);
         // Dialogs close at once.
         cx.set_reduce_motion(true);
+        if let (Some((path, _)), Some(source)) = (files, setup.cards) {
+            crate::card_data::init(source, path, catalog.as_ref().ok().cloned(), cx);
+        }
     });
     let opening = cx.update(|cx| {
-        let user = user.clone();
         gpui_kit::open_window(app::window_options(), cx, move |window, cx| {
             let startup = Startup {
                 tab: (!setup.start).then_some(Tab::Decks),
                 ..Startup::default()
             };
-            cx.new(|cx| {
-                ScrollRackApp::new(
-                    Ok(catalog),
-                    Some(Ok((user, config))),
-                    news,
-                    startup,
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| ScrollRackApp::new(catalog, open_user, news, startup, window, cx))
         })
     });
     cx.run_until_parked();
@@ -2067,49 +2095,65 @@ fn game_changers_are_marked(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_deck_counts_its_game_changers(cx: &mut TestAppContext) {
+fn a_commander_deck_has_a_bracket(cx: &mut TestAppContext) {
     let setup = Setup {
-        data: Some(|c| {
-            c.execute(
-                "UPDATE cards SET game_changer = 1 WHERE id = ?1",
-                [card_id(2)],
-            )
-            .unwrap();
-        }),
+        data: Some(a_game_changer),
         ..Setup::default()
     };
     let mut ui = open(cx, setup);
     let [commander, modern, none] = [Some("commander"), Some("modern"), None]
         .map(|format| ui.db(|c| decks::create_deck(c, "Burn", format).unwrap().id));
-    let add = |ui: &mut Ui, deck: &str, board, copies| {
-        let slot = decks::Slot::new(board, card_id(2));
+    let add = |ui: &mut Ui, deck: &str, board, card, copies| {
+        let slot = decks::Slot::new(board, card_id(card));
         ui.edit(|c| decks::add_card(c, deck, &slot, copies).map(|_| ()).unwrap());
         ui.frame();
     };
 
     ui.open_deck(&commander);
-    ui.sees("No game changers");
+    assert!(!ui.has("deck-bracket"), "nothing to go by");
+    add(&mut ui, &commander, Board::Main, 0, 1);
+    ui.sees("Battlecruiser");
+    ui.sees("Around 8 turns of setup before losing");
     // Those that may go in don't count.
-    add(&mut ui, &commander, Board::Maybe, 1);
-    ui.sees("No game changers");
-    add(&mut ui, &commander, Board::Commander, 1);
+    add(&mut ui, &commander, Board::Maybe, 2, 1);
+    ui.sees_no("game changer");
+    add(&mut ui, &commander, Board::Commander, 2, 1);
     ui.sees("1 game changer");
-    add(&mut ui, &commander, Board::Main, 2);
-    ui.sees("3 game changers");
-    ui.sees("Bracket 3 or higher");
-    add(&mut ui, &commander, Board::Main, 1);
+    ui.sees("Clash");
+    ui.sees("3+");
+    add(&mut ui, &commander, Board::Main, 2, 3);
     ui.sees("4 game changers");
-    ui.sees("Bracket 4 or higher");
+    ui.sees("High-Power");
+    ui.sees("4+");
+    assert!(!ui.has("bracket-no-combos"), "nowhere to get them");
+
+    // Short windows only have room for the bracket: the rest is in a tooltip.
+    ui.resize(app::MIN_WINDOW_WIDTH, 480.);
+    ui.sees("High-Power");
+    ui.sees_no("4 game changers");
+    ui.hover("bracket-estimate");
+    ui.wait(1.);
+    ui.sees("By Wizards' beta brackets of Dec 14, 2026");
+    ui.sees("Around 5 turns of setup before losing");
+    ui.sees("4 game changers");
+    ui.resize(1280., 1000.);
+    ui.hover("deck-back");
+    ui.wait(1.);
+    ui.sees("4 game changers");
+    ui.sees_no("Card B");
+    ui.hover("bracket-game-changers");
+    ui.wait(1.);
+    ui.sees("Card B");
 
     ui.click("deck-back");
     ui.open_deck(&modern);
-    add(&mut ui, &modern, Board::Main, 1);
-    assert!(!ui.has("deck-game-changers"));
+    add(&mut ui, &modern, Board::Main, 2, 1);
+    assert!(!ui.has("deck-bracket"));
 
     ui.click("deck-back");
     ui.open_deck(&none);
-    assert!(!ui.has("deck-game-changers"));
-    add(&mut ui, &none, Board::Main, 1);
+    assert!(!ui.has("deck-bracket"));
+    add(&mut ui, &none, Board::Main, 2, 1);
     ui.sees("1 game changer");
 }
 
@@ -4239,6 +4283,46 @@ fn drops_stay_switched_off_the_next_time(cx: &mut TestAppContext) {
     assert!(ui.has("sets-drops") && !ui.has("drop-Dune: Spice"));
 }
 
+#[gpui_kit::test]
+fn a_set_has_a_total_price(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(|conn| {
+                a_drop(conn);
+                two_currencies(conn);
+                conn.execute(
+                    "INSERT INTO card_drops (card_id, name)
+                     VALUES (?1, 'Dune: Spice'), (?2, 'Dune: Spice'), (?2, 'No price')",
+                    [card_id(1), card_id(2)],
+                )
+                .unwrap();
+            }),
+            ..Setup::default()
+        },
+    );
+    ui.click_id(("tabs", Tab::Sets as usize));
+    ui.click("drop-Dune: Spice");
+    ui.sees("$8.00");
+    ui.sees_no("One of each card");
+    ui.hover("set-price");
+    ui.wait(2.);
+    ui.sees("One of each card");
+    ui.sees("1 card has no known price");
+
+    // On the page that's open already.
+    ui.click("settings-button");
+    ui.click_id(("settings-marketplace", 1usize));
+    ui.click_id(("tabs", Tab::Sets as usize));
+    ui.sees("€7.00");
+    ui.sees_no("$8.00");
+
+    // Nothing rather than zero.
+    ui.click("set-back");
+    ui.click("drop-No price");
+    assert!(ui.has("set-back") && !ui.has("set-price"));
+}
+
 /// Canceling leaves everything as it was.
 #[gpui_kit::test]
 fn a_new_deck_from_home(cx: &mut TestAppContext) {
@@ -5430,6 +5514,7 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
                     ("marketplace", "cardmarket"),
                     ("start_tab", "sets"),
                     ("home_news", "off"),
+                    ("card_updates", "off"),
                     // From another version: as if it wasn't there.
                     ("default_format", "nonsense"),
                 ] {
@@ -5449,6 +5534,7 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
         start: Tab::Sets,
         news: false,
         format: None,
+        card_updates: false,
     };
     assert_eq!(ui.preferences(), expected);
     assert!(ui.cx.update(|cx| cx.theme().mode.is_dark()));
@@ -5510,7 +5596,7 @@ fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
     ui.sees("US dollars");
     ui.click_id(("settings-marketplace", 1usize));
     ui.sees("in euros");
-    ui.sees_no("scrollrack import");
+    ui.sees_no("fresh card data");
     assert_eq!(ui.saved("marketplace").as_deref(), Some("cardmarket"));
 
     ui.open_card(&card_id(0));
@@ -5536,9 +5622,9 @@ fn a_marketplace_prices_everything(cx: &mut TestAppContext) {
 fn cardmarket_says_when_foil_prices_are_missing(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     ui.click("settings-button");
-    ui.sees_no("scrollrack import");
+    ui.sees_no("fresh card data");
     ui.click_id(("settings-marketplace", 1usize));
-    ui.sees("scrollrack import");
+    ui.sees("fresh card data");
 }
 
 #[gpui_kit::test]
@@ -6660,4 +6746,613 @@ fn a_deck_lists_its_combos(cx: &mut TestAppContext) {
     ui.sees("In this deck · 2");
     ui.sees_no("One card away");
     assert_eq!(site.0.load(Ordering::SeqCst), 2, "without asking again");
+}
+
+/// Card B is one.
+fn a_game_changer(conn: &Connection) {
+    let sql = "UPDATE cards SET game_changer = 1 WHERE id = ?1";
+    assert_eq!(conn.execute(sql, [card_id(2)]).unwrap(), 1);
+}
+
+#[gpui_kit::test]
+fn a_bracket_can_be_picked(cx: &mut TestAppContext) {
+    let setup = Setup {
+        data: Some(a_game_changer),
+        ..Setup::default()
+    };
+    let mut ui = open(cx, setup);
+    let deck = ui.db(|c| {
+        decks::create_deck(c, "Chairs", Some("commander"))
+            .unwrap()
+            .id
+    });
+    let add = |ui: &mut Ui, card, copies| {
+        let slot = decks::Slot::new(Board::Main, card_id(card));
+        ui.edit(|c| {
+            decks::add_card(c, &deck, &slot, copies)
+                .map(|_| ())
+                .unwrap()
+        });
+        ui.frame();
+    };
+    let saved = |ui: &Ui| ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.bracket);
+    add(&mut ui, 0, 1);
+    ui.open_deck(&deck);
+    ui.sees("Battlecruiser");
+
+    // The same limits as the estimate's: nothing to warn about.
+    ui.pick("bracket-menu", 1);
+    assert!(!ui.has("ok"), "no dialog");
+    assert_eq!(saved(&ui), Some(Bracket::Exhibition));
+    ui.sees("Exhibition");
+    ui.sees("Around 9 turns of setup before losing");
+    assert!(!ui.has("bracket-mismatch"));
+    ui.hover("bracket-estimate");
+    ui.wait(1.);
+    ui.sees("The lowest bracket that allows its cards is 2, Battlecruiser.");
+    ui.hover("deck-back");
+    ui.wait(1.);
+
+    // The cards change after it was picked.
+    add(&mut ui, 2, 4);
+    ui.sees("Exhibition");
+    ui.sees_no("none allowed");
+    ui.hover("bracket-mismatch");
+    ui.wait(1.);
+    ui.sees("This deck has too much for bracket 1, Exhibition:");
+    ui.sees("4 game changers (none allowed)");
+    ui.sees("Its cards make it at least bracket 4, High-Power.");
+    ui.sees_no("Picked for this deck");
+    ui.hover("deck-back");
+    ui.wait(1.);
+
+    // Another that doesn't match, first not and then all the same.
+    ui.pick("bracket-menu", 3);
+    assert!(ui.has("ok"), "it asks first");
+    ui.press("escape");
+    assert!(!ui.has("ok"));
+    assert_eq!(saved(&ui), Some(Bracket::Exhibition));
+    ui.pick("bracket-menu", 3);
+    ui.click("ok");
+    assert_eq!(saved(&ui), Some(Bracket::Clash));
+    ui.sees("Around 7 turns of setup before losing");
+    assert!(ui.has("bracket-mismatch"));
+
+    // More than the cards ask for is how it's meant to play.
+    ui.pick("bracket-menu", 5);
+    assert!(!ui.has("ok"), "no dialog");
+    assert_eq!(saved(&ui), Some(Bracket::Unlimited));
+    assert!(!ui.has("bracket-mismatch"));
+
+    ui.pick("bracket-menu", 6);
+    assert_eq!(saved(&ui), None);
+    ui.sees("High-Power");
+}
+
+/// It's the owner's to see and to take back, whatever is known of the cards.
+#[gpui_kit::test]
+fn a_picked_bracket_shows_without_an_estimate(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let deck = ui.db(|c| {
+        let deck = decks::create_deck(c, "Chairs", Some("commander")).unwrap();
+        deck.id
+    });
+    let update = |ui: &mut Ui, update: DeckUpdate| {
+        ui.edit(|c| decks::update_deck(c, &deck, &update).map(|_| ()).unwrap());
+        ui.frame();
+    };
+    let pick = || DeckUpdate {
+        bracket: Some(Some(Bracket::Clash)),
+        ..DeckUpdate::default()
+    };
+    let format = |format: &str| DeckUpdate {
+        format: Some(Some(format.into())),
+        ..DeckUpdate::default()
+    };
+    let saved = |ui: &Ui| ui.db(|c| decks::deck(c, &deck).unwrap().unwrap().deck.bracket);
+
+    // No cards.
+    update(&mut ui, pick());
+    ui.open_deck(&deck);
+    ui.sees("Clash");
+    update(&mut ui, format("modern"));
+    assert!(!ui.has("deck-bracket"), "not for that format");
+    update(&mut ui, format("commander"));
+    ui.pick("bracket-menu", 6);
+    assert_eq!(saved(&ui), None);
+    assert!(!ui.has("deck-bracket"));
+
+    // No reading the combos.
+    let store = ui.dir.join("spellbook.sqlite");
+    std::fs::write(
+        &store,
+        "not a database, but long enough to be told from one".repeat(99),
+    )
+    .unwrap();
+    let site = Arc::new(Spellbook::default());
+    ui.cx.update(|cx| crate::combos::init(site, store, cx));
+    update(&mut ui, pick());
+    ui.sees("Couldn't estimate it");
+    ui.sees("Clash");
+    ui.hover("bracket-estimate");
+    ui.wait(1.);
+    ui.sees("Picked for this deck, by how it's meant to play.");
+    ui.hover("deck-back");
+    ui.wait(1.);
+    ui.pick("bracket-menu", 6);
+    assert_eq!(saved(&ui), None);
+    ui.sees("Couldn't estimate it");
+    ui.sees_no("Clash");
+}
+
+#[gpui_kit::test]
+fn cards_can_be_added_in_short_windows(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let deck = ui.db(|c| {
+        let deck = decks::create_deck(c, "Chairs", Some("commander")).unwrap();
+        // None of it is allowed.
+        for board in [Board::Commander, Board::Main] {
+            for card in 0..3 {
+                let slot = decks::Slot::new(board, card_id(card));
+                decks::add_card(c, &deck.id, &slot, 5).unwrap();
+            }
+        }
+        deck.id
+    });
+    ui.open_deck(&deck);
+    ui.in_editor(|e, window, cx| e.search_box().update(cx, |i, cx| i.focus(window, cx)));
+    ui.input("Card");
+    ui.wait(1.);
+    for height in [480., 599., 600., 719., 720., 1000.] {
+        ui.resize(app::MIN_WINDOW_WIDTH, height);
+        let results = ui.bounds("add-results");
+        let issues = ui.bounds("legality-issues");
+        assert!(issues.size.height >= px(30.), "{height}: {issues:?}");
+        assert!(results.size.height >= px(60.), "{height}: {results:?}");
+        assert!(results.bottom() <= px(height), "{height}: {results:?}");
+        let add = ui.bounds(SharedString::from(format!("add-{}", card_id(0))));
+        assert!(add.bottom() <= results.bottom(), "{height}: {add:?}");
+    }
+    ui.resize(app::MIN_WINDOW_WIDTH, 480.);
+    ui.click(&format!("add-{}", card_id(0)));
+    assert_eq!(ui.deck(), Some(("Chairs".into(), 16)));
+}
+
+#[gpui_kit::test]
+fn someones_deck_shows_the_bracket_they_picked(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    ui.edit(a_game_changer);
+    ui.fake.world(|w| {
+        for (deck, _) in &mut w.decks {
+            deck.deck.format = Some("commander".into());
+            deck.deck.bracket = Some(1);
+        }
+    });
+    ui.click("public-more");
+    let elves = tile(&ui, "bob", "Elves");
+    ui.click(&elves);
+    ui.sees("Exhibition");
+    assert!(!ui.has("bracket-menu"), "theirs to change");
+    ui.hover("bracket-mismatch");
+    ui.wait(1.);
+    ui.sees("1 game changer (none allowed)");
+    ui.click("deck-back");
+
+    let dredge = tile(&ui, "carol", "Dredge");
+    ui.click(&dredge);
+    ui.sees("Exhibition");
+    assert!(!ui.has("bracket-mismatch"));
+}
+
+#[gpui_kit::test]
+fn two_card_combos_count_for_the_bracket(cx: &mut TestAppContext) {
+    let (mut ui, _, _) = with_deck(cx);
+    let deck = ui.db(|c| decks::create_deck(c, "Two", Some("commander")).unwrap().id);
+    ui.edit(|c| {
+        for card in [0, 2] {
+            let slot = decks::Slot::new(Board::Main, card_id(card));
+            decks::add_card(c, &deck, &slot, 1).unwrap();
+        }
+    });
+    let store = ui.dir.join("spellbook.sqlite");
+    let site = Arc::new(Spellbook::default());
+    ui.cx.update({
+        let store = store.clone();
+        |cx| crate::combos::init(site, store, cx)
+    });
+    ui.open_deck(&deck);
+    ui.sees("Battlecruiser");
+    assert!(!store.exists(), "not made for that");
+
+    // The way to get them.
+    ui.click("bracket-no-combos");
+    ui.sees("Which combos are in this deck?");
+    ui.click("combos-update");
+    ui.click("combos-update");
+    ui.sees("High-Power");
+    ui.sees("1 two-card combo");
+    ui.sees("In this deck · 2");
+    assert!(!ui.has("bracket-no-combos"));
+    // And to those there are.
+    ui.click_id(("deck-pane", 0usize));
+    ui.sees_no("In this deck · 2");
+    ui.click("bracket-combos");
+    ui.sees("In this deck · 2");
+}
+
+// ---------------------------------------------------------------------------
+// Card data
+
+/// Scryfall and MTGJSON: the test cards, all for $9, and a new one.
+#[derive(Default)]
+struct NewCards {
+    offline: AtomicBool,
+    /// What was asked for, in order.
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl NewCards {
+    fn request(&self, what: &'static str) -> Result<(), catalog::Error> {
+        self.asked.lock().unwrap().push(what);
+        match self.offline.load(Ordering::SeqCst) {
+            true => Err(std::io::Error::other("no network").into()),
+            false => Ok(()),
+        }
+    }
+
+    /// What was asked for since the last call.
+    fn take(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+}
+
+impl refresh::Source for NewCards {
+    fn cards(
+        &self,
+        _: catalog::BulkKind,
+        have: Option<&str>,
+        dir: &Path,
+        _: &mut dyn FnMut(catalog::Bytes),
+    ) -> Result<Option<PathBuf>, catalog::Error> {
+        self.request("cards")?;
+        let name = "default_cards-1.jsonl.gz";
+        if have == Some(name) {
+            return Ok(None);
+        }
+        let card = |id: String, oracle_id: String, name: &str, number: usize| {
+            let card = serde_json::json!({
+                "id": id, "oracle_id": oracle_id, "name": name, "lang": "en",
+                "layout": "normal", "set": "tst", "set_name": "Test", "rarity": "common",
+                "collector_number": number.to_string(), "released_at": "2020-01-01",
+                "type_line": "Instant", "finishes": ["nonfoil"], "games": ["paper"],
+                "prices": {"usd": "9.00"},
+            });
+            format!("{card}\n")
+        };
+        let mut lines: String = (0..4)
+            .map(|i| {
+                let name = ["Card A", "Card B"][i / 2];
+                card(card_id(i), oracle_of(i), name, i)
+            })
+            .collect();
+        lines += &card("new".into(), "new".into(), "Card New", 99);
+        std::fs::write(dir.join(name), lines)?;
+        Ok(Some(dir.join(name)))
+    }
+
+    fn sets(&self, dir: &Path) -> Result<PathBuf, catalog::Error> {
+        let set = serde_json::json!({
+            "code": "tst", "name": "Brand New Set", "set_type": "expansion",
+            "released_at": "2020-01-01", "card_count": 5,
+        });
+        let path = dir.join("sets-1.json");
+        std::fs::write(&path, serde_json::json!({"data": [set]}).to_string())?;
+        Ok(path)
+    }
+
+    fn drops(&self, _: &Path) -> Result<PathBuf, catalog::Error> {
+        Err(std::io::Error::other("none").into())
+    }
+
+    fn prices(&self, dir: &Path) -> Result<Files, catalog::Error> {
+        self.request("prices")?;
+        let files = Files {
+            prices: dir.join("prices.json"),
+            identifiers: dir.join("ids.csv"),
+        };
+        std::fs::write(
+            &files.identifiers,
+            format!("uuid,scryfallId\nu,{}\n", card_id(0)),
+        )?;
+        let prices = r#"{"meta": {"date": "2026-12-30"}, "data": {"u": {"paper": {"tcgplayer":
+            {"retail": {"normal": {"2026-12-29": 8, "2026-12-30": 9}}}}}}}"#;
+        std::fs::write(&files.prices, prices)?;
+        Ok(files)
+    }
+}
+
+/// A deck with three of Card A, on a device that's to get its cards from there.
+fn with_new_cards(cx: &mut TestAppContext, setup: Setup) -> (Ui<'_>, Arc<NewCards>, String) {
+    let source = Arc::new(NewCards::default());
+    let ui = open(
+        cx,
+        Setup {
+            data: Some(|conn| {
+                collection::add(conn, &Slot::new(card_id(0)), 2).unwrap();
+                let deck = decks::create_deck(conn, "Burn", None).unwrap();
+                let slot = decks::Slot::new(Board::Main, card_id(0));
+                decks::add_card(conn, &deck.id, &slot, 3).unwrap();
+            }),
+            cards: Some(source.clone()),
+            ..setup
+        },
+    );
+    let deck = ui.db(|c| decks::list_decks(c).unwrap()[0].deck.id.clone());
+    (ui, source, deck)
+}
+
+#[gpui_kit::test]
+fn new_cards_show_up_everywhere(cx: &mut TestAppContext) {
+    let setup = Setup {
+        signed_in: true,
+        ..Setup::default()
+    };
+    let (mut ui, source, deck) = with_new_cards(cx, setup);
+    // Everything is open already, without prices.
+    ui.home_tab();
+    ui.click_id(("tabs", 5usize));
+    ui.sees("no set list yet");
+    ui.collection_tab();
+    ui.sees("2 copies · $0.00");
+    ui.open_deck(&deck);
+    ui.open_card(&card_id(0));
+    ui.sees("No price history yet");
+    ui.sees_no("$9.00");
+    assert_eq!(source.take(), [""; 0], "not right at the start");
+    ui.wait(5.);
+    ui.fake.take();
+
+    ui.wait(6.);
+    assert_eq!(source.take(), ["cards", "prices"]);
+    ui.sees("$9.00");
+    ui.sees_no("No price history yet");
+    assert_eq!(ui.card().as_deref(), Some(card_id(0).as_str()));
+    ui.press("escape");
+    ui.sees("$27.00");
+    ui.collection_tab();
+    ui.sees("$18.00");
+    ui.click_id(("tabs", 5usize));
+    assert!(ui.has("set-tst"));
+    // There's nothing to tell the server.
+    ui.wait(4.);
+    assert_eq!(ui.fake.take(), [""; 0]);
+
+    // They're good for a while.
+    ui.wait(2. * 3600.);
+    assert_eq!(source.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn new_sets_show_up_on_their_own(cx: &mut TestAppContext) {
+    let (mut ui, _, _) = with_new_cards(cx, Setup::default());
+    ui.click_id(("tabs", 5usize));
+    assert!(!ui.has("set-tst"));
+    ui.wait(11.);
+    assert!(ui.has("set-tst"));
+    ui.click("set-tst");
+    ui.sees("$45.00");
+}
+
+/// Imports from elsewhere show up without anything being due.
+#[gpui_kit::test]
+fn what_scrollrack_imports_shows_up(cx: &mut TestAppContext) {
+    let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    ui.click_id(("tabs", 5usize));
+    assert!(!ui.has("set-tst"));
+    let catalog = db::open(ui.dir.join("catalog.sqlite")).unwrap();
+    let note = |key: &str, at: i64| {
+        let sql = "INSERT OR REPLACE INTO meta VALUES (?1, ?2)";
+        catalog.execute(sql, [key, &at.to_string()]).unwrap();
+    };
+    // Between the start and the first look.
+    let sql = "INSERT INTO sets (code, name, set_type, released_at)
+               VALUES ('tst', 'Test Set', 'expansion', '2998-01-01')";
+    catalog.execute(sql, []).unwrap();
+    note("catalog.imported_at", refresh::now());
+    note("prices.imported_at", refresh::now());
+    ui.wait(11.);
+    assert!(ui.has("set-tst"));
+    ui.click("set-tst");
+    let shown = |ui: &mut Ui| {
+        ui.frame();
+        let page = ui.app.read_with(ui.cx, |app, _| app.set_page().unwrap());
+        page.read_with(ui.cx, |page, _| {
+            let set = page.set();
+            (set.name.clone(), set.released_at.clone().unwrap())
+        })
+    };
+    assert_eq!(shown(&mut ui), ("Test Set".into(), "2998-01-01".into()));
+
+    // Only the sets, on the page that's open.
+    let sql = "UPDATE sets SET name = 'Renamed Set', released_at = '2999-02-01'";
+    catalog.execute(sql, []).unwrap();
+    note("catalog.sets_imported_at", refresh::now());
+    ui.wait(3601.);
+    assert_eq!(shown(&mut ui), ("Renamed Set".into(), "2999-02-01".into()));
+    assert_eq!(source.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn a_search_is_done_again_with_new_cards(cx: &mut TestAppContext) {
+    let (mut ui, _, _) = with_new_cards(cx, Setup::default());
+    ui.click_id(("tabs", 1usize));
+    ui.input("card");
+    ui.wait(1.);
+    assert!(ui.has(&format!("card-{}", card_id(1))) || ui.has(&format!("card-{}", card_id(0))));
+    assert!(!ui.has("card-new"));
+    ui.wait(10.);
+    assert!(ui.has("card-new"));
+}
+
+#[gpui_kit::test]
+fn card_updates_can_be_turned_off(cx: &mut TestAppContext) {
+    let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    ui.click("settings-button");
+    ui.click("settings-card-updates");
+    assert_eq!(ui.saved("card_updates").as_deref(), Some("off"));
+    ui.wait(3. * 3600.);
+    assert_eq!(source.take(), [""; 0]);
+
+    // Unless asked.
+    ui.sees("None yet.");
+    ui.click("settings-update-cards");
+    assert_eq!(source.take(), ["cards"]);
+    ui.sees("None yet.");
+    ui.sees_no("nothing newer");
+    ui.click("settings-update-cards");
+    assert_eq!(source.take(), ["cards"]);
+    ui.sees("There's nothing newer yet.");
+    ui.wait(3. * 3600.);
+    assert_eq!(source.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn prices_can_be_updated_at_once(cx: &mut TestAppContext) {
+    let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    ui.click("settings-button");
+    ui.sees("None yet.");
+    // Today's come with the cards.
+    ui.click("settings-update-prices");
+    assert_eq!(source.take(), ["cards", "prices"]);
+    ui.sees("Up to Dec 30, 2026.");
+    ui.sees_no("Already updated today.");
+    // The history is of the day; there may be newer cards.
+    ui.click("settings-update-prices");
+    assert_eq!(source.take(), ["cards"]);
+    ui.sees("There's nothing newer yet.");
+    ui.sees("Already updated today.");
+    ui.collection_tab();
+    ui.sees("$18.00");
+}
+
+#[gpui_kit::test]
+fn card_updates_start_when_turned_on(cx: &mut TestAppContext) {
+    let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    ui.click("settings-button");
+    ui.click("settings-card-updates");
+    ui.wait(60.);
+    assert_eq!(source.take(), [""; 0]);
+    ui.click("settings-card-updates");
+    assert_eq!(source.take(), ["cards", "prices"]);
+}
+
+#[gpui_kit::test]
+fn a_failed_card_update_changes_nothing(cx: &mut TestAppContext) {
+    let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    source.offline.store(true, Ordering::SeqCst);
+    ui.wait(11.);
+    assert_eq!(source.take(), ["cards", "prices"]);
+    assert_eq!(ui.notifications(), 0);
+    ui.collection_tab();
+    ui.sees("2 copies · $0.00");
+    ui.click("settings-button");
+    ui.sees("Couldn't update the cards: I/O error: no network");
+    // Not over and over.
+    ui.wait(60.);
+    assert_eq!(source.take(), [""; 0]);
+
+    source.offline.store(false, Ordering::SeqCst);
+    ui.click("settings-update-cards");
+    ui.sees_no("Couldn't update");
+    ui.collection_tab();
+    ui.sees("$18.00");
+}
+
+fn without_catalog(cx: &mut TestAppContext, make: fn(&Path)) -> (Ui<'_>, Arc<NewCards>) {
+    let source = Arc::new(NewCards::default());
+    let ui = open(
+        cx,
+        Setup {
+            cards: Some(source.clone()),
+            no_catalog: Some(make),
+            ..Setup::default()
+        },
+    );
+    (ui, source)
+}
+
+#[gpui_kit::test]
+fn the_first_cards_come_from_the_start_screen(cx: &mut TestAppContext) {
+    let (mut ui, source) = without_catalog(cx, |_| {});
+    ui.sees("Get the cards to start");
+    assert!(!ui.has("settings-button"));
+    // Not without being asked.
+    ui.wait(2. * 3600.);
+    assert_eq!(source.take(), [""; 0]);
+
+    // Says so at once.
+    let shows_progress = ui
+        .window
+        .update(ui.cx, |_, window, cx| {
+            window.click(SharedString::from("download-cards"), cx);
+            window.render_frame(cx);
+            window
+                .try_find(SharedString::from("download-progress"))
+                .is_some()
+        })
+        .unwrap();
+    assert!(shows_progress);
+    ui.frame();
+    assert_eq!(source.take(), ["cards"]);
+    ui.sees_no("Get the cards to start");
+    assert_eq!(ui.tab(), Tab::Decks);
+    ui.click_id(("tabs", 1usize));
+    ui.input("new");
+    ui.wait(1.);
+    assert!(ui.has("card-new"));
+
+    // The rest comes on its own.
+    ui.wait(10.);
+    assert_eq!(source.take(), ["prices"]);
+    ui.open_card(&card_id(0));
+    ui.sees_no("No price history yet");
+    ui.wait(2. * 3600.);
+    assert_eq!(source.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn the_first_download_can_be_tried_again(cx: &mut TestAppContext) {
+    let (mut ui, source) = without_catalog(cx, |_| {});
+    source.offline.store(true, Ordering::SeqCst);
+    ui.click("download-cards");
+    ui.sees("Couldn't download the card data: I/O error: no network");
+    ui.wait(2. * 3600.);
+    assert_eq!(source.take(), ["cards"]);
+
+    source.offline.store(false, Ordering::SeqCst);
+    ui.click("download-cards");
+    assert_eq!(source.take(), ["cards"]);
+    assert_eq!(ui.tab(), Tab::Decks);
+    ui.click("settings-button");
+    ui.sees_no("Couldn't");
+}
+
+#[gpui_kit::test]
+fn an_outdated_catalog_is_updated_from_the_start_screen(cx: &mut TestAppContext) {
+    let (mut ui, source) = without_catalog(cx, |path| {
+        testkit::add_test_cards(&db::create_outdated(path).unwrap());
+    });
+    ui.sees("The card data needs an update");
+    ui.click("download-cards");
+    assert_eq!(source.take(), ["cards"]);
+    assert_eq!(ui.tab(), Tab::Decks);
+}
+
+#[gpui_kit::test]
+fn a_broken_catalog_is_left_alone(cx: &mut TestAppContext) {
+    let (mut ui, _) = without_catalog(cx, |path| {
+        std::fs::write(path, "This is something else entirely.".repeat(200)).unwrap();
+    });
+    ui.sees("Couldn't open the card catalog");
+    assert!(!ui.has("download-cards"));
 }

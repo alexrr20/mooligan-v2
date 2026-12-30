@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
-use crate::model::{CardSummary, text};
+use crate::model::{CardSummary, Finish, Marketplace, text};
 use crate::{date, drops};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +117,15 @@ pub fn get(conn: &Connection, code: &str) -> rusqlite::Result<Option<CardSet>> {
         .optional()
 }
 
+/// What there is of `set` now, a drop included, if it's still known.
+pub fn current(conn: &Connection, set: &CardSet) -> rusqlite::Result<Option<CardSet>> {
+    if set.is_drop {
+        let drops = drops::list(conn)?;
+        return Ok(drops.into_iter().find(|drop| drop.name == set.name));
+    }
+    get(conn, &set.code)
+}
+
 /// Every printing in `set`, tokens and other extras
 /// included, in collector number order: numerically (`"9"` < `"10"`), then
 /// as text (`"10"` < `"10a"`). Other-language printings are left out.
@@ -133,6 +142,41 @@ pub fn cards(conn: &Connection, set: &CardSet) -> rusqlite::Result<Vec<CardSumma
     ))?
     .query_map([&set.code], summary_row)?
     .collect()
+}
+
+/// What the cards of a set cost on one marketplace, each printing in the cheaper
+/// of its finishes. Those without a price don't count.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SetPrice {
+    /// Every printing.
+    pub total: f64,
+    /// Every card once, in its cheapest printing in the set.
+    pub one_of_each: f64,
+    /// Printings with a price, and without one.
+    pub priced: u32,
+    pub unpriced: u32,
+}
+
+/// The price of a set with these [`cards`].
+pub fn price(cards: &[CardSummary], market: Marketplace) -> SetPrice {
+    let mut price = SetPrice::default();
+    let mut cheapest: HashMap<&str, f64> = HashMap::new();
+    for card in cards {
+        let finishes = [Finish::Nonfoil, Finish::Foil];
+        let known = finishes.iter().filter_map(|f| card.prices.on(market, *f));
+        let Some(cost) = known.reduce(f64::min) else {
+            price.unpriced += 1;
+            continue;
+        };
+        price.priced += 1;
+        price.total += cost;
+        cheapest
+            .entry(card.oracle_id.as_deref().unwrap_or(&card.id))
+            .and_modify(|c| *c = c.min(cost))
+            .or_insert(cost);
+    }
+    price.one_of_each = cheapest.values().sum();
+    price
 }
 
 /// A set to feature, see [`featured`].
@@ -316,6 +360,46 @@ mod tests {
         let name = |code| get(&conn, code).unwrap().map(|set| set.name);
         assert_eq!(name("fdn").as_deref(), Some("Foundations"));
         assert_eq!(name("xyz"), None);
+    }
+
+    #[test]
+    fn a_set_has_a_price() {
+        let conn = db::open_in_memory().unwrap();
+        // A card in two printings, one only in foil, one cheaper in foil, one
+        // without a price and one of another set.
+        conn.execute_batch(
+            "INSERT INTO sets (code, name, set_type, digital, card_count)
+             VALUES ('fdn', 'Foundations', 'core', 0, 5);
+             INSERT INTO cards (id, oracle_id, name, name_folded, lang, layout, set_code, set_name,
+                                collector_number, rarity, released_at, usd, usd_foil, eur)
+             VALUES
+               ('a', 'one', 'One', 'one', 'en', 'normal', 'fdn', '', '1', 'rare', '', 2, 9, 4),
+               ('b', 'one', 'One', 'one', 'en', 'normal', 'fdn', '', '2', 'rare', '', NULL, 50, NULL),
+               ('c', 'two', 'Two', 'two', 'en', 'normal', 'fdn', '', '3', 'rare', '', 8, 5, NULL),
+               ('d', NULL, 'Three', 'three', 'en', 'normal', 'fdn', '', '4', 'rare', '', 1, NULL, NULL),
+               ('e', 'four', 'Four', 'four', 'en', 'normal', 'fdn', '', '5', 'rare', '', NULL, NULL, NULL),
+               ('f', 'five', 'Five', 'five', 'en', 'normal', 'xyz', '', '1', 'rare', '', 100, NULL, 100);",
+        )
+        .unwrap();
+        let cards = cards(&conn, &get(&conn, "fdn").unwrap().unwrap()).unwrap();
+        assert_eq!(
+            price(&cards, Marketplace::TcgPlayer),
+            SetPrice {
+                total: 58.,
+                one_of_each: 8.,
+                priced: 4,
+                unpriced: 1,
+            }
+        );
+        assert_eq!(
+            price(&cards, Marketplace::Cardmarket),
+            SetPrice {
+                total: 4.,
+                one_of_each: 4.,
+                priced: 1,
+                unpriced: 4,
+            }
+        );
     }
 
     #[test]

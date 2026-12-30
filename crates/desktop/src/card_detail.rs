@@ -389,6 +389,8 @@ pub struct CardDetailView {
     price_hover: Option<usize>,
     chart_bounds: ChartBounds,
     load: Option<Task<()>>,
+    /// Loading everything again.
+    refresh: Option<Task<()>>,
     /// What to find in the printings.
     find: Entity<InputState>,
     /// The printings found, as indexes into the page's.
@@ -434,6 +436,7 @@ impl CardDetailView {
             cx.notify();
         })
         .detach();
+        Revision::on_catalog(cx, Self::refresh).detach();
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find set or number"));
         cx.subscribe(&find, |this: &mut Self, _, event, cx| match event {
             InputEvent::Change => {
@@ -495,6 +498,7 @@ impl CardDetailView {
             price_hover: None,
             chart_bounds: ChartBounds::default(),
             load: None,
+            refresh: None,
             find,
             found: Vec::new(),
             printings_scroll: UniformListScrollHandle::new(),
@@ -780,6 +784,34 @@ impl CardDetailView {
             });
         }));
         cx.notify();
+    }
+
+    /// Load the cards again from a newer catalog, each in its place.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = self.near.keys().cloned().collect();
+        ids.push(self.card_id.clone());
+        let catalog = self.catalog.clone();
+        self.refresh = Some(run(
+            cx,
+            move || {
+                (ids.into_iter())
+                    .filter_map(|id| Some((catalog.card_page(&id).ok()?, id)))
+                    .collect::<Vec<_>>()
+            },
+            |this, pages, cx| {
+                // Another one may be shown by now.
+                for (page, id) in pages {
+                    let state = State::from(Ok(page));
+                    if id == this.card_id {
+                        this.price_hover = None;
+                        this.loaded(state, cx);
+                    } else if let Some(near) = this.near.get_mut(&id) {
+                        near.state = state;
+                    }
+                }
+                cx.notify();
+            },
+        ));
     }
 
     /// The card to show is there.
@@ -2277,7 +2309,7 @@ impl CardDetailView {
                 .h(px(82. + height))
                 .justify_center()
                 .child(
-                    Label::new("No price history. Run `scrollrack prices` to download it.")
+                    Label::new("No price history yet")
                         .text_xs()
                         .text_color(muted),
                 )

@@ -33,7 +33,7 @@ impl Source for Site {
 
 /// A combo of these cards, by Oracle id; those with a `*` have to be the
 /// commander.
-fn combo(id: &str, popularity: u32, cards: &[&str]) -> Value {
+pub(crate) fn combo(id: &str, popularity: u32, cards: &[&str]) -> Value {
     let uses: Vec<Value> = (cards.iter())
         .map(|card| {
             json!({
@@ -71,7 +71,7 @@ fn needing(mut combo: Value, id: i64, name: &str, query: Option<&str>) -> Value 
     combo
 }
 
-fn store_with(combos: Vec<Value>) -> Store {
+pub(crate) fn store_with(combos: Vec<Value>) -> Store {
     let mut store = Store::open(":memory:".as_ref()).unwrap();
     assert!(update(&mut store, &Site(combos, "a"), |_| ()).unwrap());
     store
@@ -136,6 +136,42 @@ fn combos_in_a_deck_and_one_card_away() {
     assert_eq!(lacks(&found), [("Lightning Bolt", 2)]);
     assert_eq!(ids(&found.near[0].combos), ["bolt too", "bolt"]);
     assert!(matches!(found.near[0].lack, Lack::Card { owned: 3, .. }));
+}
+
+#[test]
+fn pairs_that_decide_a_game() {
+    let conn = catalog();
+    let id = deck(&conn, Some("commander"));
+    let list = |id| decks::deck(&conn, id).unwrap().unwrap();
+    let does = |mut combo: Value, result: &str| {
+        combo["produces"] = json!([{"feature": {"name": result, "status": "S"}}]);
+        combo
+    };
+    let pair = |id, popularity| combo(id, popularity, &["o-krenko", "o-guide"]);
+    let mut two = does(pair("two of one", 9), "Lock");
+    two["uses"][0]["quantity"] = 2.into();
+    let led = |id, cards: &[&str]| does(combo(id, 5, cards), "Win the game");
+    let store = store_with(vec![
+        does(pair("loop", 1), "Near-infinite mana"),
+        does(pair("lock", 3), "Lock"),
+        does(pair("win", 2), "Each opponent loses the game"),
+        does(pair("strong", 9), "Destroy all creatures"),
+        does(pair("safe", 9), "You can't lose the game"),
+        led("led", &["o-krenko*", "o-guide"]),
+        led("led by another", &["o-krenko", "o-guide*"]),
+        // Not two cards, or not in the deck.
+        two,
+        does(combo("one", 9, &["o-guide"]), "Lock"),
+        does(combo("away", 9, &["o-guide", "o-bolt"]), "Lock"),
+        does(combo("three", 9, &["o-guide", "o-krenko", "o-elf"]), "Lock"),
+        needing(does(pair("kind", 9), "Lock"), 1, "Goblin", Some("t:goblin")),
+    ]);
+    let found = pairs(&store, &list(&id)).unwrap();
+    assert_eq!(ids(&found), ["led", "lock", "win", "loop"]);
+    assert_eq!(found[0].cards.len(), 2);
+
+    let empty = create_deck(&conn, "Empty", None).unwrap().id;
+    assert_eq!(pairs(&store, &list(&empty)).unwrap(), []);
 }
 
 #[test]

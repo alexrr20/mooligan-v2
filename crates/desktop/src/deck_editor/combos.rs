@@ -31,8 +31,9 @@ const PAGE: usize = 25;
 /// What's on the pane.
 pub(super) struct ComboPane {
     state: State,
-    /// Of what's in [`Combos`].
-    version: u64,
+    /// Of what's in [`Combos`], when the deck was last compared with it: here,
+    /// or for its bracket.
+    pub(super) version: u64,
     /// The ids of the combos with their steps shown.
     open: HashSet<String>,
     included: usize,
@@ -86,10 +87,11 @@ impl DeckEditor {
 
     /// Something happened to the combos there are.
     pub(super) fn combos_changed(&mut self, version: u64, cx: &mut Context<Self>) {
+        if version != self.combos.version {
+            // Which looks for them again if they show.
+            self.reload(cx);
+        }
         if self.pane == super::Pane::Combos {
-            if version != self.combos.version {
-                self.load_combos(cx);
-            }
             cx.notify();
         }
     }

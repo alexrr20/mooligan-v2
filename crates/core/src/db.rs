@@ -28,6 +28,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Sql(SCHEMA_V8),
 ];
 
+/// In the name of the imported file after an upgrade: what's new in the schema
+/// takes an import to fill, even of the same file. The kind of file is kept.
+const OUTDATED: &str = "outdated";
+
 /// Schema version of a fully migrated database.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
@@ -296,6 +300,7 @@ const USER_MIGRATIONS: &[&str] = &[
     USER_SCHEMA_V10,
     USER_SCHEMA_V11,
     USER_SCHEMA_V12,
+    USER_SCHEMA_V13,
 ];
 
 /// Schema version of a fully migrated user database.
@@ -670,6 +675,13 @@ CREATE TABLE social_decks (
 ) WITHOUT ROWID;
 "#;
 
+/// `bracket` is the number of the Commander bracket picked for the deck; NULL to
+/// go by [`crate::bracket::estimate`].
+const USER_SCHEMA_V13: &str = r#"
+ALTER TABLE decks ADD COLUMN bracket INTEGER;
+ALTER TABLE sync_decks ADD COLUMN bracket INTEGER;
+"#;
+
 /// Why [`open_user`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum UserOpenError {
@@ -858,12 +870,34 @@ fn setup(mut conn: Connection) -> rusqlite::Result<Connection> {
 }
 
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    migrate_to(conn, SCHEMA_VERSION)
+}
+
+/// A catalog as the version before this one made it.
+#[cfg(any(test, feature = "sync-testkit"))]
+pub fn create_outdated(path: &Path) -> rusqlite::Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    crate::search::functions::register(&conn)?;
+    migrate_to(&mut conn, SCHEMA_VERSION - 1)?;
+    Ok(conn)
+}
+
+fn migrate_to(conn: &mut Connection, version: usize) -> rusqlite::Result<()> {
     let current: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    for (i, step) in MIGRATIONS.iter().enumerate().skip(current) {
+    let steps = MIGRATIONS.iter().enumerate().take(version);
+    for (i, step) in steps.skip(current) {
         let tx = conn.transaction()?;
         match step {
             Migration::Sql(sql) => tx.execute_batch(sql)?,
             Migration::Refold => refold(&tx)?,
+        }
+        // There's nothing imported before the first step.
+        if i > 0 {
+            tx.execute(
+                "UPDATE meta SET value = substr(value, 1, instr(value, '-')) || ?1
+                 WHERE key = 'catalog.source_file'",
+                [OUTDATED],
+            )?;
         }
         tx.pragma_update(None, "user_version", i + 1)?;
         tx.commit()?;

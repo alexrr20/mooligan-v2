@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use serde::Deserialize;
 
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
-use crate::catalog::Error;
+use crate::catalog::{self, Error};
 use crate::model::CardSummary;
 use crate::prices::mtgjson;
 use crate::sets::CardSet;
@@ -74,6 +74,7 @@ pub fn import(conn: &mut Connection, path: &Path) -> Result<usize, Error> {
     if drops == 0 {
         return Err(Error::Format("no Secret Lair drops in it".into()));
     }
+    catalog::note_import(&tx, "catalog.drops_imported_at")?;
     tx.commit()?;
     Ok(drops)
 }

@@ -84,6 +84,12 @@ impl CardGrid {
         cx.notify();
     }
 
+    /// The same cards, as they are now: leaves the grid where it is.
+    pub fn update_cards(&mut self, cards: Arc<[CardSummary]>, cx: &mut Context<Self>) {
+        self.cards = cards;
+        cx.notify();
+    }
+
     /// The cards shown, in order.
     pub fn card_ids(&self) -> Vec<String> {
         self.cards.iter().map(|c| c.id.clone()).collect()

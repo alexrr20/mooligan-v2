@@ -849,7 +849,8 @@ impl AccountSync {
     pub fn new(user: UserData, config: Config, cx: &mut Context<Self>) -> Self {
         cx.observe(&Revision::global(cx), |this: &mut Self, revision, cx| {
             let current = *revision.read(cx);
-            if current != this.seen {
+            let edits = |r: Revision| (r.decks, r.collection);
+            if edits(current) != edits(this.seen) {
                 this.seen = current;
                 this.edited(cx);
             }
