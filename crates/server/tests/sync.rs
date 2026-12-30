@@ -326,6 +326,7 @@ fn fields_merge_and_deletes_win() {
         description: Some("Text".into()),
         banner_card_id: Some(Some(card.clone())),
         banner_position: Some(Some(250)),
+        bracket: Some(Some(1)),
         ..deck(&id, "Name")
     });
     let row = change(DeckChange {
@@ -339,15 +340,25 @@ fn fields_merge_and_deletes_win() {
             row.description.as_str(),
             row.banner_card_id.as_ref(),
             row.banner_position,
+            row.bracket,
             row.created_at
         ),
-        ("New", Some("modern"), "Text", Some(&card), Some(250), 1)
+        (
+            "New",
+            Some("modern"),
+            "Text",
+            Some(&card),
+            Some(250),
+            Some(1),
+            1
+        )
     );
     let row = change(DeckChange {
         format: Some(None),
         description: Some(String::new()),
         banner_card_id: Some(None),
         banner_position: Some(None),
+        bracket: Some(None),
         ..edit()
     });
     assert_eq!(
@@ -356,9 +367,10 @@ fn fields_merge_and_deletes_win() {
             row.format,
             row.description.as_str(),
             row.banner_card_id,
-            row.banner_position
+            row.banner_position,
+            row.bracket
         ),
-        ("New", None, "", None, None)
+        ("New", None, "", None, None, None)
     );
 
     // Slots are absolute, and stay as 0.

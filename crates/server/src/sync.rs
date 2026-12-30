@@ -266,8 +266,8 @@ impl Writer<'_> {
         // `published_at` is set the first time a deck is public, and stays.
         let done = sqlx::query(
             "INSERT INTO decks (user_id, id, name, format, description, banner_card_id,
-                                banner_position, public, published_at, deleted, created_at,
-                                updated_at, version)
+                                banner_position, bracket, public, published_at, deleted,
+                                created_at, updated_at, version)
              SELECT $1, c.id,
                     -- A deleted deck only needs to be known as deleted.
                     CASE WHEN c.deleted THEN '' ELSE coalesce(c.name, old.name, '') END,
@@ -278,6 +278,8 @@ impl Writer<'_> {
                          WHEN c.sets_banner THEN c.banner ELSE old.banner_card_id END,
                     CASE WHEN c.deleted THEN NULL
                          WHEN c.sets_position THEN c.position ELSE old.banner_position END,
+                    CASE WHEN c.deleted THEN NULL
+                         WHEN c.sets_bracket THEN c.bracket ELSE old.bracket END,
                     NOT c.deleted AND coalesce(c.public, old.public, false),
                     CASE WHEN c.deleted THEN NULL
                          WHEN c.public THEN coalesce(old.published_at, $3)
@@ -285,17 +287,20 @@ impl Writer<'_> {
                     c.deleted, c.created_at, $3, $2 + row_number() OVER (ORDER BY c.n)
              FROM unnest($4::uuid[], $5::text[], $6::boolean[], $7::text[], $8::text[],
                          $9::boolean[], $10::uuid[], $11::boolean[], $12::bigint[],
-                         $13::boolean[], $14::bigint[], $15::boolean[])
+                         $13::boolean[], $14::bigint[], $15::boolean[], $16::boolean[],
+                         $17::bigint[])
                   WITH ORDINALITY
                   AS c (id, name, sets_format, format, description, sets_banner, banner,
-                        deleted, created_at, sets_position, position, public, n)
+                        deleted, created_at, sets_position, position, public, sets_bracket,
+                        bracket, n)
              LEFT JOIN decks old ON old.user_id = $1 AND old.id = c.id
              WHERE old.deleted IS NOT TRUE
              ON CONFLICT (user_id, id) DO UPDATE SET
                  name = excluded.name, format = excluded.format,
                  description = excluded.description,
                  banner_card_id = excluded.banner_card_id,
-                 banner_position = excluded.banner_position, public = excluded.public,
+                 banner_position = excluded.banner_position, bracket = excluded.bracket,
+                 public = excluded.public,
                  published_at = excluded.published_at, deleted = excluded.deleted,
                  updated_at = excluded.updated_at, version = excluded.version",
         )
@@ -314,6 +319,8 @@ impl Writer<'_> {
         .bind(column(changes, |c| c.banner_position.is_some()))
         .bind(column(changes, |c| c.banner_position.flatten()))
         .bind(column(changes, |c| c.public))
+        .bind(column(changes, |c| c.bracket.is_some()))
+        .bind(column(changes, |c| c.bracket.flatten()))
         .execute(&mut *self.db)
         .await?;
         self.version += done.rows_affected().cast_signed();
@@ -673,8 +680,8 @@ pub(crate) async fn page(
 
     if rows == Rows::All {
         let decks: Vec<Deck> = sqlx::query_as(
-            "SELECT id, name, format, description, banner_card_id, banner_position, public,
-                deleted, created_at, updated_at
+            "SELECT id, name, format, description, banner_card_id, banner_position, bracket,
+                public, deleted, created_at, updated_at
          FROM decks WHERE user_id = $1 AND version > $2 AND version <= $3 ORDER BY version",
         )
         .bind(user_id)
@@ -753,14 +760,15 @@ pub(crate) async fn page(
     Ok(page)
 }
 
-/// Id, name, format, description, banner, its position, public, deleted,
-/// created at, updated at.
+/// Id, name, format, description, banner, its position, bracket, public,
+/// deleted, created at, updated at.
 pub(crate) type Deck = (
     Uuid,
     String,
     Option<String>,
     String,
     Option<Uuid>,
+    Option<i64>,
     Option<i64>,
     bool,
     bool,
@@ -776,10 +784,11 @@ pub(crate) fn deck_row(r: Deck) -> DeckRow {
         description: r.3,
         banner_card_id: r.4.map(|id| id.to_string()),
         banner_position: r.5,
-        public: r.6,
-        deleted: r.7,
-        created_at: r.8,
-        updated_at: r.9,
+        bracket: r.6,
+        public: r.7,
+        deleted: r.8,
+        created_at: r.9,
+        updated_at: r.10,
     }
 }
 

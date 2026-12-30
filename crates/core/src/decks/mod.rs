@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::art::{self, Art};
+use crate::bracket::Bracket;
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
 use crate::decklist::{
     self, ExportEntry, Exported, ImportReport, ParsedList, Resolved, ResolvedEntry, Style,
@@ -76,6 +77,9 @@ pub struct Deck {
     /// What part of the banner's art shows: 0 for its top to
     /// [`MAX_BANNER_POSITION`] for its bottom. `None` for the usual.
     pub banner_position: Option<i64>,
+    /// The bracket picked for it, whatever its cards say. `None` to go by
+    /// [`bracket::estimate`](crate::bracket::estimate).
+    pub bracket: Option<Bracket>,
     /// Whether everyone with an account can see it, once it's synced. Means
     /// nothing without an account.
     pub public: bool,
@@ -188,6 +192,8 @@ pub struct DeckUpdate {
     pub banner_card_id: Option<Option<String>>,
     /// `Some(None)` goes back to the usual one, and so does another banner.
     pub banner_position: Option<Option<i64>>,
+    /// `Some(None)` goes back to the estimate.
+    pub bracket: Option<Option<Bracket>>,
     pub public: Option<bool>,
 }
 
@@ -221,13 +227,16 @@ pub fn update_deck(conn: &Connection, id: &str, update: &DeckUpdate) -> Result<D
     if let Some(p) = update.banner_position {
         deck.banner_position = p.map(|p| p.clamp(0, MAX_BANNER_POSITION));
     }
+    if let Some(bracket) = update.bracket {
+        deck.bracket = bracket;
+    }
     if let Some(public) = update.public {
         deck.public = public;
     }
     deck.updated_at = next_updated_at(deck.updated_at);
     conn.execute(
         "UPDATE decks SET name = ?2, format = ?3, description = ?4, banner_card_id = ?5,
-                banner_position = ?6, public = ?7, updated_at = ?8
+                banner_position = ?6, bracket = ?7, public = ?8, updated_at = ?9
          WHERE id = ?1",
         params![
             deck.id,
@@ -236,6 +245,7 @@ pub fn update_deck(conn: &Connection, id: &str, update: &DeckUpdate) -> Result<D
             deck.description,
             deck.banner_card_id,
             deck.banner_position,
+            deck.bracket.map(Bracket::number),
             deck.public,
             deck.updated_at
         ],
@@ -268,6 +278,7 @@ pub fn duplicate_deck(conn: &Connection, id: &str, name: &str) -> Result<Deck, E
     let deck = Deck {
         banner_card_id: source.banner_card_id,
         banner_position: source.banner_position,
+        bracket: source.bracket,
         ..new_deck(name, source.format, source.description)
     };
     insert_deck(&tx, &deck)?;
@@ -591,6 +602,7 @@ fn copy_public_in(tx: &Connection, shared: &PublicDeck) -> Result<Deck, Error> {
     let deck = Deck {
         banner_card_id: row.banner_card_id.clone(),
         banner_position: row.banner_position,
+        bracket: row.bracket.and_then(Bracket::from_number),
         ..new_deck(&row.name, row.format.clone(), row.description.clone())
     };
     insert_deck(tx, &deck)?;
@@ -766,8 +778,8 @@ pub fn owned_counts(conn: &Connection, deck_id: &str) -> Result<HashMap<String, 
 // Decks
 
 const DECK_COLUMNS: &str =
-    "id, name, format, description, banner_card_id, banner_position, public, created_at,
-     updated_at";
+    "id, name, format, description, banner_card_id, banner_position, bracket, public,
+     created_at, updated_at";
 
 fn deck_row(r: &Row) -> rusqlite::Result<Deck> {
     Ok(Deck {
@@ -777,9 +789,10 @@ fn deck_row(r: &Row) -> rusqlite::Result<Deck> {
         description: r.get(3)?,
         banner_card_id: r.get(4)?,
         banner_position: r.get(5)?,
-        public: r.get(6)?,
-        created_at: r.get(7)?,
-        updated_at: r.get(8)?,
+        bracket: r.get::<_, Option<i64>>(6)?.and_then(Bracket::from_number),
+        public: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
     })
 }
 
@@ -805,6 +818,7 @@ fn new_deck(name: &str, format: Option<String>, description: String) -> Deck {
         description,
         banner_card_id: None,
         banner_position: None,
+        bracket: None,
         public: false,
         created_at: now,
         updated_at: now,
@@ -814,9 +828,9 @@ fn new_deck(name: &str, format: Option<String>, description: String) -> Deck {
 fn insert_deck(conn: &Connection, deck: &Deck) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO decks
-             (id, name, format, description, banner_card_id, banner_position, public,
-              created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, name, format, description, banner_card_id, banner_position, bracket,
+              public, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?
     .execute(params![
         deck.id,
@@ -825,6 +839,7 @@ fn insert_deck(conn: &Connection, deck: &Deck) -> rusqlite::Result<()> {
         deck.description,
         deck.banner_card_id,
         deck.banner_position,
+        deck.bracket.map(Bracket::number),
         deck.public,
         deck.created_at,
         deck.updated_at

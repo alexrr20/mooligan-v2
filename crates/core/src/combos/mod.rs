@@ -16,7 +16,7 @@
 mod read;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
@@ -93,6 +93,11 @@ impl Combo {
     pub fn url(&self) -> String {
         format!("{SITE_URL}/combo/{}/", self.id)
     }
+
+    /// Whether it denies others their lands.
+    pub fn denies_lands(&self) -> bool {
+        self.results.iter().any(|result| is_land_denial(result))
+    }
 }
 
 /// What a deck lacks for some combos.
@@ -165,6 +170,25 @@ struct Candidate {
     check: Vec<String>,
 }
 
+impl Candidate {
+    fn describe(self, store: &Store, deck: &Cards) -> Result<Combo, Error> {
+        let text = store.text(self.row.id)?;
+        Ok(Combo {
+            id: text.key,
+            cards: (self.row.cards.iter())
+                .filter_map(|(id, _)| deck.shown.get(id.as_str()).map(|c| (*c).clone()))
+                .collect(),
+            kinds: self.kinds,
+            check: self.check,
+            results: text.results,
+            mana: text.mana,
+            prerequisites: text.prerequisites,
+            steps: text.steps,
+            popularity: self.row.popularity,
+        })
+    }
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum Missing {
     /// By Oracle id.
@@ -228,22 +252,7 @@ pub fn find(conn: &Connection, store: &Store, list: &DeckList) -> Result<Found, 
     }
     near.sort_by_key(|(_, combos)| popular(&combos[0]));
 
-    let combo = |c: Candidate| -> Result<Combo, Error> {
-        let text = store.text(c.row.id)?;
-        Ok(Combo {
-            id: text.key,
-            cards: (c.row.cards.iter())
-                .filter_map(|(id, _)| deck.shown.get(id.as_str()).map(|c| (*c).clone()))
-                .collect(),
-            kinds: c.kinds,
-            check: c.check,
-            results: text.results,
-            mana: text.mana,
-            prerequisites: text.prerequisites,
-            steps: text.steps,
-            popularity: c.row.popularity,
-        })
-    };
+    let combo = |c: Candidate| c.describe(store, &deck);
     let mut found = Found {
         included: included.into_iter().map(combo).collect::<Result<_, _>>()?,
         near: Vec::new(),
@@ -272,6 +281,53 @@ pub fn find(conn: &Connection, store: &Store, list: &DeckList) -> Result<Found, 
         });
     }
     Ok(found)
+}
+
+/// The combos of two cards and nothing else in a deck's main deck, commanders
+/// and companion that make a loop, a lock or a win, the most popular first:
+/// those Commander's [brackets](crate::bracket) are about. Much quicker than
+/// [`find`].
+pub fn pairs(store: &Store, list: &DeckList) -> Result<Vec<Combo>, Error> {
+    let deck = Cards::new(list);
+    let _snapshot = store.snapshot()?;
+    let mut found = Vec::new();
+    for row in store.pairs(&deck.copies, &deck.commanders)? {
+        let candidate = Candidate {
+            row,
+            kinds: Vec::new(),
+            check: Vec::new(),
+        };
+        let combo = candidate.describe(store, &deck)?;
+        if combo.results.iter().any(|result| decides(result)) {
+            found.push(combo);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether something a combo does is a loop, a lock or a win, going by how
+/// Commander Spellbook names them. The rest is strong, such as putting every
+/// creature of the library onto the battlefield, but the game goes on.
+fn decides(result: &str) -> bool {
+    let result = result.to_lowercase();
+    let has = |part: &str| result.contains(part);
+    // "Near-infinite" and "infinitely" too. A game that's a draw is a loop
+    // nobody can stop.
+    let is_loop = has("infinite") || has("draw the game");
+    let is_lock = result == "lock"
+        || is_land_denial(&result)
+        // By controlling them.
+        || has("on each of their turns");
+    let is_win = has("win the game")
+        || (has("lose the game") || has("loses the game")) && !has("can't lose")
+        // As good as one.
+        || has("exile") && has("opponent's library");
+    is_loop || is_lock || is_win
+}
+
+/// By Commander Spellbook's name for it.
+fn is_land_denial(result: &str) -> bool {
+    result.eq_ignore_ascii_case("mass land denial")
 }
 
 /// The printing to show of a card that isn't in the deck.

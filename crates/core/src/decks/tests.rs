@@ -362,6 +362,28 @@ fn delete_deck_is_soft() {
 }
 
 #[test]
+fn a_bracket_is_picked_until_it_is_not() {
+    let conn = catalog();
+    let id = create_deck(&conn, "Theme", Some("commander")).unwrap().id;
+    let pick = |bracket| {
+        let update = DeckUpdate {
+            bracket,
+            ..Default::default()
+        };
+        let updated = update_deck(&conn, &id, &update).unwrap();
+        assert_eq!(deck(&conn, &id).unwrap().unwrap().deck, updated);
+        updated.bracket
+    };
+    assert_eq!(pick(None), None);
+    assert_eq!(
+        pick(Some(Some(Bracket::Exhibition))),
+        Some(Bracket::Exhibition)
+    );
+    assert_eq!(pick(None), Some(Bracket::Exhibition), "left alone");
+    assert_eq!(pick(Some(None)), None);
+}
+
+#[test]
 fn duplicate_copies_live_cards() {
     let conn = catalog();
     let d = create_deck(&conn, "Burn", Some("modern")).unwrap();
@@ -372,6 +394,7 @@ fn duplicate_copies_live_cards() {
             description: Some("desc".into()),
             banner_card_id: Some(Some("cs".into())),
             banner_position: Some(Some(400)),
+            bracket: Some(Some(Bracket::Exhibition)),
             public: Some(true),
             ..Default::default()
         },
@@ -389,6 +412,7 @@ fn duplicate_copies_live_cards() {
     assert_eq!(copy.description, "desc");
     assert_eq!(copy.banner_card_id.as_deref(), Some("cs"));
     assert_eq!(copy.banner_position, Some(400));
+    assert_eq!(copy.bracket, Some(Bracket::Exhibition));
     assert!(!copy.public, "nobody asked for that");
     assert_eq!(slots(&conn, &copy.id), slots(&conn, &d.id));
     // Only live slots, with fresh row ids.
@@ -1400,6 +1424,7 @@ fn someones_public_deck_is_looked_at_or_copied() {
             description: "Win.".into(),
             banner_card_id: Some("cs".into()),
             banner_position: Some(400),
+            bracket: Some(1),
             public: true,
             deleted: false,
             created_at: 1,
@@ -1421,6 +1446,7 @@ fn someones_public_deck_is_looked_at_or_copied() {
     assert_eq!(seen.deck.format.as_deref(), Some("newformat"));
     assert_eq!(seen.deck.description, "Win.");
     assert_eq!(seen.deck.banner_position, Some(400));
+    assert_eq!(seen.deck.bracket, Some(Bracket::Exhibition));
     let cards: Vec<_> = (seen.cards.iter())
         .map(|c| (c.board, c.card_id.as_str(), c.finish, c.quantity))
         .collect();

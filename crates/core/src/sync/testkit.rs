@@ -12,6 +12,7 @@ use scrollrack_protocol::{
 
 use super::account::{self, CollectionChoice};
 use super::{ApiError, Transport, engine, sync};
+use crate::bracket::Bracket;
 use crate::collection::{self, ImportMode, Slot};
 use crate::decks::{self, DeckUpdate};
 use crate::groups::{self, ImportFrom, Kind};
@@ -135,6 +136,7 @@ impl State {
                     description: String::new(),
                     banner_card_id: None,
                     banner_position: None,
+                    bracket: None,
                     public: false,
                     deleted: false,
                     created_at: c.created_at,
@@ -155,6 +157,9 @@ impl State {
             }
             if let Some(position) = c.banner_position {
                 row.banner_position = position;
+            }
+            if let Some(bracket) = c.bracket {
+                row.bracket = bracket;
             }
             if let Some(public) = c.public {
                 row.public = public;
@@ -440,6 +445,7 @@ pub fn decks_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
         "SELECT id, name || '|' || coalesce(format, '-') || '|' || description
                 || '|' || coalesce(banner_card_id, '-')
                 || '|' || coalesce(banner_position, '-')
+                || '|' || coalesce(bracket, '-')
                 || '|' || iif(public, 'public', 'private') FROM decks
          WHERE deleted_at IS NULL",
     );
@@ -561,6 +567,7 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
                 banner_card_id: rng.chance(50).then(|| rng.chance(50).then(|| card.clone())),
                 banner_position: (rng.chance(50))
                     .then(|| rng.chance(50).then(|| rng.below(1000) as i64)),
+                bracket: (rng.chance(50)).then(|| rng.chance(50).then(|| *rng.pick(&Bracket::ALL))),
                 public: rng.chance(50).then(|| rng.chance(50)),
             };
             decks::update_deck(conn, &d, &update).unwrap();
