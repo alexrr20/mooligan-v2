@@ -4265,6 +4265,46 @@ fn drops_stay_switched_off_the_next_time(cx: &mut TestAppContext) {
     assert!(ui.has("sets-drops") && !ui.has("drop-Dune: Spice"));
 }
 
+#[gpui_kit::test]
+fn a_set_has_a_total_price(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(|conn| {
+                a_drop(conn);
+                two_currencies(conn);
+                conn.execute(
+                    "INSERT INTO card_drops (card_id, name)
+                     VALUES (?1, 'Dune: Spice'), (?2, 'Dune: Spice'), (?2, 'No price')",
+                    [card_id(1), card_id(2)],
+                )
+                .unwrap();
+            }),
+            ..Setup::default()
+        },
+    );
+    ui.click_id(("tabs", Tab::Sets as usize));
+    ui.click("drop-Dune: Spice");
+    ui.sees("$8.00");
+    ui.sees_no("One of each card");
+    ui.hover("set-price");
+    ui.wait(2.);
+    ui.sees("One of each card");
+    ui.sees("1 card has no known price");
+
+    // On the page that's open already.
+    ui.click("settings-button");
+    ui.click_id(("settings-marketplace", 1usize));
+    ui.click_id(("tabs", Tab::Sets as usize));
+    ui.sees("€7.00");
+    ui.sees_no("$8.00");
+
+    // Nothing rather than zero.
+    ui.click("set-back");
+    ui.click("drop-No price");
+    assert!(ui.has("set-back") && !ui.has("set-price"));
+}
+
 /// Canceling leaves everything as it was.
 #[gpui_kit::test]
 fn a_new_deck_from_home(cx: &mut TestAppContext) {
@@ -6850,7 +6890,7 @@ fn new_sets_show_up_on_their_own(cx: &mut TestAppContext) {
     ui.wait(11.);
     assert!(ui.has("set-tst"));
     ui.click("set-tst");
-    assert!(ui.has("card-new"));
+    ui.sees("$45.00");
 }
 
 #[gpui_kit::test]

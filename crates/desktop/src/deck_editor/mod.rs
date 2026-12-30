@@ -1285,14 +1285,7 @@ fn price_label(price: DeckPrice, sideboard: bool, cx: &App) -> impl IntoElement 
 
 fn price_details(price: DeckPrice, sideboard: bool, cx: &App) -> impl IntoElement + use<> {
     let muted = cx.theme().muted_foreground;
-    let row = |label: &'static str, amount: f64| {
-        h_flex()
-            .id(label)
-            .justify_between()
-            .gap_6()
-            .child(Label::new(label).text_color(muted))
-            .child(Label::new(ui::price(amount, cx)))
-    };
+    let row = |label, amount| ui::price_row(label, amount, cx);
     v_flex()
         .gap_1()
         .child(row("Total", price.total).font_weight(FontWeight::SEMIBOLD))
