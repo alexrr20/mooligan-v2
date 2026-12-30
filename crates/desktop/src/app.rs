@@ -1,9 +1,8 @@
 //! The main window's root view and router: a custom title bar with the
 //! Home / Search / Decks / Collection / Friends / Sets switcher, the search box
 //! on the Search tab, the button for the settings, and the account button,
-//! which opens the profile; the
-//! current tab's view below; and the card detail panel on the right when a card
-//! is open (on any tab).
+//! which opens the profile. The current tab sits below the bar. An open
+//! card covers both. Signing in replaces the whole window until dismissed.
 
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,14 +13,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
-    Subscription, TitlebarOptions, Window, WindowOptions, div, point, px,
+    Subscription, TitlebarOptions, WeakFocusHandle, Window, WindowOptions, div, point, px,
 };
+use mooligan_core::decks::Slot;
 use mooligan_core::news::Feed;
 use mooligan_core::sets::CardSet;
 
 use crate::account_dialog;
 use crate::buildable_view::{BuildableEvent, BuildableView, DeckSource};
-use crate::card_detail::{CardDetailView, DeckSlot, DetailEvent, PANEL_WIDTH};
+use crate::card_detail::{self, CardDetailView, DeckSlot, DetailEvent, Steps};
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
 use crate::collection_view::{CollectionEvent, CollectionView, Source};
@@ -39,16 +39,17 @@ use crate::search_view::{SearchEvent, SearchView};
 use crate::set_page::{SetPage, SetPageEvent};
 use crate::sets_view::{SetsEvent, SetsView};
 use crate::settings_view::SettingsView;
+use crate::sign_in::{self, SignInPage};
 use crate::sync::{self, AccountSync};
 use crate::ui;
 use crate::user_data::UserData;
 
-/// Decoded images kept in memory: a screenful of grid rows plus the detail
-/// panel, with room to scroll back without re-decoding.
+/// Decoded images kept in memory: a screenful of grid rows plus the open
+/// card, with room to scroll back without re-decoding.
 const DECODED_IMAGES: usize = 160;
 
 /// Height of the title bar, which doubles as the search toolbar.
-const TITLE_BAR_HEIGHT: f32 = 44.;
+pub(crate) const TITLE_BAR_HEIGHT: f32 = 44.;
 /// Width of the title bar's slot for the tab switcher, whose six tabs must
 /// fit (checked by a test).
 pub(crate) const TITLE_BAR_SIDE: f32 = 450.;
@@ -223,6 +224,7 @@ impl Tab {
 
 pub struct MooliganApp {
     content: Content,
+    sign_in: Option<Entity<SignInPage>>,
     /// Has the focus when nothing in particular does: shortcuts only reach
     /// the app while something inside it is focused.
     focus: FocusHandle,
@@ -275,7 +277,80 @@ struct Ready {
     sets: Entity<SetsView>,
     set_page: Option<Entity<SetPage>>,
     user: Result<UserViews, String>,
-    detail: Option<Entity<CardDetailView>>,
+    open_card: Option<OpenCard>,
+}
+
+/// A card in a list, and the deck slot it's in if it's a deck's.
+type Listed = (String, Option<Slot>);
+
+/// The card shown over the page.
+struct OpenCard {
+    view: Entity<CardDetailView>,
+    /// The card listed that it was opened as. The one shown can be another
+    /// printing.
+    id: String,
+    /// Where that was in the list, if it's in one.
+    at: Option<usize>,
+    /// What had the focus before.
+    focus: Option<WeakFocusHandle>,
+}
+
+/// Where the cards before and after `card` are in `listed`. `at` is where it
+/// was last: it may be listed more than once, or not anymore.
+fn neighbors(
+    listed: &[Listed],
+    card: &Listed,
+    at: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let here = |i: &usize| listed[*i] == *card;
+    let last = at.unwrap_or(0);
+    match (0..listed.len())
+        .filter(here)
+        .min_by_key(|i| i.abs_diff(last))
+    {
+        Some(at) => (
+            (0..at).rev().find(|i| !here(i)),
+            (at + 1..listed.len()).find(|i| !here(i)),
+        ),
+        // The one after it took its place.
+        None => at.map_or((None, None), |at| {
+            let previous = at.min(listed.len()).checked_sub(1);
+            (previous, (at < listed.len()).then_some(at))
+        }),
+    }
+}
+
+impl Ready {
+    /// The cards on the page along with the one opened, in order. `slot` says
+    /// whether that was opened as one of a deck's.
+    fn listed(&self, card_id: &str, slot: bool, cx: &App) -> Vec<Listed> {
+        let ids = match (self.tab, &self.user) {
+            (Tab::Home, _) => self.home.read(cx).card_ids(),
+            (Tab::Search, _) => self.grid.read(cx).card_ids(),
+            (Tab::Sets, _) => {
+                (self.set_page.as_ref()).map_or_else(Vec::new, |page| page.read(cx).card_ids(cx))
+            }
+            (Tab::Decks, Ok(UserViews { editor, .. })) => {
+                return (editor.as_ref())
+                    .map_or_else(Vec::new, |e| e.read(cx).listed(card_id, slot, cx));
+            }
+            (Tab::Collection, Ok(views)) => views.collection.read(cx).card_ids(),
+            (Tab::Friends, Ok(views)) => views.friends_view.read(cx).card_ids(cx),
+            (Tab::Profile, Ok(views)) => views.profile.read(cx).card_ids(),
+            (Tab::Settings, Ok(_)) | (_, Err(_)) => Vec::new(),
+        };
+        ids.into_iter().map(|id| (id, None)).collect()
+    }
+
+    /// What the open card is listed as, and the list.
+    fn listed_card(&self, cx: &App) -> Option<(Vec<Listed>, Listed)> {
+        let open = self.open_card.as_ref()?;
+        let card = match open.view.read(cx).slot() {
+            Some(DeckSlot { slot, .. }) => (slot.card_id.clone(), Some(slot.clone())),
+            None => (open.id.clone(), None),
+        };
+        Some((self.listed(&card.0, card.1.is_some(), cx), card))
+    }
 }
 
 impl MooliganApp {
@@ -299,7 +374,9 @@ impl MooliganApp {
         // What had the focus was closed. A dialog looks after its own.
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
             if !window.has_active_dialog(cx) {
-                this.focus.focus(window, cx);
+                let card = this.ready().and_then(|r| r.open_card.as_ref());
+                let card = card.map(|card| card.view.read(cx).focus_handle().clone());
+                card.as_ref().unwrap_or(&this.focus).focus(window, cx);
             }
         }));
 
@@ -321,13 +398,10 @@ impl MooliganApp {
                         }
                     }
                 }));
-                subscriptions.push(cx.subscribe(&grid, |this, _, event, cx| match event {
-                    GridEvent::Open(card) => this.open_card(&card.id, None, cx),
-                }));
-                let sets = cx.new(|cx| SetsView::new(catalog.clone(), window, cx));
+                subscriptions.push(cx.observe(&grid, |this, _, cx| this.list_changed(cx)));
                 subscriptions.push(
-                    cx.subscribe_in(&sets, window, |this, _, event, window, cx| match event {
-                        SetsEvent::Open(set) => this.open_set(set.clone(), window, cx),
+                    cx.subscribe_in(&grid, window, |this, _, event, window, cx| match event {
+                        GridEvent::Open(card) => this.open_card(&card.id, None, window, cx),
                     }),
                 );
                 let user = match user {
@@ -343,10 +417,18 @@ impl MooliganApp {
                     Some(Err(e)) => Err(e),
                     None => Err("no user database".to_string()),
                 };
+                let own = user.as_ref().ok().map(|views| views.user.clone());
+                let sets = cx.new(|cx| SetsView::new(catalog.clone(), own, window, cx));
+                subscriptions.push(
+                    cx.subscribe_in(&sets, window, |this, _, event, window, cx| match event {
+                        SetsEvent::Open(set) => this.open_set(set.clone(), window, cx),
+                    }),
+                );
                 let home = cx.new(|cx| {
                     let user = (user.as_ref().ok()).map(|v| (v.user.clone(), v.friends.clone()));
                     HomeView::new(catalog.clone(), user, news, decoded.clone(), cx)
                 });
+                subscriptions.push(cx.observe(&home, |this, _, cx| this.list_changed(cx)));
                 subscriptions.push(
                     cx.subscribe_in(&home, window, |this, _, event, window, cx| {
                         this.home_event(event, window, cx)
@@ -371,7 +453,7 @@ impl MooliganApp {
                     sets,
                     set_page: None,
                     user,
-                    detail: None,
+                    open_card: None,
                 }))
             }
             Err(e) => Content::NoCatalog(e),
@@ -379,6 +461,7 @@ impl MooliganApp {
 
         let mut this = Self {
             content,
+            sign_in: None,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -398,7 +481,7 @@ impl MooliganApp {
             this.open_deck(deck, window, cx);
         }
         if let Some(id) = &startup.card {
-            this.open_card(id, None, cx);
+            this.open_card(id, None, window, cx);
         }
         if let Some(text) = startup.import_deck {
             // The dialog layer exists once the window's root is built.
@@ -420,7 +503,7 @@ impl MooliganApp {
                 self.set_tab(Tab::Decks, window, cx);
                 self.open_deck(id.clone(), window, cx);
             }
-            HomeEvent::OpenCard(id) => self.open_card(id, None, cx),
+            HomeEvent::OpenCard(id) => self.open_card(id, None, window, cx),
             HomeEvent::Show(tab) => self.show_list(*tab, window, cx),
             // The Decks tab opens the deck once there is one.
             HomeEvent::NewDeck | HomeEvent::ImportDeck => {
@@ -478,6 +561,7 @@ impl MooliganApp {
         let decks = cx.new(|cx| DecksView::new(user.clone(), friends.clone(), decoded.clone(), cx));
         let collection = cx
             .new(|cx| CollectionView::new(user.clone(), Source::Own, decoded.clone(), window, cx));
+        subscriptions.push(cx.observe(&collection, |this, _, cx| this.list_changed(cx)));
         subscriptions.push(cx.subscribe_in(
             &decks,
             window,
@@ -487,9 +571,22 @@ impl MooliganApp {
                 DecksEvent::Public => this.open_public(window, cx),
             },
         ));
-        subscriptions.push(cx.subscribe(&collection, |this, _, event, cx| match event {
-            CollectionEvent::OpenCard(id) => this.open_card(id, None, cx),
-        }));
+        subscriptions.push(
+            cx.subscribe_in(
+                &collection,
+                window,
+                |this, _, event, window, cx| match event {
+                    CollectionEvent::OpenCard(id) => this.open_card(id, None, window, cx),
+                },
+            ),
+        );
+        subscriptions.push(cx.subscribe_in(
+            &account,
+            window,
+            |this, account, _: &sign_in::Requested, window, cx| {
+                this.show_sign_in(account.clone(), window, cx);
+            },
+        ));
         subscriptions.push(cx.observe(&account, |this, account, cx| {
             // A profile is an account's, so its page goes with the sign-in, and
             // so do other people's decks.
@@ -509,7 +606,7 @@ impl MooliganApp {
                     let someones = |e: &Entity<DeckEditor>| e.read(cx).standing().is_some();
                     if views.editor.as_ref().is_some_and(someones) {
                         views.editor = None;
-                        ready.detail = None;
+                        ready.open_card = None;
                     }
                 }
             }
@@ -525,20 +622,26 @@ impl MooliganApp {
         }));
         let friends_view = cx
             .new(|cx| FriendsView::new(friends.clone(), user.clone(), decoded.clone(), window, cx));
+        subscriptions.push(cx.observe(&friends_view, |this, _, cx| this.list_changed(cx)));
         subscriptions.push(
-            cx.subscribe(&friends_view, |this, _, event, cx| match event {
-                FriendsEvent::OpenCard(id) => this.open_card(id, None, cx),
-            }),
+            cx.subscribe_in(
+                &friends_view,
+                window,
+                |this, _, event, window, cx| match event {
+                    FriendsEvent::OpenCard(id) => this.open_card(id, None, window, cx),
+                },
+            ),
         );
         let profile =
             cx.new(|cx| ProfileView::new(user.clone(), friends.clone(), decoded.clone(), cx));
+        subscriptions.push(cx.observe(&profile, |this, _, cx| this.list_changed(cx)));
         subscriptions.push(
             cx.subscribe_in(&profile, window, |this, _, event, window, cx| match event {
                 ProfileEvent::OpenDeck(id) => {
                     this.set_tab(Tab::Decks, window, cx);
                     this.open_deck(id.clone(), window, cx);
                 }
-                ProfileEvent::OpenCard(id) => this.open_card(id, None, cx),
+                ProfileEvent::OpenCard(id) => this.open_card(id, None, window, cx),
                 ProfileEvent::Show(tab) => this.show_list(*tab, window, cx),
             }),
         );
@@ -557,6 +660,29 @@ impl MooliganApp {
             profile,
             settings,
         }
+    }
+
+    /// Sign-in takes over the window without changing the open tab.
+    fn show_sign_in(
+        &mut self,
+        account: Entity<AccountSync>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = window.focused(cx).map(|focus| focus.downgrade());
+        let page = cx.new(|cx| SignInPage::new(account.clone(), self.focus.clone(), window, cx));
+        cx.subscribe_in(&page, window, move |this, _, _, window, cx| {
+            this.sign_in = None;
+            let focus = before.as_ref().and_then(|focus| focus.upgrade());
+            focus.as_ref().unwrap_or(&this.focus).focus(window, cx);
+            if account.read(cx).link().is_some() {
+                account_dialog::open(&account, window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.sign_in = Some(page);
+        cx.notify();
     }
 
     fn ready(&mut self) -> Option<&mut Ready> {
@@ -612,7 +738,7 @@ impl MooliganApp {
     #[cfg(test)]
     pub fn detail(&self) -> Option<Entity<CardDetailView>> {
         match &self.content {
-            Content::Ready(ready) => ready.detail.clone(),
+            Content::Ready(ready) => ready.open_card.as_ref().map(|card| card.view.clone()),
             Content::NoCatalog(_) => None,
         }
     }
@@ -626,6 +752,7 @@ impl MooliganApp {
     }
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_card(window, cx);
         let focus = self.focus.clone();
         let Some(ready) = self.ready() else { return };
         if ready.tab == tab {
@@ -683,7 +810,7 @@ impl MooliganApp {
         let page = cx.new(|cx| SetPage::new(catalog, set, decoded, cx));
         cx.subscribe_in(&page, window, |this, page, event, window, cx| match event {
             SetPageEvent::Back => this.close_set(page, window, cx),
-            SetPageEvent::OpenCard(id) => this.open_card(id, None, cx),
+            SetPageEvent::OpenCard(id) => this.open_card(id, None, window, cx),
         })
         .detach();
         page.update(cx, |page, cx| page.focus(window, cx));
@@ -692,14 +819,13 @@ impl MooliganApp {
     }
 
     fn close_set(&mut self, page: &Entity<SetPage>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_card(window, cx);
         if let Some(ready) = self.ready()
             && ready.set_page.as_ref() == Some(page)
         {
             ready.set_page = None;
-            ready.detail = None;
             let sets = ready.sets.clone();
             sets.update(cx, |sets, cx| sets.show(window, cx));
-            self.select(None, cx);
             cx.notify();
         }
     }
@@ -734,16 +860,19 @@ impl MooliganApp {
             &editor,
             window,
             |this, editor, event, window, cx| match event {
-                EditorEvent::Back => this.close_deck(editor, cx),
+                EditorEvent::Back => this.close_deck(editor, window, cx),
                 EditorEvent::Open(id) => this.open_deck(id.clone(), window, cx),
                 EditorEvent::OpenCard { card_id, slot } => {
                     let deck_id = editor.read(cx).deck_id().to_string();
                     let slot = slot.clone().map(|slot| DeckSlot { deck_id, slot });
-                    this.open_card(card_id, slot, cx);
+                    this.open_card(card_id, slot, window, cx);
                 }
             },
         )
         .detach();
+        cx.observe(&editor, |this, _, cx| this.list_changed(cx))
+            .detach();
+        self.close_card(window, cx);
         let Some(ready) = self.ready() else { return };
         let Ok(views) = &mut ready.user else { return };
         views.editor = Some(editor);
@@ -808,7 +937,13 @@ impl MooliganApp {
         cx.notify();
     }
 
-    fn close_deck(&mut self, editor: &Entity<DeckEditor>, cx: &mut Context<Self>) {
+    fn close_deck(
+        &mut self,
+        editor: &Entity<DeckEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_card(window, cx);
         if let Some(ready) = self.ready()
             && let Ok(views) = &mut ready.user
             && views.editor.as_ref() == Some(editor)
@@ -820,39 +955,154 @@ impl MooliganApp {
                 view.update(cx, |view, cx| view.set_stats(&owner, &deck, stats, cx));
             }
             views.editor = None;
-            ready.detail = None;
             cx.notify();
         }
     }
 
-    pub(crate) fn open_card(&mut self, id: &str, slot: Option<DeckSlot>, cx: &mut Context<Self>) {
+    /// Show a card over the page, opened from deck slot `slot` (or from
+    /// anywhere else).
+    pub(crate) fn open_card(
+        &mut self,
+        id: &str,
+        slot: Option<DeckSlot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focused = window.focused(cx).map(|focus| focus.downgrade());
         let Some(ready) = self.ready() else { return };
-        let detail = match &ready.detail {
-            Some(detail) => detail.clone(),
-            None => {
-                let catalog = ready.catalog.clone();
-                let user = ready.user.as_ref().ok().map(|v| v.user.clone());
-                let friends = ready.user.as_ref().ok().map(|v| v.friends.clone());
-                let decoded = ready.decoded.clone();
-                let detail = cx.new(|cx| CardDetailView::new(catalog, user, friends, decoded, cx));
-                cx.subscribe(&detail, |this, _, event, cx| match event {
-                    DetailEvent::Close => this.close_card(cx),
-                    DetailEvent::Opened(id) => this.select(Some(id.clone()), cx),
-                })
-                .detach();
-                ready.detail = Some(detail.clone());
-                detail
-            }
+        if ready.open_card.is_none() {
+            let catalog = ready.catalog.clone();
+            let user = ready.user.as_ref().ok().map(|v| v.user.clone());
+            let friends = ready.user.as_ref().ok().map(|v| v.friends.clone());
+            let decoded = ready.decoded.clone();
+            let view =
+                cx.new(|cx| CardDetailView::new(catalog, user, friends, decoded, window, cx));
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                DetailEvent::Close => this.close_card(window, cx),
+                DetailEvent::Step { forward } => this.step_card(*forward, window, cx),
+                DetailEvent::Opened(id) => this.printing_opened(id, cx),
+            })
+            .detach();
+            view.read(cx).focus_handle().clone().focus(window, cx);
+            ready.open_card = Some(OpenCard {
+                view,
+                id: String::new(),
+                at: None,
+                focus: focused,
+            });
+        }
+        self.show_card(id, slot, None, window, cx);
+    }
+
+    /// Show another card in the open one's place, listed at `at` if that's
+    /// known.
+    fn show_card(
+        &mut self,
+        id: &str,
+        slot: Option<DeckSlot>,
+        at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ready) = self.ready() else { return };
+        let Some(open) = &mut ready.open_card else {
+            return;
         };
-        detail.update(cx, |detail, cx| detail.show_in(id, slot, cx));
+        open.id = id.to_string();
+        open.at = at;
+        open.view
+            .update(cx, |view, cx| view.show_in(id, slot, window, cx));
+        self.find_card(cx);
         self.select(Some(id.to_string()), cx);
         cx.notify();
     }
 
-    fn close_card(&mut self, cx: &mut Context<Self>) {
-        if let Some(ready) = self.ready() {
-            ready.detail = None;
+    /// Another printing of the open card is shown.
+    fn printing_opened(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let slot = (ready.open_card.as_ref()).is_some_and(|c| c.view.read(cx).slot().is_some());
+        // From one that isn't listed, it goes on from the one that is.
+        if !slot && ready.listed(id, false, cx).iter().any(|c| c.0 == id) {
+            if let Some(open) = &mut ready.open_card {
+                open.id = id.to_string();
+            }
+            self.find_card(cx);
         }
+        self.select(Some(id.to_string()), cx);
+    }
+
+    /// The page's list may have changed below the open card.
+    fn list_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let Some(open) = &ready.open_card else { return };
+        let view = open.view.read(cx);
+        // A printing that wasn't listed when it was picked may be now.
+        let shown = view.card_id();
+        if view.slot().is_none() && shown != open.id {
+            let shown = shown.to_string();
+            if ready.listed(&shown, false, cx).iter().any(|c| c.0 == shown)
+                && let Some(open) = &mut ready.open_card
+            {
+                open.id = shown;
+            }
+        }
+        self.find_card(cx);
+    }
+
+    /// Look up where the open card is in the page's list, and tell it whether
+    /// there are cards before and after it.
+    fn find_card(&mut self, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let Some((listed, card)) = ready.listed_card(cx) else {
+            return;
+        };
+        let Some(open) = &mut ready.open_card else {
+            return;
+        };
+        let last = open.at.unwrap_or(0);
+        let at = (0..listed.len())
+            .filter(|i| listed[*i] == card)
+            .min_by_key(|i| i.abs_diff(last));
+        open.at = at.or(open.at);
+        // It may have been the last one there.
+        let at = open.at.filter(|_| !listed.is_empty());
+        let steps = at.map(|at| {
+            let (previous, next) = neighbors(&listed, &card, Some(at));
+            let id = |ix: usize| listed[ix].0.clone();
+            Steps {
+                previous: previous.map(id),
+                next: next.map(id),
+                at: at.min(listed.len().saturating_sub(1)),
+                of: listed.len(),
+            }
+        });
+        open.view.update(cx, |view, cx| view.set_steps(steps, cx));
+    }
+
+    /// Go to the card listed after the open one, or before it.
+    fn step_card(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready() else { return };
+        let Some((listed, card)) = ready.listed_card(cx) else {
+            return;
+        };
+        let Some(open) = &ready.open_card else { return };
+        let deck_id = (open.view.read(cx).slot()).map(|slot| slot.deck_id.clone());
+        let (previous, next) = neighbors(&listed, &card, open.at);
+        let Some(to) = (if forward { next } else { previous }) else {
+            // The list got shorter.
+            return self.find_card(cx);
+        };
+        let (id, slot) = listed[to].clone();
+        let slot = (deck_id.zip(slot)).map(|(deck_id, slot)| DeckSlot { deck_id, slot });
+        self.show_card(&id, slot, Some(to), window, cx);
+    }
+
+    fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.ready().and_then(|ready| ready.open_card.take()) else {
+            return;
+        };
+        let before = open.focus.and_then(|focus| focus.upgrade());
+        before.unwrap_or(self.focus.clone()).focus(window, cx);
         self.select(None, cx);
         cx.notify();
     }
@@ -903,6 +1153,9 @@ impl MooliganApp {
 
 impl Render for MooliganApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = &self.sign_in {
+            return page.clone().into_any_element();
+        }
         let ready = match &self.content {
             Content::Ready(ready) => ready,
             Content::NoCatalog(error) => return no_catalog(error, cx).into_any_element(),
@@ -913,32 +1166,26 @@ impl Render for MooliganApp {
             unreachable!()
         };
 
-        // The grid lays out its columns from the width it gets; it's the
-        // window minus the detail panel when one is open.
-        let panel = if ready.detail.is_some() {
-            px(PANEL_WIDTH)
-        } else {
-            px(0.)
-        };
-        let grid_width = window.viewport_size().width - panel;
-        ready.grid.update(cx, |grid, _| grid.set_width(grid_width));
-        ready.home.update(cx, |home, _| home.set_width(grid_width));
+        // The pages lay out their columns from the width they get.
+        let width = window.viewport_size().width;
+        ready.grid.update(cx, |grid, _| grid.set_width(width));
+        ready.home.update(cx, |home, _| home.set_width(width));
         if let Some(page) = &ready.set_page {
-            page.update(cx, |page, cx| page.set_width(grid_width, cx));
+            page.update(cx, |page, cx| page.set_width(width, cx));
         }
         if let Ok(views) = &ready.user {
-            (views.profile).update(cx, |profile, _| profile.set_width(grid_width));
-            (views.collection).update(cx, |collection, _| collection.set_width(grid_width));
-            (views.friends_view).update(cx, |friends, cx| friends.set_width(grid_width, cx));
-            (views.decks).update(cx, |decks, _| decks.set_width(grid_width));
+            (views.profile).update(cx, |profile, _| profile.set_width(width));
+            (views.collection).update(cx, |collection, _| collection.set_width(width));
+            (views.friends_view).update(cx, |friends, cx| friends.set_width(width, cx));
+            (views.decks).update(cx, |decks, _| decks.set_width(width));
             if let Some(buildable) = &views.buildable {
-                buildable.update(cx, |buildable, _| buildable.set_width(grid_width));
+                buildable.update(cx, |buildable, _| buildable.set_width(width));
             }
             if let Some(public) = &views.public {
-                public.update(cx, |public, _| public.set_width(grid_width));
+                public.update(cx, |public, _| public.set_width(width));
             }
             if let Some(editor) = &views.editor {
-                editor.update(cx, |editor, _| editor.set_width(grid_width));
+                editor.update(cx, |editor, _| editor.set_width(width));
             }
         }
 
@@ -1042,14 +1289,9 @@ impl Render for MooliganApp {
             }))
             .child(title_bar(Some(switcher), search, buttons, cx))
             .children(problem)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(div().flex_1().min_w_0().h_full().child(body))
-                    .children(ready.detail.clone()),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            // Over the title bar too.
+            .children(ready.open_card.as_ref().map(|card| card.view.clone()))
             .into_any_element()
     }
 }
@@ -1067,8 +1309,9 @@ gpui_kit::actions!(
     ]
 );
 
-/// The shortcuts for switching tabs, and for the settings.
+/// The shortcuts for switching tabs, for the settings, and for the open card.
 pub fn bind_keys(cx: &mut App) {
+    card_detail::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-1", ShowHome, None),
         KeyBinding::new("cmd-2", ShowSearch, None),
@@ -1163,4 +1406,30 @@ fn no_catalog(error: &OpenError, cx: &Context<MooliganApp>) -> impl IntoElement 
         .bg(theme.background)
         .child(title_bar(None, None, Vec::new(), cx))
         .child(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cards_next_to_one() {
+        let list =
+            |ids: &str| -> Vec<Listed> { ids.chars().map(|id| (id.to_string(), None)).collect() };
+        let next_to = |ids: &str, card: &str, at| neighbors(&list(ids), &list(card)[0], at);
+        assert_eq!(next_to("abc", "b", Some(1)), (Some(0), Some(2)));
+        assert_eq!(next_to("abc", "a", None), (None, Some(1)));
+        assert_eq!(next_to("abc", "c", None), (Some(1), None));
+        // The one at hand, when it's listed more than once; the same card
+        // isn't a step.
+        assert_eq!(next_to("abacc", "a", Some(2)), (Some(1), Some(3)));
+        assert_eq!(next_to("abbbc", "b", Some(1)), (Some(0), Some(4)));
+        // Gone from the middle, from the end, and with the rest.
+        assert_eq!(next_to("ac", "b", Some(1)), (Some(0), Some(1)));
+        assert_eq!(next_to("ab", "c", Some(2)), (Some(1), None));
+        assert_eq!(next_to("a", "c", Some(4)), (Some(0), None));
+        assert_eq!(next_to("", "a", Some(0)), (None, None));
+        // Never listed.
+        assert_eq!(next_to("abc", "x", None), (None, None));
+    }
 }

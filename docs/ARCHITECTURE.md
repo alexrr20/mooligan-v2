@@ -64,17 +64,18 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 - Card images are fetched on demand from Scryfall's image CDN and cached on disk.
 - Mana and card symbols are Scryfall's SVGs, bundled in the desktop app (`crates/desktop/assets/mana`) so they show offline and without a delay. Card type symbols are from the Mana font (`crates/desktop/assets/types`).
 - The set list (`/sets`, announced sets included) is imported along with the cards. `mooligan sets` refreshes it alone, at most one request a day, to pick up new announcements. The Sets tab lays it out as a timeline (`crates/core/src/sets.rs`): upcoming sets first, then by year, with tokens, promos and other companions under their parent set. Each set has a page with every printing in it, in collector number order.
+- **Secret Lair drops** (`crates/core/src/drops.rs`) are on the timeline one by one, each with its own date and page. A switch on the tab hides them, and is remembered (`sets_drops`). Scryfall has them all in one set from 2019, so which card is from which drop comes from [MTGJSON](https://mtgjson.com)'s `SLD.json` (1 MB), downloaded by `mooligan import` and `mooligan sets` at most once a day into `card_drops`. Bonus cards, tokens and some others aren't assigned to a drop there. They are only on the page of the whole set, which stays. Drops aren't sets to search for: `s:sld` finds them all.
 
 ### Price history (read-only, local)
 
 - Source: [MTGJSON](https://mtgjson.com) `AllPrices.json.xz` (the last 90 days of daily prices) and `csv/cardIdentifiers.csv.xz` (MTGJSON id → Scryfall id). xz rather than gzip: ~60 MB to download instead of ~165 MB, for about 2 s more decompression. Scryfall's bulk data only has today's prices.
 - `mooligan prices` downloads both (~60 MB, reused for the rest of the day) and merges them into the catalog's `price_history` table (`crates/core/src/prices`). A catalog import doesn't touch that table, and each run merges into it instead of replacing it, so running it every few weeks keeps the history going past 90 days.
 - Kept series match Scryfall's price fields: USD from TCGplayer, EUR from Cardmarket, TIX from Cardhoarder, retail only, per finish. They are stored compactly (one varint per day, delta-encoded); 90 days for the whole catalog is about 55 MB.
-- The desktop card panel draws the printing's history as an animated line chart with a series picker and hover readout.
+- An [open card](#open-card) in the desktop app draws the printing's history as an animated line chart with a series picker and hover readout.
 
 ### News (read-only, local)
 
-- Source: the RSS or Atom feeds of MTGGoldfish, MTG Salvation, Star City Games and MTG Arena Zone (`crates/core/src/news`). Wizards has no feed, so the app links to its news page. EDHREC has one, but its terms rule out automated requests. The terms of the four sites are still to be reviewed before a public release.
+- Source: the RSS or Atom feeds of MTGGoldfish, MTG Salvation, Star City Games, MTG Arena Zone and EDHREC (`crates/core/src/news`). Wizards has no feed, so the app links to its news page. EDHREC offers its feed publicly and its `robots.txt` allows it, but its terms rule out automated requests, so ask them before a public release. The terms of the other four sites are still to be reviewed by then.
 - Only titles, links and dates are kept, in a JSON file in the cache directory, so the last headlines show offline. A site that can't be reached keeps the stories it had.
 - The desktop app asks for news when its Home tab is looked at, at most once an hour, without an account and without sending anything about the user. Turned off in the [settings](#settings-page), no site is asked.
 
@@ -90,13 +91,21 @@ The page of the signed-in account (`crates/desktop/src/profile_view.rs`): an ava
 - The server keeps them with the username (`Profile` in `crates/protocol`), so they are the same on every device. They are cached like the rest of [Social features](#social-features): the page shows offline, changing a picture needs a connection.
 - Only the account itself sees them. Showing friends each other's profile is still to do.
 
+### Open card
+
+A card opens in the middle of the window, over the dimmed page (`crates/desktop/src/card_detail.rs`), in three columns: the list of its printings, its image, and the price, its history, the copies owned and what can be done with it. The rest (rules text, groups, friends who have it, legality) is behind "Rules & details", which takes the place of the last column. A card opened from a deck has a bar below for its place there.
+
+- `Layout` works out all sizes from the window's, so that whole printings show and there's always page left to click on. Only the printings and the rules scroll, and in a very low window the last column.
+- It's a modal dialog on the headless `Dialog` of `gpui-kit`, which looks after escape, clicks beside it and the focus. The app keeps it (`OpenCard` in `app.rs`) and closes it when the page changes.
+- Scrolling over the image, the arrows below it, or the arrow keys go to the previous and next card. `Glide` moves the images along with a trackpad, and a spring takes them on when it's let go of, or by the notches of a wheel; the keys don't wait for any of it. The card changes as the images pass halfway, while what's beside them is faded out. For that the cards before and after are loaded ahead (`near`). The order is that of the page: every view that opens cards also lists them (`card_ids`, and `DeckEditor::listed` with the deck slots).
+
 ### Settings page
 
 Opened with the gear in the title bar or cmd-, (`crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, and how much room the downloaded card images take, with a button to clear them. Everything takes effect at once.
 
 - What's picked is a GPUI global, `Preferences` (`crates/desktop/src/preferences.rs`), which views read when they render and observe if they have to load something again. It's kept as [settings](#user-data-synced), so it's per device.
 - The **accent** is one of six colors, or none, laid over the theme's own colors. The selected tab, buttons, checkboxes and charts have it. Lines and outlines get a darker shade where the color is too close to the background to be seen (3:1).
-- The **marketplace** (`model::Marketplace`) is whose prices the app shows, sums, sorts and filters by: TCGplayer in USD or Cardmarket in EUR. Nothing is converted: a card without a price there has none. The card panel shows the other's prices too, and links to the card on the marketplace. The CLI uses TCGplayer's.
+- The **marketplace** (`model::Marketplace`) is whose prices the app shows, sums, sorts and filters by: TCGplayer in USD or Cardmarket in EUR. Nothing is converted: a card without a price there has none. An open card links to the card on the marketplace. The CLI uses TCGplayer's.
 - Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be imported again before the app opens it.
 
 ### User data (synced)
@@ -107,7 +116,7 @@ User data lives in its own SQLite file (`user.sqlite`, next to the catalog by de
 
 - **Decks** (`decks`, `deck_cards`): one row per deck, board (main, sideboard, commander, companion, maybe), printing and finish, so foil and nonfoil copies of a card can be side by side. The finish counts for the price, not for legality. A deck's description is its **primer** (`decks/primer.rs`): Markdown in which `[[Card Name]]` links to the card. Its **banner**, the art behind the deck's header and on its tile, is picked like the [profile](#profile)'s and kept as a printing's id; without a pick it's the commander's art, or the main deck's most numerous card's (`decks::banner`). Dragging it moves the part of the art that shows, kept as a position until other art is picked. With an account, a deck is private or [public](#social-features).
 - **Deck views** (`decks/arrange.rs`; `crates/desktop/src/deck_editor`): a deck shows as a table, stacks or a grid. The main deck is grouped (type, mana value, color, rarity, set, or not), and every board sorted. How is a setting, the same for all decks.
-- **Prices** (`decks/price.rs`): the deck's total on the picked marketplace without the maybeboard, and in the tooltip beside it the sideboard's part, the total without basic lands, with every card's cheapest playable printing, and of the copies that aren't in the collection.
+- **Prices** (`decks/price.rs`): the deck's total on the picked marketplace without the maybeboard, and in the tooltip beside it the sideboard's part, the total without basic lands, with every card's cheapest playable printing, and of the copies that aren't in the collection. *Use cheapest printings…* in the deck's menu, or `mooligan deck cheapest`, changes every card to that printing, on all boards (`decks::use_cheapest_printings`); cards that already cost as little keep theirs.
 - **Tokens** (`decks/tokens.rs`): what the deck's cards make or use, from the related cards Scryfall lists for each printing. The import keeps those that are tokens, emblems, dungeons or markers in the catalog's `card_tokens`; catalogs from before that need another `mooligan import`.
 - **Collection** (`collection_cards`): one row per printing, finish, condition and language. The page (`crates/desktop/src/collection_view`) is a list, a table or a grid; the setting for friends' collections is apart from the user's own.
 - **Groups** (`card_groups`, `group_cards`): the user's own lists of cards, such as binders, a wishlist or cards to sell. A row in one is identified like a collection row and has its own quantity, and a card can be in several groups. A group's kind, picked when it's made, says what its cards are:
@@ -144,7 +153,7 @@ Rules that sync relies on:
 
 ## Sync design
 
-Works in the core, CLI and desktop app; ready to deploy on Render ([DEPLOYING.md](DEPLOYING.md)), not hosted yet. The reasoning, rollout and open work are in [SYNC_PLAN.md](SYNC_PLAN.md). Code: `crates/core/src/sync` (client), `crates/server`, and `crates/protocol` (the messages and rules both share).
+Works in the core, CLI and desktop app; ready to deploy on Railway ([DEPLOYING.md](DEPLOYING.md)), not hosted yet. The reasoning, rollout and open work are in [SYNC_PLAN.md](SYNC_PLAN.md). Code: `crates/core/src/sync` (client), `crates/server`, and `crates/protocol` (the messages and rules both share).
 
 - **No queue.** The user database keeps a copy of the server's state as last seen, the *base* (`sync_*` tables). What has to be sent is the difference between it and the local tables, so writes need no bookkeeping.
 - **One round:** `POST /v1/sync` sends a batch of changes and a cursor. In one transaction the server applies the batch and returns every row changed since the cursor. Batches have an id and are applied at most once, so a lost answer is simply retried.
@@ -169,7 +178,7 @@ They all need an account and build on sync. Friends (step 5) and public decks wo
 - The server enforces who can see what; clients are never trusted to filter. Every read of a friend's collection checks friendship and visibility, and any refusal is the same "not found".
 - A friend's collection is read like a sync without a batch: collection and group rows above a cursor, paged, removals as quantity 0. `GET /v1/social` says each shared collection's latest version, so a refresh only downloads collections that changed.
 - Friends' data is stored locally apart from the user's own (`friend_*` tables in `user.sqlite`), so it never mixes into their collection, works offline, and can be searched with the full syntax. It is deleted when access ends: unfriended, blocked, made private, account deleted, or this device signed out or into another account.
-- The desktop app refreshes friends after every sync, when the Friends tab opens and after each action. The card panel shows which friends have the card.
+- The desktop app refreshes friends after every sync, when the Friends tab opens and after each action. An open card shows which friends have it.
 - **Locks on the server:** changes between two people take a transaction-level advisory lock per account, in key order, so mutual requests, limits and block-versus-accept can't race; they leave the users' rows alone, so they don't wait for syncs (which now lock the user's row `FOR NO KEY UPDATE`). Account deletion removes friend rows itself, in one fixed order, before the cascade, so two friends deleting at once can't deadlock.
 - Limits: 1,000 friends, 200 unanswered requests sent, 10,000 blocks, and 100 request attempts a day (counted whether or not the name exists, so usernames can't be probed fast).
 
@@ -213,7 +222,7 @@ docs/
 1. **Core + CLI.** *Done.* Import Scryfall bulk data into SQLite. Search parser and query engine.
 2. **GPUI shell.** Search box, results grid, card detail view, image cache. *Done.*
 3. **Decks and collection.** Data model, groups (binders, wishlists), format legality, import/export as Arena, MTGO and CSV lists, import from deck links, shopping lists. *Done (core, CLI, desktop).*
-4. **Accounts and sync.** Optional sign-in, sync server, CLI and desktop support, account deletion and export, recovery from backups: *done*. Deploying on Render: to do (see [DEPLOYING.md](DEPLOYING.md)).
+4. **Accounts and sync.** Optional sign-in, sync server, CLI and desktop support, account deletion and export, recovery from backups: *done*. Deploying on Railway: to do (see [DEPLOYING.md](DEPLOYING.md)).
 5. **Friends.** Usernames, friend requests, blocking, collection visibility, read-only copies of friends' collections (core, CLI, desktop): *done*.
 6. **Trades.** Have and want lists, matching with friends, trade proposals.
 7. **iOS.** UniFFI bindings; SwiftUI app with search, decks, collection, friends, trades and a life counter.

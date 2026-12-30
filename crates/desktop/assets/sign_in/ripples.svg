@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-160 -160 320 320" shape-rendering="crispEdges">
+  <!-- Shade over the light behind it, in the outline of plate.svg. Each ripple is
+       1.5 times the next one in, so growing by that much lands every ripple on its
+       neighbor. The outline is a chain of arcs and a line. Each has a wedge
+       to itself, whose gradient has that arc shrink to the origin with the rest:
+       from the origin out, or for the rounded corners, whose far side is
+       the edge, from the outside in. usvg draws these cones, browsers don't. -->
+  <linearGradient id="out">
+    <stop offset="0" stop-opacity="1"/>
+    <stop offset="0.007769" stop-opacity="0.02"/>
+    <stop offset="0.00817" stop-opacity="0.12"/>
+    <stop offset="0.009326" stop-opacity="0.52"/>
+    <stop offset="0.010405" stop-opacity="0.84"/>
+    <stop offset="0.011561" stop-opacity="1"/>
+    <stop offset="0.011654" stop-opacity="0.02"/>
+    <stop offset="0.012255" stop-opacity="0.12"/>
+    <stop offset="0.013989" stop-opacity="0.52"/>
+    <stop offset="0.015607" stop-opacity="0.84"/>
+    <stop offset="0.017342" stop-opacity="1"/>
+    <stop offset="0.01748" stop-opacity="0.02"/>
+    <stop offset="0.018382" stop-opacity="0.12"/>
+    <stop offset="0.020983" stop-opacity="0.52"/>
+    <stop offset="0.023411" stop-opacity="0.84"/>
+    <stop offset="0.026012" stop-opacity="1"/>
+    <stop offset="0.02622" stop-opacity="0.02"/>
+    <stop offset="0.027573" stop-opacity="0.12"/>
+    <stop offset="0.031475" stop-opacity="0.52"/>
+    <stop offset="0.035117" stop-opacity="0.84"/>
+    <stop offset="0.039018" stop-opacity="1"/>
+    <stop offset="0.039331" stop-opacity="0.02"/>
+    <stop offset="0.04136" stop-opacity="0.12"/>
+    <stop offset="0.047212" stop-opacity="0.52"/>
+    <stop offset="0.052675" stop-opacity="0.84"/>
+    <stop offset="0.058528" stop-opacity="1"/>
+    <stop offset="0.058996" stop-opacity="0.02"/>
+    <stop offset="0.062039" stop-opacity="0.12"/>
+    <stop offset="0.070818" stop-opacity="0.52"/>
+    <stop offset="0.079012" stop-opacity="0.84"/>
+    <stop offset="0.087791" stop-opacity="1"/>
+    <stop offset="0.088494" stop-opacity="0.02"/>
+    <stop offset="0.093059" stop-opacity="0.12"/>
+    <stop offset="0.106228" stop-opacity="0.52"/>
+    <stop offset="0.118519" stop-opacity="0.84"/>
+    <stop offset="0.131687" stop-opacity="1"/>
+    <stop offset="0.132741" stop-opacity="0.02"/>
+    <stop offset="0.139588" stop-opacity="0.12"/>
+    <stop offset="0.159342" stop-opacity="0.52"/>
+    <stop offset="0.177778" stop-opacity="0.84"/>
+    <stop offset="0.197531" stop-opacity="1"/>
+    <stop offset="0.199111" stop-opacity="0.02"/>
+    <stop offset="0.209383" stop-opacity="0.12"/>
+    <stop offset="0.239012" stop-opacity="0.52"/>
+    <stop offset="0.266667" stop-opacity="0.84"/>
+    <stop offset="0.296296" stop-opacity="1"/>
+    <stop offset="0.298667" stop-opacity="0.02"/>
+    <stop offset="0.314074" stop-opacity="0.12"/>
+    <stop offset="0.358519" stop-opacity="0.52"/>
+    <stop offset="0.4" stop-opacity="0.84"/>
+    <stop offset="0.444444" stop-opacity="1"/>
+    <stop offset="0.448" stop-opacity="0.02"/>
+    <stop offset="0.471111" stop-opacity="0.12"/>
+    <stop offset="0.537778" stop-opacity="0.52"/>
+    <stop offset="0.6" stop-opacity="0.84"/>
+    <stop offset="0.666667" stop-opacity="1"/>
+    <stop offset="0.672" stop-opacity="0.02"/>
+    <stop offset="0.706667" stop-opacity="0.12"/>
+    <stop offset="0.806667" stop-opacity="0.52"/>
+    <stop offset="0.9" stop-opacity="0.84"/>
+    <stop offset="1" stop-opacity="1"/>
+  </linearGradient>
+  <linearGradient id="in">
+    <stop offset="0" stop-opacity="1"/>
+    <stop offset="0.1" stop-opacity="0.84"/>
+    <stop offset="0.193333" stop-opacity="0.52"/>
+    <stop offset="0.293333" stop-opacity="0.12"/>
+    <stop offset="0.328" stop-opacity="0.02"/>
+    <stop offset="0.333333" stop-opacity="1"/>
+    <stop offset="0.4" stop-opacity="0.84"/>
+    <stop offset="0.462222" stop-opacity="0.52"/>
+    <stop offset="0.528889" stop-opacity="0.12"/>
+    <stop offset="0.552" stop-opacity="0.02"/>
+    <stop offset="0.555556" stop-opacity="1"/>
+    <stop offset="0.6" stop-opacity="0.84"/>
+    <stop offset="0.641481" stop-opacity="0.52"/>
+    <stop offset="0.685926" stop-opacity="0.12"/>
+    <stop offset="0.701333" stop-opacity="0.02"/>
+    <stop offset="0.703704" stop-opacity="1"/>
+    <stop offset="0.733333" stop-opacity="0.84"/>
+    <stop offset="0.760988" stop-opacity="0.52"/>
+    <stop offset="0.790617" stop-opacity="0.12"/>
+    <stop offset="0.800889" stop-opacity="0.02"/>
+    <stop offset="0.802469" stop-opacity="1"/>
+    <stop offset="0.822222" stop-opacity="0.84"/>
+    <stop offset="0.840658" stop-opacity="0.52"/>
+    <stop offset="0.860412" stop-opacity="0.12"/>
+    <stop offset="0.867259" stop-opacity="0.02"/>
+    <stop offset="0.868313" stop-opacity="1"/>
+    <stop offset="0.881481" stop-opacity="0.84"/>
+    <stop offset="0.893772" stop-opacity="0.52"/>
+    <stop offset="0.906941" stop-opacity="0.12"/>
+    <stop offset="0.911506" stop-opacity="0.02"/>
+    <stop offset="0.912209" stop-opacity="1"/>
+    <stop offset="0.920988" stop-opacity="0.84"/>
+    <stop offset="0.929182" stop-opacity="0.52"/>
+    <stop offset="0.937961" stop-opacity="0.12"/>
+    <stop offset="0.941004" stop-opacity="0.02"/>
+    <stop offset="0.941472" stop-opacity="1"/>
+    <stop offset="0.947325" stop-opacity="0.84"/>
+    <stop offset="0.952788" stop-opacity="0.52"/>
+    <stop offset="0.95864" stop-opacity="0.12"/>
+    <stop offset="0.960669" stop-opacity="0.02"/>
+    <stop offset="0.960982" stop-opacity="1"/>
+    <stop offset="0.964883" stop-opacity="0.84"/>
+    <stop offset="0.968525" stop-opacity="0.52"/>
+    <stop offset="0.972427" stop-opacity="0.12"/>
+    <stop offset="0.97378" stop-opacity="0.02"/>
+    <stop offset="0.973988" stop-opacity="1"/>
+    <stop offset="0.976589" stop-opacity="0.84"/>
+    <stop offset="0.979017" stop-opacity="0.52"/>
+    <stop offset="0.981618" stop-opacity="0.12"/>
+    <stop offset="0.98252" stop-opacity="0.02"/>
+    <stop offset="0.982658" stop-opacity="1"/>
+    <stop offset="0.984393" stop-opacity="0.84"/>
+    <stop offset="0.986011" stop-opacity="0.52"/>
+    <stop offset="0.987745" stop-opacity="0.12"/>
+    <stop offset="0.988346" stop-opacity="0.02"/>
+    <stop offset="0.988439" stop-opacity="1"/>
+    <stop offset="0.989595" stop-opacity="0.84"/>
+    <stop offset="0.990674" stop-opacity="0.52"/>
+    <stop offset="0.99183" stop-opacity="0.12"/>
+    <stop offset="0.992231" stop-opacity="0.02"/>
+    <stop offset="1" stop-opacity="1"/>
+  </linearGradient>
+  <radialGradient id="p0" gradientUnits="userSpaceOnUse" fx="0" fy="-2392.47" fr="177.22" cx="0" cy="0" r=".001" href="#in"/>
+  <radialGradient id="p1" gradientUnits="userSpaceOnUse" fx="0" fy="0" cx="-397.32" cy="-1124.1" r="1506.37" href="#out"/>
+  <linearGradient id="p2" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1194.5" y2="-93.69" href="#out"/>
+  <radialGradient id="p3" gradientUnits="userSpaceOnUse" fx="1016.3" fy="-99.18" fr="177.22" cx="0" cy="0" r=".001" href="#in"/>
+  <radialGradient id="p4" gradientUnits="userSpaceOnUse" fx="0" fy="0" cx="1872.14" cy="1608.41" r="1732.84" href="#out"/>
+  <radialGradient id="p5" gradientUnits="userSpaceOnUse" fx="0" fy="0" cx="2297.97" cy="1933.4" r="2268.51" href="#out"/>
+  <radialGradient id="p6" gradientUnits="userSpaceOnUse" fx="0" fy="0" cx="3520.72" cy="2203.38" r="3520.72" href="#out"/>
+  <g id="half">
+    <path fill="url(#p0)" d="M0 0L0 -600L12.41 -599.87z"/>
+    <path fill="url(#p1)" d="M0 0L12.41 -599.87L398.73 -448.35z"/>
+    <path fill="url(#p2)" d="M0 0L398.73 -448.35L597.32 -56.6z"/>
+    <path fill="url(#p3)" d="M0 0L597.32 -56.6L599.12 32.4z"/>
+    <path fill="url(#p4)" d="M0 0L599.12 32.4L398.35 448.68z"/>
+    <path fill="url(#p5)" d="M0 0L398.35 448.68L34.34 599.02z"/>
+    <path fill="url(#p6)" d="M0 0L34.34 599.02L0 600z"/>
+  </g>
+  <use href="#half" transform="scale(-1 1)"/>
+</svg>

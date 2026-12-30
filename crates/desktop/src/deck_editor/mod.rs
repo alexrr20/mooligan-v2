@@ -67,9 +67,9 @@ const FADE_HEIGHT: f32 = 12.;
 /// Search results shown in the add-cards list.
 const MAX_RESULTS: usize = 60;
 /// The deck's name, in the header.
-const TITLE_SIZE: Rems = rems(2.25);
+const TITLE_SIZE: Rems = rems(1.5);
 /// Of the line the title is on, with the buttons beside it.
-const TITLE_HEIGHT: f32 = 58.;
+const TITLE_HEIGHT: f32 = 40.;
 /// Of the header with a banner, which fills it.
 const HEADER_HEIGHT: f32 = 136.;
 /// The widest its box gets while it's being changed.
@@ -142,7 +142,7 @@ pub enum EditorEvent {
     Back,
     /// Open the user's deck with this id: the preview was made one.
     Open(String),
-    /// Show a card in the detail panel; `slot` is the deck slot it came from.
+    /// Show a card; `slot` is the deck slot it came from.
     OpenCard {
         card_id: String,
         slot: Option<Slot>,
@@ -319,8 +319,39 @@ impl DeckEditor {
         self.preview.is_none()
     }
 
+    /// The cards listed along with one that was opened, in order. `slot` says
+    /// whether it was opened as one of the deck's.
+    pub fn listed(&self, card_id: &str, slot: bool, cx: &App) -> Vec<(String, Option<Slot>)> {
+        let State::Loaded(page) = &self.state else {
+            return Vec::new();
+        };
+        let has = |ids: &[String]| ids.iter().any(|id| id == card_id);
+        if !slot {
+            let found: Vec<String> = match &self.results {
+                Results::Cards(cards, _) => cards.iter().map(|c| c.id.clone()).collect(),
+                _ => Vec::new(),
+            };
+            let tokens = match self.pane {
+                Pane::Tokens => tokens::shown(page).map(|t| t.card.id.clone()).collect(),
+                _ => Vec::new(),
+            };
+            if let Some(ids) = [found, tokens].into_iter().find(|ids| has(ids)) {
+                return ids.into_iter().map(|id| (id, None)).collect();
+            }
+            // Those of a preview have no slots.
+            if self.editable() {
+                return Vec::new();
+            }
+        }
+        self.arranged(page, cx)
+            .map(|card| (card.card_id.clone(), slot.then(|| card.slot())))
+            .collect()
+    }
+
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected = id;
+        // An opened card covers the one the pointer is on.
+        self.hovered = None;
         cx.notify();
     }
 
@@ -658,6 +689,58 @@ impl DeckEditor {
         dialogs::open_import(self.user.clone(), target, window, cx, |_, _, _| {});
     }
 
+    /// Swap every card for its cheapest printing, after asking: there's no
+    /// way back to the printings that were picked.
+    pub(crate) fn use_cheapest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let State::Loaded(page) = &self.state else {
+            return;
+        };
+        let market = Preferences::current(cx).marketplace;
+        let price = page.price;
+        let cost = ui::price(price.cheapest, cx);
+        // The total leaves out cards that may have a price in another printing.
+        let cost = if price.unpriced == 0 {
+            format!("{cost} instead of {}", ui::price(price.total, cx))
+        } else {
+            cost
+        };
+        let this = cx.entity().downgrade();
+        dialogs::propose(
+            "Use the cheapest printings?",
+            format!(
+                "Every card changes to its cheapest printing on {}, foil or not. The deck \
+                 will cost {cost}. The printings it has now aren't remembered.",
+                market.name()
+            ),
+            "Change printings",
+            window,
+            cx,
+            move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let (user, id) = (this.user.clone(), this.deck_id.clone());
+                    write_in(
+                        window,
+                        cx,
+                        Revision::decks_changed,
+                        move || user.use_cheapest_printings(&id, market),
+                        |_, result, window, cx| match result {
+                            Ok(0) => ui::notify_success("No printings changed", window, cx),
+                            Ok(n) => ui::notify_success(
+                                format!(
+                                    "Changed the printing of {}",
+                                    ui::plural(n, "card", "cards")
+                                ),
+                                window,
+                                cx,
+                            ),
+                            Err(e) => ui::notify_error(e, window, cx),
+                        },
+                    );
+                });
+            },
+        );
+    }
+
     fn export(
         &mut self,
         style: Style,
@@ -863,6 +946,7 @@ impl DeckEditor {
                     })
                     .item(item("Duplicate…", Self::duplicate))
                     .item(item("Replace from text…", Self::replace_from_text))
+                    .item(item("Use cheapest printings…", Self::use_cheapest))
                     .separator()
                     .item(item("Delete deck…", Self::delete))
             });

@@ -74,7 +74,7 @@ pub struct FriendsView {
     errors: HashMap<String, SharedString>,
     show_blocked: bool,
     open: Option<Open>,
-    /// The card open in the detail panel.
+    /// The card that's open.
     selected_card: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -151,6 +151,13 @@ impl FriendsView {
         if let Some(collection) = self.open.as_ref().and_then(|o| o.collection.clone()) {
             collection.update(cx, |c, cx| c.set_selected(id, cx));
         }
+    }
+
+    /// The cards listed in the open friend's collection, in order.
+    pub fn card_ids(&self, cx: &App) -> Vec<String> {
+        (self.open.as_ref())
+            .and_then(|o| o.collection.as_ref())
+            .map_or_else(Vec::new, |c| c.read(cx).card_ids())
     }
 
     #[cfg(test)]
@@ -249,6 +256,8 @@ impl FriendsView {
                     view.set_selected(selected, cx);
                     view
                 });
+                // Its cards are listed as this view's, see [`Self::card_ids`].
+                cx.observe(&collection, |_, _, cx| cx.notify()).detach();
                 cx.subscribe(&collection, |_, _, event, cx| match event {
                     CollectionEvent::OpenCard(id) => cx.emit(FriendsEvent::OpenCard(id.clone())),
                 })

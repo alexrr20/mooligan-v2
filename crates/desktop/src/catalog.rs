@@ -3,8 +3,9 @@
 //! Every method here does SQLite work and must run off the UI thread (views
 //! call them inside `cx.background_spawn`). The connection is `Send` but not
 //! `Sync`, so it sits behind a mutex; searches take tens of milliseconds, so
-//! contention between the search box and the detail panel is negligible.
+//! contention between the search box and an open card is negligible.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
@@ -54,9 +55,11 @@ pub enum SearchError {
     Other(String),
 }
 
-/// What the detail panel shows: one printing plus all printings of the card.
+/// What's shown of an open card: one printing plus all printings of the card.
 pub struct CardPage {
     pub card: CardDetail,
+    /// The sets of all the printings that the set list has, by code.
+    pub sets: HashMap<String, CardSet>,
     pub printings: Vec<CardSummary>,
     /// The printing's price history; empty until `mooligan prices` has run.
     pub prices: Vec<PriceSeries>,
@@ -130,12 +133,25 @@ impl Catalog {
             }
             None => Vec::new(),
         };
-        // History is optional: don't lose the card over it.
+        // The rest is optional: don't lose the card over it.
+        let codes: HashSet<&str> = (printings.iter())
+            .map(|p| p.set_code.as_str())
+            .chain([card.set_code.as_str()])
+            .collect();
+        let sets = guard(|| {
+            (codes.into_iter())
+                .filter_map(|code| sets::get(&conn, code).transpose())
+                .map(|set| set.map(|set| (set.code.clone(), set)))
+                .collect()
+        })
+        .inspect_err(|e| eprintln!("card {id}: can't load its sets: {e}"))
+        .unwrap_or_default();
         let prices = guard(|| prices::history(&conn, id))
             .inspect_err(|e| eprintln!("card {id}: can't load price history: {e}"))
             .unwrap_or_default();
         Ok(Some(CardPage {
             card,
+            sets,
             printings,
             prices,
         }))
@@ -144,6 +160,12 @@ impl Catalog {
     pub fn info(&self) -> Result<Info, String> {
         let conn = self.lock();
         guard(|| catalog::info(&conn)).map_err(|e| e.to_string())
+    }
+
+    /// Every set and Secret Lair drop, see [`sets::with_drops`].
+    pub fn sets_and_drops(&self) -> Result<Vec<CardSet>, String> {
+        let conn = self.lock();
+        guard(|| sets::with_drops(&conn)).map_err(|e| e.to_string())
     }
 
     /// Every set, newest first.
@@ -159,9 +181,9 @@ impl Catalog {
     }
 
     /// Every card in a set, see [`sets::cards`].
-    pub fn set_cards(&self, code: &str) -> Result<Vec<CardSummary>, String> {
+    pub fn set_cards(&self, set: &CardSet) -> Result<Vec<CardSummary>, String> {
         let conn = self.lock();
-        guard(|| sets::cards(&conn, code)).map_err(|e| e.to_string())
+        guard(|| sets::cards(&conn, set)).map_err(|e| e.to_string())
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
     Anchor, AnyElement, App, Background, Context, Div, Edges, ElementId, Entity, EventEmitter,
@@ -32,6 +33,9 @@ const TILE_MIN_WIDTH: f32 = 164.;
 pub const TILE_GAP: f32 = 12.;
 /// The line of controls under a tile's image.
 pub const TILE_FOOTER: f32 = 28.;
+
+/// What [`game_changer_chip`] is short for.
+pub const GAME_CHANGER: &str = "Game changer";
 
 /// Width of the image shown next to a hovered card.
 const PREVIEW_WIDTH: f32 = 260.;
@@ -78,6 +82,11 @@ impl CardGrid {
         self.cards = cards;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    /// The cards shown, in order.
+    pub fn card_ids(&self) -> Vec<String> {
+        self.cards.iter().map(|c| c.id.clone()).collect()
     }
 
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
@@ -132,6 +141,7 @@ impl CardGrid {
             .gap_1()
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(GridEvent::Open(open.clone()))))
+            .test_support()
             .child(picture)
             .child(
                 div()
@@ -198,6 +208,16 @@ pub fn face(
         // Placeholder text sits underneath; the image covers it once loaded.
         .child(placeholder(card, cx))
         .children(image)
+        // Across from the finish, which goes in the other corner.
+        .children(card.game_changer.then(|| {
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .right(px(8.))
+                .rounded(px(4.))
+                .shadow_sm()
+                .child(game_changer_chip(&card.id))
+        }))
 }
 
 /// Instead of a [`face`], for a card the catalog doesn't have.
@@ -265,6 +285,24 @@ pub fn finish_chip(finish: Finish) -> Option<Div> {
         _ => "Foil",
     };
     Some(chip().bg(shine).child(Label::new(label).text_color(ink)))
+}
+
+/// The color that stands for game changers, and the ink on it.
+pub fn game_changer_colors() -> (Rgba, Rgba) {
+    (rgb(0x6d3fc4), rgb(0xffffff))
+}
+
+/// Says that a card is a game changer, in short. `of` sets it apart from
+/// those of other cards.
+pub fn game_changer_chip(of: &str) -> AnyElement {
+    let (color, ink) = game_changer_colors();
+    chip()
+        .id(ElementId::Name(format!("game-changer-{of}").into()))
+        .bg(color)
+        .child(Label::new("GC").text_color(ink))
+        .tooltip(|window, cx| Tooltip::new(GAME_CHANGER).build(window, cx))
+        .test_support()
+        .into_any_element()
 }
 
 /// A small label on a card, without its colors and text.

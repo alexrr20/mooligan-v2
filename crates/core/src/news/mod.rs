@@ -42,8 +42,9 @@ pub struct Source {
     except: &'static [&'static str],
 }
 
-/// EDHREC has a feed too, but its terms rule out automated requests. The terms
-/// of the sites here haven't been reviewed; read them before a public release.
+/// EDHREC offers its feed publicly and `robots.txt` allows it, but its terms rule
+/// out automated requests: ask them before a public release. The terms of the
+/// other sites haven't been reviewed; read them by then too.
 pub const SOURCES: &[Source] = &[
     Source {
         name: "MTGGoldfish",
@@ -66,6 +67,12 @@ pub const SOURCES: &[Source] = &[
     Source {
         name: "MTG Arena Zone",
         url: "https://mtgazone.com/feed/",
+        only: None,
+        except: &[],
+    },
+    Source {
+        name: "EDHREC",
+        url: "https://edhrec.com/articles/feed",
         only: None,
         except: &[],
     },

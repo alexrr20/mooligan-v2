@@ -4,11 +4,11 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, Row};
 
 use crate::cards::{SUMMARY_COLUMNS, summary_row};
-use crate::date;
 use crate::model::{CardSummary, text};
+use crate::{date, drops};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardSet {
@@ -27,6 +27,9 @@ pub struct CardSet {
     pub card_count: u32,
     /// The set symbol (SVG). Companion sets often share their parent's.
     pub icon_svg_uri: Option<String>,
+    /// Not a set of its own but one Secret Lair drop, known by its `name`:
+    /// `code` is that of the set all drops are in. See [`with_drops`].
+    pub is_drop: bool,
 }
 
 impl CardSet {
@@ -41,18 +44,26 @@ impl CardSet {
     }
 
     /// Whether `query` is part of the name (ignoring case, accents, spaces
-    /// and punctuation) or starts the code. A blank query matches.
+    /// and punctuation) or starts the code. A blank query matches. Drops are
+    /// also found as "Secret Lair".
     pub fn matches(&self, query: &str) -> bool {
         let folded = text::fold(query);
         if folded.is_empty() {
             return query.trim().is_empty();
         }
-        text::fold(&self.name).contains(&folded)
-            || self.code.starts_with(&query.trim().to_lowercase())
+        let name = if self.is_drop {
+            text::fold(&format!("Secret Lair {}", self.name))
+        } else {
+            text::fold(&self.name)
+        };
+        name.contains(&folded) || self.code.starts_with(&query.trim().to_lowercase())
     }
 
     /// The set type for people: `draft_innovation` → `Draft innovation`.
     pub fn type_label(&self) -> String {
+        if self.is_drop {
+            return "Secret Lair drop".to_string();
+        }
         let label = self.set_type.replace('_', " ");
         let mut chars = label.chars();
         match chars.next() {
@@ -62,33 +73,57 @@ impl CardSet {
     }
 }
 
+const SET_COLUMNS: &str = "code, name, set_type, released_at, parent_set_code, digital,
+                card_count, icon_svg_uri";
+
+fn set_row(r: &Row) -> rusqlite::Result<CardSet> {
+    Ok(CardSet {
+        code: r.get(0)?,
+        name: r.get(1)?,
+        set_type: r.get(2)?,
+        released_at: r.get(3)?,
+        parent_set_code: r.get(4)?,
+        digital: r.get(5)?,
+        card_count: r.get(6)?,
+        icon_svg_uri: r.get(7)?,
+        is_drop: false,
+    })
+}
+
 /// Every set, newest first.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<CardSet>> {
-    conn.prepare_cached(
-        "SELECT code, name, set_type, released_at, parent_set_code, digital,
-                card_count, icon_svg_uri
+    conn.prepare_cached(&format!(
+        "SELECT {SET_COLUMNS}
          FROM sets
-         ORDER BY released_at DESC, name, code",
-    )?
-    .query_map([], |r| {
-        Ok(CardSet {
-            code: r.get(0)?,
-            name: r.get(1)?,
-            set_type: r.get(2)?,
-            released_at: r.get(3)?,
-            parent_set_code: r.get(4)?,
-            digital: r.get(5)?,
-            card_count: r.get(6)?,
-            icon_svg_uri: r.get(7)?,
-        })
-    })?
+         ORDER BY released_at DESC, name, code"
+    ))?
+    .query_map([], set_row)?
     .collect()
 }
 
-/// Every printing in the set `code` (lowercase), tokens and other extras
+/// [`list`], then every Secret Lair drop as if it were a set, so each is found
+/// by its own name and date. The set with all of them is still there, as not
+/// every card is known to be from a drop.
+pub fn with_drops(conn: &Connection) -> rusqlite::Result<Vec<CardSet>> {
+    let mut sets = list(conn)?;
+    sets.append(&mut drops::list(conn)?);
+    Ok(sets)
+}
+
+/// The set `code` (lowercase), if it's known.
+pub fn get(conn: &Connection, code: &str) -> rusqlite::Result<Option<CardSet>> {
+    conn.prepare_cached(&format!("SELECT {SET_COLUMNS} FROM sets WHERE code = ?1"))?
+        .query_row([code], set_row)
+        .optional()
+}
+
+/// Every printing in `set`, tokens and other extras
 /// included, in collector number order: numerically (`"9"` < `"10"`), then
 /// as text (`"10"` < `"10a"`). Other-language printings are left out.
-pub fn cards(conn: &Connection, code: &str) -> rusqlite::Result<Vec<CardSummary>> {
+pub fn cards(conn: &Connection, set: &CardSet) -> rusqlite::Result<Vec<CardSummary>> {
+    if set.is_drop {
+        return drops::cards(conn, &set.name);
+    }
     conn.prepare_cached(&format!(
         "SELECT {SUMMARY_COLUMNS}
          FROM cards c
@@ -96,7 +131,7 @@ pub fn cards(conn: &Connection, code: &str) -> rusqlite::Result<Vec<CardSummary>
          WHERE c.set_code = ?1 AND c.is_default = 1
          ORDER BY CAST(c.collector_number AS INTEGER), c.collector_number"
     ))?
-    .query_map([code], summary_row)?
+    .query_map([&set.code], summary_row)?
     .collect()
 }
 
@@ -251,6 +286,7 @@ mod tests {
             digital: false,
             card_count: 1,
             icon_svg_uri: None,
+            is_drop: false,
         }
     }
 
@@ -267,6 +303,19 @@ mod tests {
 
     fn codes(list: &[(&str, usize)]) -> Vec<(String, usize)> {
         list.iter().map(|(c, d)| (c.to_string(), *d)).collect()
+    }
+
+    #[test]
+    fn one_set_by_its_code() {
+        let conn = db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO sets (code, name, set_type, digital, card_count)
+             VALUES ('fdn', 'Foundations', 'core', 0, 1)",
+        )
+        .unwrap();
+        let name = |code| get(&conn, code).unwrap().map(|set| set.name);
+        assert_eq!(name("fdn").as_deref(), Some("Foundations"));
+        assert_eq!(name("xyz"), None);
     }
 
     #[test]
@@ -378,14 +427,14 @@ mod tests {
         add("token", "s", "11", "token", true);
         add("japanese", "s", "9", "normal", false);
         add("elsewhere", "t", "1", "normal", true);
-        let ids: Vec<String> = cards(&conn, "s")
+        let ids: Vec<String> = cards(&conn, &set("s", None, None))
             .unwrap()
             .into_iter()
             .map(|c| c.id)
             .collect();
         // Every printing, though they're all the same card.
         assert_eq!(ids, ["nine", "ten", "ten-a", "token"]);
-        assert!(cards(&conn, "nope").unwrap().is_empty());
+        assert!(cards(&conn, &set("nope", None, None)).unwrap().is_empty());
     }
 
     #[test]
@@ -465,6 +514,7 @@ mod tests {
                 digital: true,
                 card_count: 3,
                 icon_svg_uri: Some("https://x/new.svg".into()),
+                is_drop: false,
             }
         );
         assert_eq!(sets[1].code, "old");

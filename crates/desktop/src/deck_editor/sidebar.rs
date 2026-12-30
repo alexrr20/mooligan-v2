@@ -17,6 +17,7 @@ use mooligan_core::decks::{DeckCard, Slot};
 use mooligan_core::model::{Board, CardSummary};
 
 use super::{DeckEditor, MAX_RESULTS, Origin, Results, SIDEBAR_WIDTH};
+use crate::card_grid;
 use crate::mana;
 use crate::preferences;
 use crate::ui;
@@ -206,7 +207,15 @@ impl DeckEditor {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().truncate().child(card.name.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().min_w_0().truncate().child(card.name.clone()))
+                            .children((card.game_changer).then(|| {
+                                card_grid::game_changer_chip(&format!("result-{}", card.id))
+                            })),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -292,8 +301,45 @@ impl DeckEditor {
                 cx,
             ))
             .child(body)
+            .children(game_changers(page, cx))
             .into_any_element()
     }
+}
+
+/// How many game changers a Commander deck plays, and the brackets that allow
+/// as many. Without a format it's only said of a deck that has some; in other
+/// formats they mean nothing.
+fn game_changers(page: &DeckPage, cx: &App) -> Option<AnyElement> {
+    let copies: u32 = (page.list.cards.iter())
+        .filter(|c| matches!(c.board, Board::Main | Board::Commander))
+        .filter(|c| c.card.as_ref().is_some_and(|c| c.game_changer))
+        .map(|c| c.quantity)
+        .sum();
+    match page.list.deck.format.as_deref() {
+        Some("commander") => {}
+        None if copies > 0 => {}
+        _ => return None,
+    }
+    let count = match copies {
+        0 => "No game changers".to_string(),
+        n => ui::plural(n, "game changer", "game changers"),
+    };
+    let brackets = match copies {
+        0 => "Any bracket",
+        1..=3 => "Bracket 3 or higher",
+        _ => "Bracket 4 or higher",
+    };
+    let line = h_flex()
+        .id("deck-game-changers")
+        .gap_2()
+        .child(Label::new(count).text_sm())
+        .child(
+            Label::new(brackets)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .test_support();
+    Some(line.into_any_element())
 }
 
 /// Bars of the main deck's (and commander's) non-land cards by mana value,

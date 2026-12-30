@@ -15,7 +15,6 @@ use gpui_kit::{
 };
 use mooligan_core::prices::PricePoint;
 
-pub const CHART_HEIGHT: f32 = 128.;
 /// Room above and below the line so the stroke and hover dot aren't clipped.
 const INSET_Y: f32 = 8.;
 const LINE_WIDTH: f32 = 2.;
@@ -38,16 +37,23 @@ pub struct PriceChart {
     points: Rc<[PricePoint]>,
     hover: Option<usize>,
     progress: f32,
+    height: Pixels,
     colors: Colors,
     bounds: ChartBounds,
 }
 
 impl PriceChart {
-    pub fn new(points: Rc<[PricePoint]>, colors: Colors, bounds: ChartBounds) -> Self {
+    pub fn new(
+        points: Rc<[PricePoint]>,
+        height: Pixels,
+        colors: Colors,
+        bounds: ChartBounds,
+    ) -> Self {
         Self {
             points,
             hover: None,
             progress: 1.,
+            height,
             colors,
             bounds,
         }
@@ -143,6 +149,7 @@ impl IntoElement for PriceChart {
             points,
             hover,
             progress,
+            height,
             colors,
             bounds: shared,
         } = self;
@@ -243,6 +250,6 @@ impl IntoElement for PriceChart {
             },
         )
         .w_full()
-        .h(px(CHART_HEIGHT))
+        .h(height)
     }
 }

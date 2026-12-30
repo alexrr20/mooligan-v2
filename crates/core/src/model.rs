@@ -45,6 +45,8 @@ pub struct CardSummary {
     pub released_at: String,
     pub prices: Prices,
     pub image_normal: Option<String>,
+    /// On Commander's list of cards that raise a deck's bracket.
+    pub game_changer: bool,
 }
 
 /// Market prices of one printing, from Scryfall at import time.

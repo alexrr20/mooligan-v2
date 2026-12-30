@@ -855,17 +855,17 @@ fn entry_row(r: &Row) -> rusqlite::Result<CollectionEntry> {
         Some(_) => Some(summary_row(r)?),
         None => None,
     };
-    let finish: String = r.get(19)?;
-    let condition: String = r.get(20)?;
+    let finish: String = r.get(20)?;
+    let condition: String = r.get(21)?;
     Ok(CollectionEntry {
-        id: r.get(16)?,
-        card_id: r.get(17)?,
-        oracle_id: r.get(18)?,
+        id: r.get(17)?,
+        card_id: r.get(18)?,
+        oracle_id: r.get(19)?,
         finish: Finish::from_key(&finish).unwrap_or_default(),
         condition: Condition::from_key(&condition).unwrap_or_default(),
-        lang: r.get(21)?,
-        quantity: r.get(22)?,
+        lang: r.get(22)?,
+        quantity: r.get(23)?,
         card,
-        updated_at: r.get(23)?,
+        updated_at: r.get(24)?,
     })
 }

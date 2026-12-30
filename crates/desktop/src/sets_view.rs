@@ -1,18 +1,21 @@
-//! The Sets tab: every set on a timeline, upcoming ones first, with a filter
-//! by name or code. Clicking a set opens its page ([`crate::set_page`]).
+//! The Sets tab: every set on a timeline, upcoming ones first, with a filter by
+//! name or code. Secret Lair drops are on it like sets, unless they're switched
+//! off. Clicking a set opens its page ([`crate::set_page`]).
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, div, px, svg, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, div, px, svg, uniform_list,
 };
 use mooligan_core::date;
 use mooligan_core::sets::{self, CardSet, Period};
@@ -21,7 +24,7 @@ use crate::catalog::Catalog;
 use crate::decks_view::art_key;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore};
 use crate::ui;
-use crate::user_data::run;
+use crate::user_data::{UserData, run, run_in};
 
 /// Section headings are rows too, so every row has this height.
 const ROW_HEIGHT: f32 = 40.;
@@ -29,6 +32,8 @@ const ROW_HEIGHT: f32 = 40.;
 const ICON: f32 = 20.;
 /// How far a set is shifted right per level below its parent.
 const INDENT: f32 = 28.;
+/// The setting for whether drops are shown.
+const DROPS_SETTING: &str = "sets_drops";
 
 pub enum SetsEvent {
     Open(CardSet),
@@ -48,6 +53,10 @@ enum Row {
 
 pub struct SetsView {
     catalog: Catalog,
+    /// Remembers `drops`, if there is one.
+    user: Option<UserData>,
+    /// Whether Secret Lair drops are shown.
+    drops: bool,
     filter: Entity<InputState>,
     state: State,
     /// The sets that match the filter, laid out.
@@ -63,7 +72,19 @@ pub struct SetsView {
 impl EventEmitter<SetsEvent> for SetsView {}
 
 impl SetsView {
-    pub fn new(catalog: Catalog, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        catalog: Catalog,
+        user: Option<UserData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let drops = user.as_ref().is_none_or(|user| {
+            let [drops] = user.settings([DROPS_SETTING]).unwrap_or_else(|e| {
+                eprintln!("can't read whether to show drops: {e}");
+                Default::default()
+            });
+            drops.is_none_or(|drops| drops != "off")
+        });
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter by set name or code"));
         let symbols = SetSymbols::new(cx);
@@ -78,6 +99,8 @@ impl SetsView {
         ];
         Self {
             catalog,
+            user,
+            drops,
             filter,
             state: State::Loading,
             rows: Vec::new(),
@@ -97,7 +120,7 @@ impl SetsView {
         let catalog = self.catalog.clone();
         self.load = Some(run(
             cx,
-            move || catalog.sets(),
+            move || catalog.sets_and_drops(),
             |this, result, cx| {
                 this.state = match result {
                     Ok(sets) => State::Loaded(sets),
@@ -108,12 +131,41 @@ impl SetsView {
         ));
     }
 
+    fn show_drops(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drops == show {
+            return;
+        }
+        self.drops = show;
+        self.layout(cx);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let Some(user) = self.user.clone() else {
+            return;
+        };
+        let value = if show { "on" } else { "off" };
+        user.queue_settings([(DROPS_SETTING, value.to_string())]);
+        // Not stopped by leaving the tab.
+        run_in(
+            window,
+            cx,
+            move || user.save_settings(),
+            |_, result, window, cx| {
+                if let Err(e) = result {
+                    ui::notify_error(e, window, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
     fn layout(&mut self, cx: &mut Context<Self>) {
         self.today = date::today();
         self.rows.clear();
         if let State::Loaded(sets) = &self.state {
             let query = self.filter.read(cx).value();
-            let matching = sets.iter().filter(|s| s.matches(&query)).cloned().collect();
+            let matching = (sets.iter())
+                .filter(|s| (self.drops || !s.is_drop) && s.matches(&query))
+                .cloned()
+                .collect();
             for section in sets::timeline(matching, self.today) {
                 self.rows.push(Row::Heading {
                     title: match section.period {
@@ -167,8 +219,14 @@ impl SetsView {
             None => "No date yet".to_string(),
         };
         let open = set.clone();
+        // Drops share their code.
+        let id = if set.is_drop {
+            format!("drop-{}", set.name)
+        } else {
+            format!("set-{}", set.code)
+        };
         h_flex()
-            .id(ElementId::Name(format!("set-{}", set.code).into()))
+            .id(ElementId::Name(id.into()))
             .w_full()
             .h(px(ROW_HEIGHT))
             .pl(px(20. + INDENT * depth as f32))
@@ -181,6 +239,7 @@ impl SetsView {
             .hover(|s| s.bg(theme.secondary_hover))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(SetsEvent::Open(open.clone()))))
+            .test_support()
             .child(symbol)
             .child(
                 h_flex()
@@ -219,10 +278,23 @@ impl SetsView {
 impl Render for SetsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let total = match &self.state {
-            State::Loaded(sets) => ui::count(sets.len() as u64),
-            _ => String::new(),
+        let (total, drops) = match &self.state {
+            State::Loaded(sets) => {
+                let drops = sets.iter().filter(|s| s.is_drop).count();
+                let hidden = if self.drops { 0 } else { drops };
+                (ui::count((sets.len() - hidden) as u64), drops)
+            }
+            _ => (String::new(), 0),
         };
+        // Nothing to switch without any.
+        let switch = (drops > 0).then(|| {
+            Switch::new("sets-drops")
+                .label("Secret Lair drops")
+                .checked(self.drops)
+                .on_click(cx.listener(|this, show: &bool, window, cx| {
+                    this.show_drops(*show, window, cx);
+                }))
+        });
         let header = h_flex()
             .px_5()
             .pt_4()
@@ -244,6 +316,7 @@ impl Render for SetsView {
                     .child(total),
             )
             .child(div().flex_1())
+            .children(switch)
             .child(
                 div()
                     .w(px(280.))
@@ -256,7 +329,16 @@ impl Render for SetsView {
                 "The catalog has no set list yet. Download it with `mooligan sets`.",
                 cx,
             ),
-            State::Loaded(_) if self.rows.is_empty() => message("No sets match this filter.", cx),
+            State::Loaded(sets) if self.rows.is_empty() => {
+                let query = self.filter.read(cx).value();
+                let hidden = !self.drops && sets.iter().any(|s| s.is_drop && s.matches(&query));
+                let text = if hidden {
+                    "Only Secret Lair drops match this filter, and they're switched off."
+                } else {
+                    "No sets match this filter."
+                };
+                message(text, cx)
+            }
             State::Loaded(_) => div()
                 .flex_1()
                 .min_h_0()
@@ -397,7 +479,7 @@ pub fn message(text: impl Into<SharedString>, cx: &App) -> AnyElement {
         .p_5()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+        .child(Label::new(text))
         .into_any_element()
 }
 

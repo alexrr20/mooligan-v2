@@ -212,8 +212,20 @@ impl CollectionView {
         }
     }
 
+    /// The cards on the page shown, in order.
+    pub fn card_ids(&self) -> Vec<String> {
+        match &self.state {
+            State::Loaded(page) => (page.data.page.entries.iter())
+                .map(|e| e.card_id.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected = id;
+        // An opened card covers the row the pointer is on.
+        self.hovered = None;
         cx.notify();
     }
 
@@ -1076,17 +1088,15 @@ impl Render for CollectionView {
         let (empty_title, empty_text): (SharedString, &str) = match (&self.source, group) {
             (Source::Own, None) => (
                 "Your collection is empty".into(),
-                "Import a card list, or add cards from any card's detail panel.",
+                "Import a card list, or open any card to add it.",
             ),
             (Source::Own, Some(group)) => (
                 format!("“{}” is empty", group.name).into(),
                 match group.kind {
                     Kind::Owned => {
-                        "Import a list, or add cards with the folder buttons in All cards or from any card's detail panel."
+                        "Import a list, or add cards with the folder buttons in All cards or by opening them."
                     }
-                    Kind::Wanted => {
-                        "Import a list, or add the cards you're after from any card's detail panel."
-                    }
+                    Kind::Wanted => "Import a list, or add the cards you're after by opening them.",
                 },
             ),
             (Source::Friend { .. }, Some(group)) => (

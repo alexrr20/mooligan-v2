@@ -249,6 +249,15 @@ impl HomeView {
         cx.notify();
     }
 
+    /// The cards listed, in order: those whose price changed.
+    pub fn card_ids(&self) -> Vec<String> {
+        (self.mine.as_ref())
+            .and_then(|mine| mine.as_ref().ok()?.changes.as_ref())
+            .map_or_else(Vec::new, |changes| {
+                changes.cards.iter().map(|c| c.card.id.clone()).collect()
+            })
+    }
+
     /// The width the page gets, which decides its layout.
     pub fn set_width(&mut self, width: Pixels) {
         self.width = width;

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <radialGradient id="light">
+    <stop stop-opacity="1"/>
+    <stop offset=".23" stop-opacity=".96"/>
+    <stop offset=".43" stop-opacity=".72"/>
+    <stop offset=".66" stop-opacity=".29"/>
+    <stop offset=".84" stop-opacity=".075"/>
+    <stop offset="1" stop-opacity="0"/>
+  </radialGradient>
+  <rect width="256" height="256" fill="url(#light)"/>
+</svg>

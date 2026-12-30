@@ -75,7 +75,7 @@ fn normal_card() {
              oracle_text = 'Lightning Bolt deals 3 damage to any target.',
              colors = ?1, color_identity = ?1, keywords = '[]', rarity = 'common',
              artist = 'Christopher Moeller', usd = 1.5, usd_foil = 12.25, eur = NULL, eur_foil = 9.5,
-             tix = 0.02
+             tix = 0.02, finishes = '[\"nonfoil\",\"foil\"]'
          WHERE id = 'bolt'",
         [R],
     )
@@ -106,6 +106,7 @@ fn normal_card() {
         released_at: "2009-07-17".into(),
         artist: Some("Christopher Moeller".into()),
         digital: false,
+        finishes: vec![Finish::Nonfoil, Finish::Foil],
         prices: Prices {
             usd: Some(1.5),
             usd_foil: Some(12.25),
@@ -114,6 +115,7 @@ fn normal_card() {
             tix: Some(0.02),
         },
         legalities: format::ALL.iter().map(|&f| (f, Status::NotLegal)).collect(),
+        game_changer: false,
         images: ImageUris {
             small: Some("img/bolt/small".into()),
             normal: Some("img/bolt/normal".into()),
@@ -406,6 +408,7 @@ fn printings_order() {
             released_at: "2009-07-17".into(),
             prices: Prices::default(),
             image_normal: Some("img/m10/normal".into()),
+            game_changer: false,
         }
     );
     assert!(

@@ -183,6 +183,16 @@ impl ProfileView {
         cx.notify();
     }
 
+    /// The cards of the collection listed, in order.
+    pub fn card_ids(&self) -> Vec<String> {
+        match &self.page {
+            Some(Ok(page)) => (page.cards.iter())
+                .filter_map(|e| Some(e.card.as_ref()?.id.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The width the page gets, which decides its layout.
     pub fn set_width(&mut self, width: Pixels) {
         self.width = width;

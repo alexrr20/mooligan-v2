@@ -343,6 +343,18 @@ impl DeckEditor {
         arrange(&page.list.cards, self.view.group, self.view.sort, market)
     }
 
+    /// The deck's cards in the order they're shown in.
+    pub(super) fn arranged<'a>(
+        &self,
+        page: &'a DeckPage,
+        cx: &App,
+    ) -> impl Iterator<Item = &'a DeckCard> + use<'a> {
+        (self.sections(page, cx).into_iter())
+            .flat_map(|section| section.groups)
+            .flat_map(|group| group.cards)
+            .map(|ix| &page.list.cards[ix])
+    }
+
     fn render_grid(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
         let (columns, tile) = tiles(self.cards_width());
         let mut lines = Vec::new();
@@ -575,7 +587,12 @@ impl DeckEditor {
                         false => s.into_any_element(),
                     }),
             )
-            .children(finish_dot(card))
+            .child(
+                h_flex()
+                    .gap(px(2.))
+                    .children(finish_dot(card))
+                    .children(game_changer_dot(card)),
+            )
             .into_any_element()
     }
 
@@ -743,6 +760,7 @@ impl DeckEditor {
                     .child(card_name(card)),
             )
             .children(card_grid::finish_chip(card.finish))
+            .children(is_game_changer(card).then(|| card_grid::game_changer_chip(&row_id(card))))
             .child(div().flex_1())
             .children(problems)
     }
@@ -980,6 +998,25 @@ fn finish_dot(card: &DeckCard) -> Option<AnyElement> {
         .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
         .test_support();
     Some(dot.into_any_element())
+}
+
+fn is_game_changer(card: &DeckCard) -> bool {
+    card.card.as_ref().is_some_and(|c| c.game_changer)
+}
+
+/// [`card_grid::game_changer_chip`] where there's no room for words.
+fn game_changer_dot(card: &DeckCard) -> Option<AnyElement> {
+    let (color, _) = card_grid::game_changer_colors();
+    let dot = div()
+        .id(ElementId::Name(
+            format!("game-changer-dot-{}", row_id(card)).into(),
+        ))
+        .size(px(6.))
+        .rounded_full()
+        .bg(color)
+        .tooltip(|window, cx| Tooltip::new(card_grid::GAME_CHANGER).build(window, cx))
+        .test_support();
+    is_game_changer(card).then(|| dot.into_any_element())
 }
 
 fn board_title(board: Board, copies: u32, cx: &App) -> Div {

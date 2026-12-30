@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::base::{ElementExt as _, Spring, spring};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::dialog::{AlertDialog, Dialog, DialogEntrance};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, label::Label, v_flex};
@@ -22,6 +23,27 @@ use mooligan_core::groups::{GroupSummary, Kind};
 use mooligan_core::model::{Currency, format};
 
 use crate::preferences::Preferences;
+
+/// How every dialog in the app sits and moves: centered in the window, fading in
+/// while it settles the last few pixels on the theme's ease-out, and leaving the
+/// same way. gpui-kit's default drops it from the window's top edge to a tenth of
+/// the way down, which is a long trip for something opened this often.
+/// Reduced motion shows and hides it at once.
+pub trait DialogPresentation {
+    fn presented(self) -> Self;
+}
+
+impl DialogPresentation for Dialog {
+    fn presented(self) -> Self {
+        self.centered().entrance(DialogEntrance::FadeSlide)
+    }
+}
+
+impl DialogPresentation for AlertDialog {
+    fn presented(self) -> Self {
+        self.centered().entrance(DialogEntrance::FadeSlide)
+    }
+}
 
 /// Width over height of an SVG's `viewBox`.
 pub fn svg_aspect(svg: &str) -> Option<f32> {
@@ -260,6 +282,18 @@ pub fn segmented(
     on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> AnyElement {
+    segmented_padded(id, labels, selected, px(12.), on_select, cx)
+}
+
+/// [`segmented`] with `padding` on either side of each label.
+pub fn segmented_padded(
+    id: &'static str,
+    labels: &[&'static str],
+    selected: usize,
+    padding: Pixels,
+    on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> AnyElement {
     let segments: Vec<Segment> = labels
         .iter()
         .map(|label| Segment { label, icon: None })
@@ -274,7 +308,7 @@ pub fn segmented(
         &segments,
         Some(selected),
         Some(selected as f32),
-        px(12.),
+        padding,
         Some(cx.theme().muted),
         colors,
         on_select,

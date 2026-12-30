@@ -26,7 +26,7 @@ use mooligan_core::decklist::{self, Exported, ImportReport, ParsedEntry};
 use mooligan_core::groups::{ImportFrom, Kind};
 
 use crate::preferences::Preferences;
-use crate::ui;
+use crate::ui::{self, DialogPresentation as _};
 use crate::user_data::{Revision, UserData, run_in, write_in};
 
 /// Lines of one kind that a report shows; a file can have thousands.
@@ -165,6 +165,7 @@ impl ImportForm {
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let this = this.clone();
                 alert
+                    .presented()
                     .title("Replace your whole collection?")
                     .description(
                         "Every card that isn't in the list will be removed from your collection.",
@@ -866,7 +867,11 @@ pub fn open_import(
         if focus.replace(false) {
             text.update(cx, |t, cx| t.focus(window, cx));
         }
-        dialog.title(title.clone()).w(px(680.)).child(shown.clone())
+        dialog
+            .presented()
+            .title(title.clone())
+            .w(px(680.))
+            .child(shown.clone())
     });
     form
 }
@@ -1002,6 +1007,7 @@ pub fn open_name_dialog(
             input.update(cx, |i, cx| i.focus(window, cx));
         }
         dialog
+            .presented()
             .title(title.clone())
             .w(px(420.))
             // Enter submits the form, which closes the dialog. If the dialog
@@ -1120,6 +1126,7 @@ pub fn open_new_group(
             input.update(cx, |i, cx| i.focus(window, cx));
         }
         dialog
+            .presented()
             .title("New group")
             .w(px(420.))
             // As in [`open_name_dialog`].
@@ -1185,6 +1192,7 @@ fn ask(
     window.open_alert_dialog(cx, move |alert, _, _| {
         let on_ok = on_ok.clone();
         alert
+            .presented()
             .title(title.clone())
             .description(description.clone())
             .confirm()
