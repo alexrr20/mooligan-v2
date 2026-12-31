@@ -15,7 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    Action, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
     Subscription, TitlebarOptions, WeakFocusHandle, Window, WindowOptions, div, point, px,
 };
@@ -1374,17 +1374,25 @@ gpui_kit::actions!(
     ]
 );
 
+/// A shortcut with Cmd on macOS and Ctrl elsewhere, where Cmd would be the
+/// Windows key. `KeyBinding::new` can't tell them apart: it panics on
+/// `secondary-`.
+pub fn shortcut(key: &str, action: impl Action, cx: &App) -> KeyBinding {
+    let keys = format!("secondary-{key}");
+    KeyBinding::load(&keys, Box::new(action), None, false, None, cx).expect("a valid shortcut")
+}
+
 /// The shortcuts for switching tabs, for the settings, and for the open card.
 pub fn bind_keys(cx: &mut App) {
     card_detail::bind_keys(cx);
     cx.bind_keys([
-        KeyBinding::new("cmd-1", ShowHome, None),
-        KeyBinding::new("cmd-2", ShowSearch, None),
-        KeyBinding::new("cmd-3", ShowDecks, None),
-        KeyBinding::new("cmd-4", ShowCollection, None),
-        KeyBinding::new("cmd-5", ShowFriends, None),
-        KeyBinding::new("cmd-6", ShowSets, None),
-        KeyBinding::new("cmd-,", ShowSettings, None),
+        shortcut("1", ShowHome, cx),
+        shortcut("2", ShowSearch, cx),
+        shortcut("3", ShowDecks, cx),
+        shortcut("4", ShowCollection, cx),
+        shortcut("5", ShowFriends, cx),
+        shortcut("6", ShowSets, cx),
+        shortcut(",", ShowSettings, cx),
     ]);
 }
 

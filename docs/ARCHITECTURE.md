@@ -107,7 +107,7 @@ A card opens in the middle of the window, over the dimmed page (`crates/desktop/
 
 ### Settings page
 
-Opened with the gear in the title bar or cmd-, (`crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. Everything takes effect at once.
+Opened with the gear in the title bar or cmd-, (ctrl-, outside macOS; `crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. Everything takes effect at once.
 
 - What's picked is a GPUI global, `Preferences` (`crates/desktop/src/preferences.rs`), which views read when they render and observe if they have to load something again. It's kept as [settings](#user-data-synced), so it's per device.
 - The **accent** is one of six colors, or none, laid over the theme's own colors. The selected tab, buttons, checkboxes and charts have it. Lines and outlines get a darker shade where the color is too close to the background to be seen (3:1).

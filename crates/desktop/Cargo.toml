@@ -18,6 +18,8 @@ clap = { workspace = true, features = ["env"] }
 futures.workspace = true
 serde_json.workspace = true
 
+[build-dependencies]
+embed-resource.workspace = true
 
 [dev-dependencies]
 # An in-memory sync server.

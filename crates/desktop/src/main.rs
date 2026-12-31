@@ -1,5 +1,9 @@
 //! Scroll Rack desktop app (GPUI).
 
+// Without this, Windows opens a terminal behind the app. Debug builds keep it,
+// to show what they print.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod account_dialog;
 mod app;
 mod art_picker;
@@ -45,8 +49,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use gpui_kit::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, actions,
-    px, size,
+    App, AppContext as _, Bounds, Menu, MenuItem, WindowBounds, WindowOptions, actions, px, size,
 };
 use scrollrack_core::buildable::{Archidekt, Store};
 use scrollrack_core::combos::CommanderSpellbook;
@@ -176,7 +179,7 @@ fn main() {
             card_data::init(Arc::new(Online), args.db, known, cx);
 
             app::bind_keys(cx);
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys([app::shortcut("q", Quit, cx)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu {
                 name: "Scroll Rack".into(),

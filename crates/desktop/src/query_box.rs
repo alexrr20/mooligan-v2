@@ -541,9 +541,9 @@ mod tests {
         assert_eq!(ui.query(), "bolt c:r x");
         ui.press("backspace");
         ui.press("backspace");
-        ui.press("cmd-z");
-        ui.press("cmd-z");
-        ui.press("cmd-z");
+        ui.press("secondary-z");
+        ui.press("secondary-z");
+        ui.press("secondary-z");
         assert_eq!(ui.query(), "bolt t:creature c:r");
         assert_eq!(ui.tags(), ["t:creature", "c:r"]);
     }
