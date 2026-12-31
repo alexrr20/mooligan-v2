@@ -110,6 +110,10 @@ SCROLLRACK_SERVER=https://api.yourdomain cargo build --release -p scrollrack-des
 
 Without it, the desktop app shows no account button, and the CLI asks for `--server`.
 
+On a Mac, `tools/bundle-macos.sh` builds `target/bundle/Scroll Rack.app`, with `https://api.scrollrack.dev` unless `SCROLLRACK_SERVER` says otherwise. It's only signed for the Mac it was built on: giving it to others takes a Developer ID signature and notarization, still to do.
+
+Release builds keep their data in the system's place for it (`~/Library/Application Support/Scroll Rack` on macOS), debug builds in `data/` (`crates/core/src/dirs.rs`).
+
 ## Running it
 
 ### Deploys
