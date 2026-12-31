@@ -13,13 +13,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rusqlite::Connection;
 use scrollrack_core::buildable::Store;
 use scrollrack_core::sync::TokenStore;
-use scrollrack_core::{catalog, combos, db, drops, prices, refresh, search};
+use scrollrack_core::{catalog, combos, db, dirs, drops, prices, refresh, search};
 
 /// Scroll Rack dev CLI.
 #[derive(Parser)]
 struct Cli {
     /// Card catalog database path.
-    #[arg(long, global = true, default_value = "data/scrollrack.sqlite")]
+    #[arg(long, global = true, default_value_os_t = dirs::default_catalog())]
     db: PathBuf,
     /// User database (decks, collection). Defaults to `user.sqlite` in the
     /// directory of --db.

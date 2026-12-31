@@ -64,7 +64,7 @@ use crate::user_data::UserData;
 #[command(version)]
 struct Args {
     /// Card catalog (SQLite). The app offers to download it if it's missing.
-    #[arg(long, env = "SCROLLRACK_DB", default_value = "data/scrollrack.sqlite")]
+    #[arg(long, env = "SCROLLRACK_DB", default_value_os_t = scrollrack_core::dirs::default_catalog())]
     db: PathBuf,
     /// Your decks and collection (SQLite; created if missing). Defaults to
     /// `user.sqlite` next to the catalog.
