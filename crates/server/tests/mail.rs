@@ -1,4 +1,4 @@
-//! The Cloudflare email client against a fake of its API.
+//! The email providers' clients against a fake of their APIs.
 
 use std::sync::{Arc, Mutex};
 
@@ -11,26 +11,47 @@ use serde_json::{Value, json};
 struct Seen {
     path: String,
     authorization: String,
+    user_agent: bool,
     body: Value,
 }
 
-/// What `send_code` makes of an answer, and what it sent.
+/// What Cloudflare's client makes of an answer, and what it sent.
 async fn send(status: u16, answer: String) -> (Result<(), MailError>, Seen) {
+    send_with(status, answer, |api| {
+        let api = format!("{api}/client/v4");
+        Mailer::cloudflare(&api, "acc1", "tok".into(), "codes@example.com".into())
+    })
+    .await
+}
+
+/// The same for Resend's.
+async fn send_resend(status: u16, answer: String) -> (Result<(), MailError>, Seen) {
+    send_with(status, answer, |api| {
+        Mailer::resend(api, "key".into(), "codes@example.com".into())
+    })
+    .await
+}
+
+async fn send_with(
+    status: u16,
+    answer: String,
+    mailer: impl FnOnce(&str) -> Mailer,
+) -> (Result<(), MailError>, Seen) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let see = seen.clone();
     let app = Router::new().fallback(async move |uri: Uri, headers: HeaderMap, body: String| {
         *see.lock().unwrap() = Seen {
             path: uri.path().into(),
             authorization: headers["authorization"].to_str().unwrap().into(),
+            user_agent: headers.contains_key("user-agent"),
             body: serde_json::from_str(&body).unwrap(),
         };
         (StatusCode::from_u16(status).unwrap(), answer)
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}/client/v4", listener.local_addr().unwrap());
+    let api = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async { axum::serve(listener, app).await });
-    let mailer = Mailer::cloudflare(&api, "acc1", "tok".into(), "codes@example.com".into());
-    let result = mailer.send_code("ann@example.org", "012345").await;
+    let result = mailer(&api).send_code("ann@example.org", "012345").await;
     let seen = std::mem::take(&mut *seen.lock().unwrap());
     (result, seen)
 }
@@ -82,6 +103,47 @@ async fn failures_are_told_apart() {
     ));
 
     let nobody = Mailer::cloudflare("http://127.0.0.1:1", "a", "t".into(), "f@x.test".into());
+    let result = nobody.send_code("ann@example.org", "012345").await;
+    assert!(matches!(result, Err(MailError::Unreachable(_))));
+}
+
+#[tokio::test]
+async fn resend_sends_a_code() {
+    let (result, seen) = send_resend(200, json!({ "id": "49a3999c" }).to_string()).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(seen.path, "/emails");
+    assert_eq!(seen.authorization, "Bearer key");
+    // Resend answers 403 without one.
+    assert!(seen.user_agent);
+    assert_eq!(seen.body["to"], "ann@example.org");
+    assert_eq!(seen.body["from"], "codes@example.com");
+    for part in ["subject", "text", "html"] {
+        assert!(seen.body[part].as_str().unwrap().contains("012345"));
+    }
+}
+
+#[tokio::test]
+async fn resend_refusals_say_why() {
+    let refusal = json!({
+        "statusCode": 429, "name": "daily_quota_exceeded", "message": "You have reached it.",
+    });
+    let (result, _) = send_resend(429, refusal.to_string()).await;
+    let errors = "daily_quota_exceeded You have reached it.".into();
+    assert_eq!(
+        result,
+        Err(MailError::Refused {
+            status: 429,
+            errors
+        })
+    );
+    // Something else than Resend answered.
+    for status in [502, 200] {
+        let (result, _) = send_resend(status, "<html></html>".into()).await;
+        let errors = String::new();
+        assert_eq!(result, Err(MailError::Refused { status, errors }));
+    }
+
+    let nobody = Mailer::resend("http://127.0.0.1:1", "k".into(), "f@x.test".into());
     let result = nobody.send_code("ann@example.org", "012345").await;
     assert!(matches!(result, Err(MailError::Unreachable(_))));
 }
