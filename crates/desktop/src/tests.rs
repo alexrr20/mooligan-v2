@@ -12,9 +12,9 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, Pixels,
-    PlatformInput, ScrollDelta, ScrollEvent, SharedString, TestAppContext, TouchPhase,
-    VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, OperatingSystem,
+    Pixels, PlatformInfo, PlatformInput, PlatformTarget, ScrollDelta, ScrollEvent, SharedString,
+    TestAppContext, TouchPhase, VisualTestContext, Window, point, px, size,
 };
 use rusqlite::Connection;
 use scrollrack_core::bracket::Bracket;
@@ -1568,7 +1568,7 @@ fn signing_in_replaces_the_window_until_dismissed(cx: &mut TestAppContext) {
     ui.press("enter");
     assert_eq!(ui.fake.take(), [""; 0]);
     ui.press("escape");
-    ui.press("cmd-2");
+    ui.press("secondary-2");
     assert_eq!(ui.tab(), Tab::Search);
 }
 
@@ -1603,7 +1603,7 @@ fn signing_in(cx: &mut TestAppContext) {
     assert_eq!(ui.fake.take(), ["code me@example.com"]);
     ui.sees("Another code is on its way.");
 
-    ui.press("cmd-a");
+    ui.press("secondary-a");
     ui.input("123 456");
     ui.click("account-verify");
     // The first sync only asks, the second sends; then it's over.
@@ -1881,7 +1881,7 @@ fn a_deck_is_renamed_where_its_name_is(cx: &mut TestAppContext) {
     // And so does leaving the deck, without a click.
     ui.click("deck-title");
     ui.input("Goblins");
-    ui.press("cmd-3");
+    ui.press("secondary-3");
     assert_eq!(ui.decks(), ["Goblins"]);
     ui.wait(4.);
     other.sync();
@@ -1923,8 +1923,8 @@ fn a_deck_is_renamed_on_its_tile(cx: &mut TestAppContext) {
     ui.leave_and_come_back();
     assert!(ui.has("deck-rename"));
     assert_eq!(ui.decks(), ["Sligh"]);
-    ui.press("cmd-1");
-    ui.press("cmd-3");
+    ui.press("secondary-1");
+    ui.press("secondary-3");
     assert!(!ui.has("deck-rename"));
     assert_eq!(ui.decks(), ["Goblins"]);
 }
@@ -2627,7 +2627,7 @@ fn a_primer_thats_too_long_is_kept_as_a_draft(cx: &mut TestAppContext) {
     ui.edit(|_| ());
     ui.frame();
     ui.click("primer-edit");
-    ui.press("cmd-a");
+    ui.press("secondary-a");
     ui.input("Short");
     ui.click("deck-back");
     assert_eq!((saved(&ui).as_str(), draft(&ui)), ("Short", None));
@@ -2855,7 +2855,7 @@ fn a_deck_counts_its_types(cx: &mut TestAppContext) {
 fn an_open_deck_deleted_elsewhere(cx: &mut TestAppContext) {
     let (mut ui, other, deck) = with_deck(cx);
     ui.in_editor(DeckEditor::rename);
-    ui.press("cmd-a");
+    ui.press("secondary-a");
     ui.input("Better");
     other.edit(|c| decks::delete_deck(c, &deck).unwrap());
     ui.wait(62.);
@@ -2910,12 +2910,12 @@ fn scrolling_survives_a_remote_change(cx: &mut TestAppContext) {
 fn shortcuts_switch_tabs(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     let tabs = [
-        ("cmd-1", Tab::Home),
-        ("cmd-2", Tab::Search),
-        ("cmd-3", Tab::Decks),
-        ("cmd-4", Tab::Collection),
-        ("cmd-5", Tab::Friends),
-        ("cmd-6", Tab::Sets),
+        ("secondary-1", Tab::Home),
+        ("secondary-2", Tab::Search),
+        ("secondary-3", Tab::Decks),
+        ("secondary-4", Tab::Collection),
+        ("secondary-5", Tab::Friends),
+        ("secondary-6", Tab::Sets),
     ];
     let app = ui.app.clone();
     let mut failed = Vec::new();
@@ -2931,13 +2931,30 @@ fn shortcuts_switch_tabs(cx: &mut TestAppContext) {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+/// Outside macOS the shortcuts use Ctrl: the Windows key belongs to the system.
+#[gpui_kit::test]
+fn shortcuts_use_ctrl_on_windows(cx: &mut TestAppContext) {
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Windows,
+        target: PlatformTarget::Native,
+    });
+    let mut ui = open(cx, Setup::default());
+    let app = ui.app.clone();
+    ui.press("ctrl-2");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Search);
+    ui.press("cmd-4");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Search);
+    ui.press("ctrl-,");
+    assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Settings);
+}
+
 /// Right after launch nothing has been clicked yet.
 #[gpui_kit::test]
 fn shortcuts_work_at_launch(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     let app = ui.app.clone();
     assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Decks);
-    ui.press("cmd-4");
+    ui.press("secondary-4");
     assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Collection);
 }
 
@@ -2951,7 +2968,7 @@ fn shortcuts_survive_losing_the_focus(cx: &mut TestAppContext) {
     ui.in_editor(|e, window, cx| e.search_box().update(cx, |i, cx| i.focus(window, cx)));
     ui.click("deck-back");
     assert!(ui.cx.update(|cx| app.read(cx).editor()).is_none());
-    ui.press("cmd-4");
+    ui.press("secondary-4");
     assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Collection);
 }
 
@@ -2961,10 +2978,10 @@ fn shortcuts_wait_for_dialogs(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
     let app = ui.app.clone();
     ui.open_account();
-    ui.press("cmd-4");
+    ui.press("secondary-4");
     assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Decks);
     ui.press("escape");
-    ui.press("cmd-4");
+    ui.press("secondary-4");
     assert_eq!(ui.cx.update(|cx| app.read(cx).tab()), Tab::Collection);
 }
 
@@ -4718,7 +4735,7 @@ fn scrolling_over_the_image_goes_to_the_next_card(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_open_card_closes(cx: &mut TestAppContext) {
     let mut ui = open(cx, Setup::default());
-    ui.press("cmd-2");
+    ui.press("secondary-2");
     let search = ui.has_focus();
     assert!(search.is_some());
     let closing: [fn(&mut Ui); 3] = [
@@ -4739,7 +4756,7 @@ fn an_open_card_closes(cx: &mut TestAppContext) {
 
     // It's the page's, so it goes with it.
     ui.open_card(&card_id(0));
-    ui.press("cmd-1");
+    ui.press("secondary-1");
     assert_eq!((ui.tab(), ui.card()), (Tab::Home, None));
 
     // A dialog over it closes on its own.
@@ -5462,7 +5479,7 @@ fn settings_open_with_the_gear_and_a_key(cx: &mut TestAppContext) {
     }
     ui.click_id(("tabs", 1usize));
     assert_eq!(ui.tab(), Tab::Search);
-    ui.press("cmd-,");
+    ui.press("secondary-,");
     assert_eq!(ui.tab(), Tab::Settings);
     // Nothing was picked, so nothing is saved.
     assert_eq!(ui.saved("accent"), None);

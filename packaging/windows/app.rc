@@ -1,0 +1,2 @@
+// GPUI gives the window the icon with id 1. GPUI embeds the manifest itself.
+1 ICON "icon.ico"

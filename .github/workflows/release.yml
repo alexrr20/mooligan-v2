@@ -1,0 +1,73 @@
+# Builds the desktop app for Windows and Linux. A `v*` tag also puts the builds
+# in a draft release. See docs/DEPLOYING.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The account server that's built into the apps.
+  SCROLLRACK_SERVER: https://api.scrollrack.dev
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # No separate Visual C++ runtime to install.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo build --release --locked -p scrollrack-desktop
+      - shell: pwsh
+        run: |
+          Copy-Item target/release/scrollrack-desktop.exe "Scroll Rack.exe"
+          Compress-Archive "Scroll Rack.exe" scrollrack-windows-x64.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows
+          path: scrollrack-windows-x64.zip
+          if-no-files-found: error
+
+  linux:
+    # Decides the oldest glibc the app runs on.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake pkg-config \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+      - run: cargo build --release --locked -p scrollrack-desktop
+      # A tarball, because uploaded artifacts lose the executable bit.
+      - run: tar -czf scrollrack-linux-x64.tar.gz -C target/release scrollrack-desktop
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux
+          path: scrollrack-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check that the tag matches the app's version
+        run: |
+          version=$(cargo pkgid -p scrollrack-desktop | sed 's/.*[#@]//')
+          test "$GITHUB_REF_NAME" = "v$version" ||
+            { echo "::error::tag $GITHUB_REF_NAME, but the app is $version"; exit 1; }
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" scrollrack-* --draft --generate-notes
