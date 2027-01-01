@@ -42,7 +42,7 @@ esac
 
 # Where .NET puts its tools isn't always in the PATH.
 vpk="${VPK:-$(command -v vpk || echo "$HOME/.dotnet/tools/vpk")}"
-case "$("$vpk" --help 2>/dev/null || true)" in
+case "$("$vpk" --help || true)" in
     *"$velopack"*) ;;
     *)
         echo "this needs vpk $velopack: run $0 --vpk" >&2

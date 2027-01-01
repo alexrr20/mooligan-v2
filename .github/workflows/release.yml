@@ -97,6 +97,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # It's not where `vpk` looks for it.
+      - run: echo "DOTNET_ROOT=$HOME/.dotnet" >> "$GITHUB_ENV"
       - run: tools/package.sh --vpk
       - run: tools/package.sh --release
         env:
