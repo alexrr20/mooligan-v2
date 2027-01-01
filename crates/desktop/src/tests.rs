@@ -53,6 +53,7 @@ use crate::friends_view::FriendsView;
 use crate::image_cache;
 use crate::preferences::{self, Accent, Appearance, Preferences};
 use crate::sync::{Config, Server};
+use crate::updates;
 use crate::user_data::{self, UserData};
 
 const URL: &str = "https://test.invalid";
@@ -75,6 +76,8 @@ struct State {
     offline: bool,
     /// Answer syncs with this.
     refuse: Option<ErrorCode>,
+    /// Likewise when asked for a code to sign in with.
+    refuse_codes: Option<ErrorCode>,
     /// Answer this many syncs, then refuse the rest with the code.
     refuse_after: Option<(u32, ErrorCode)>,
     /// Runs once, during the next sync: another program doing something.
@@ -474,7 +477,11 @@ impl Transport for Connected {
 
 impl Server for Connected {
     fn request_code(&self, email: &str) -> Result<(), ApiError> {
-        self.fake.request(format!("code {email}"))
+        self.fake.request(format!("code {email}"))?;
+        match self.fake.state.lock().unwrap().refuse_codes {
+            Some(code) => Err(refused(code)),
+            None => Ok(()),
+        }
     }
 
     fn verify_code(&self, email: &str, code: &str) -> Result<VerifyResponse, ApiError> {
@@ -877,6 +884,10 @@ struct Setup {
     /// Start without a catalog that can be opened: makes what's there instead.
     /// The user's database is one of its own then, not [`Ui::user`].
     no_catalog: Option<fn(&Path)>,
+    /// Update the app from here.
+    updates: Option<Arc<Releases>>,
+    /// The user's database can't be opened.
+    broken_user: bool,
 }
 
 fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
@@ -952,6 +963,7 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
             let (catalog, path) = (catalog.clone(), path.clone());
             Box::new(move || Ok((UserData::open(&path, &catalog)?, config)))
         }
+        _ if setup.broken_user => Box::new(|| Err("it's broken".into())),
         _ => {
             let user = user.clone();
             Box::new(move || Ok((user, config)))
@@ -974,6 +986,9 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
         cx.set_reduce_motion(true);
         if let (Some((path, _)), Some(source)) = (files, setup.cards) {
             crate::card_data::init(source, path, catalog.as_ref().ok().cloned(), cx);
+        }
+        if let Some(source) = setup.updates {
+            updates::init(source, cx);
         }
     });
     let opening = cx.update(|cx| {
@@ -1538,7 +1553,7 @@ fn outdated_stops_until_asked(cx: &mut TestAppContext) {
     ui.wait(2000.);
     assert_eq!(ui.fake.take(), [""; 0]);
     ui.open_account();
-    ui.sees("too old to sync; please update");
+    ui.sees("too old to sync. Please update it.");
     ui.fake.take();
     ui.click("account-sync");
     assert_eq!(ui.fake.take(), ["sync"]);
@@ -5532,6 +5547,7 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
                     ("start_tab", "sets"),
                     ("home_news", "off"),
                     ("card_updates", "off"),
+                    ("app_updates", "off"),
                     // From another version: as if it wasn't there.
                     ("default_format", "nonsense"),
                 ] {
@@ -5552,6 +5568,7 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
         news: false,
         format: None,
         card_updates: false,
+        app_updates: false,
     };
     assert_eq!(ui.preferences(), expected);
     assert!(ui.cx.update(|cx| cx.theme().mode.is_dark()));
@@ -7359,9 +7376,39 @@ fn an_outdated_catalog_is_updated_from_the_start_screen(cx: &mut TestAppContext)
     let (mut ui, source) = without_catalog(cx, |path| {
         testkit::add_test_cards(&db::create_outdated(path).unwrap());
     });
-    ui.sees("The card data needs an update");
-    ui.click("download-cards");
+    // By itself, right at the start.
+    ui.wait(1.);
     assert_eq!(source.take(), ["cards"]);
+    assert_eq!(ui.tab(), Tab::Decks);
+}
+
+#[gpui_kit::test]
+fn an_outdated_catalog_can_be_updated_later(cx: &mut TestAppContext) {
+    let source = Arc::new(NewCards::default());
+    source.offline.store(true, Ordering::SeqCst);
+    let releases = Arc::new(Releases::default());
+    let setup = Setup {
+        cards: Some(source.clone()),
+        no_catalog: Some(|path| {
+            testkit::add_test_cards(&db::create_outdated(path).unwrap());
+        }),
+        updates: Some(releases.clone()),
+        ..Setup::default()
+    };
+    let mut ui = open(cx, setup);
+    ui.sees("The card data needs an update");
+    ui.sees("Couldn't download the card data: I/O error: no network");
+    assert_eq!(source.take(), ["cards"]);
+    // A newer version of the app may be what it takes. Not without being asked.
+    ui.wait(2. * 86400.);
+    assert_eq!(source.take(), [""; 0]);
+    assert_eq!(releases.take(), [""; 0]);
+    ui.click("check-for-updates");
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.sees("You have the latest version.");
+
+    source.offline.store(false, Ordering::SeqCst);
+    ui.click("download-cards");
     assert_eq!(ui.tab(), Tab::Decks);
 }
 
@@ -7372,4 +7419,334 @@ fn a_broken_catalog_is_left_alone(cx: &mut TestAppContext) {
     });
     ui.sees("Couldn't open the card catalog");
     assert!(!ui.has("download-cards"));
+}
+
+// ---------------------------------------------------------------------------
+// Updates of the app
+
+/// The releases on GitHub, and Velopack.
+#[derive(Default)]
+struct Releases {
+    /// The latest version, if it's newer than this one.
+    latest: Mutex<Option<&'static str>>,
+    waiting: Mutex<Option<String>>,
+    offline: AtomicBool,
+    /// Another copy of the app is open.
+    open_twice: AtomicBool,
+    /// What was done, in order.
+    log: Mutex<Vec<&'static str>>,
+}
+
+impl Releases {
+    fn publish(&self, version: &'static str) {
+        *self.latest.lock().unwrap() = Some(version);
+    }
+
+    /// What was done since the last call.
+    fn take(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.log.lock().unwrap())
+    }
+}
+
+impl updates::Source for Releases {
+    fn waiting(&self) -> Option<String> {
+        self.waiting.lock().unwrap().clone()
+    }
+
+    fn fetch(&self, stage: &mut dyn FnMut(updates::Stage)) -> Result<Option<String>, String> {
+        self.log.lock().unwrap().push("fetch");
+        let latest = *self.latest.lock().unwrap();
+        if let Some(version) = latest {
+            stage(updates::Stage::Downloading(50));
+            if !self.offline.load(Ordering::SeqCst) {
+                *self.waiting.lock().unwrap() = Some(version.to_string());
+            }
+        }
+        match self.offline.load(Ordering::SeqCst) {
+            true => Err("no network".to_string()),
+            false => Ok(self.waiting()),
+        }
+    }
+
+    fn install(&self) -> Result<(), String> {
+        self.log.lock().unwrap().push("install");
+        match self.open_twice.load(Ordering::SeqCst) {
+            true => Err("Scroll Rack is open more than once.".to_string()),
+            false => Ok(()),
+        }
+    }
+}
+
+fn with_releases(cx: &mut TestAppContext, setup: Setup) -> (Ui<'_>, Arc<Releases>) {
+    let releases = Arc::new(Releases::default());
+    let mut ui = open(
+        cx,
+        Setup {
+            updates: Some(releases.clone()),
+            ..setup
+        },
+    );
+    // For all of the settings.
+    ui.resize(1280., 1400.);
+    (ui, releases)
+}
+
+const HOUR: f32 = 3600.;
+
+#[gpui_kit::test]
+fn a_new_version_only_takes_a_restart(cx: &mut TestAppContext) {
+    let (mut ui, releases) = with_releases(cx, Setup::default());
+    releases.publish("0.2.0");
+    ui.wait(5.);
+    assert_eq!(releases.take(), [""; 0], "not right at the start");
+    assert!(!ui.has("update-ready"));
+    ui.wait(11.);
+    assert_eq!(releases.take(), ["fetch"]);
+    assert!(ui.has("update-ready"));
+    assert_eq!(ui.notifications(), 0);
+    ui.click("settings-button");
+    ui.sees("Version 0.2.0 is ready.");
+
+    // Nothing is installed without being asked.
+    ui.wait(2. * HOUR);
+    assert_eq!(releases.take(), [""; 0]);
+    ui.click("update-ready");
+    assert_eq!(releases.take(), ["install"]);
+    assert_eq!(ui.notifications(), 0);
+}
+
+#[gpui_kit::test]
+fn new_versions_are_looked_for_every_day(cx: &mut TestAppContext) {
+    let (mut ui, releases) = with_releases(cx, Setup::default());
+    ui.wait(16.);
+    assert_eq!(releases.take(), ["fetch"]);
+    assert!(!ui.has("update-ready"));
+    ui.click("settings-button");
+    ui.sees("You have the latest version.");
+    for _ in 0..23 {
+        ui.wait(HOUR);
+    }
+    assert_eq!(releases.take(), [""; 0]);
+    releases.publish("0.2.0");
+    ui.wait(HOUR);
+    assert_eq!(releases.take(), ["fetch"]);
+    assert!(ui.has("update-ready"));
+
+    // Also while one waits: there may be an even newer one.
+    releases.publish("0.3.0");
+    for _ in 0..24 {
+        ui.wait(HOUR);
+    }
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.sees("Version 0.3.0 is ready.");
+}
+
+#[gpui_kit::test]
+fn a_failed_app_update_is_quiet(cx: &mut TestAppContext) {
+    let (mut ui, releases) = with_releases(cx, Setup::default());
+    releases.offline.store(true, Ordering::SeqCst);
+    ui.wait(16.);
+    assert_eq!(releases.take(), ["fetch"]);
+    assert_eq!(ui.notifications(), 0);
+    assert!(!ui.has("update-ready"));
+    ui.sees_no("no network");
+    ui.click("settings-button");
+    ui.sees("Couldn't check for updates: no network.");
+    releases.publish("0.2.0");
+    ui.click("settings-update-app");
+    ui.sees("Couldn't download the update: no network.");
+    assert_eq!(releases.take(), ["fetch"]);
+
+    // Tried again before the next day.
+    releases.offline.store(false, Ordering::SeqCst);
+    ui.wait(HOUR);
+    ui.wait(HOUR);
+    assert_eq!(releases.take(), ["fetch"]);
+    assert!(ui.has("update-ready"));
+    ui.sees_no("Couldn't");
+}
+
+#[gpui_kit::test]
+fn app_updates_can_be_turned_off(cx: &mut TestAppContext) {
+    let setup = Setup {
+        data: Some(|conn| settings::set(conn, "app_updates", "off").unwrap()),
+        ..Setup::default()
+    };
+    let (mut ui, releases) = with_releases(cx, setup);
+    releases.publish("0.2.0");
+    for _ in 0..30 {
+        ui.wait(HOUR);
+    }
+    assert_eq!(releases.take(), [""; 0]);
+    ui.click("settings-button");
+    ui.sees("GitHub is only contacted when you check yourself.");
+    ui.click("settings-update-app");
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.sees("Version 0.2.0 is ready.");
+
+    // On again, it goes on as before.
+    ui.wait(30. * HOUR);
+    assert_eq!(releases.take(), [""; 0]);
+    ui.click("settings-app-updates");
+    assert_eq!(ui.saved("app_updates").as_deref(), Some("on"));
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.click("settings-app-updates");
+    assert_eq!(ui.saved("app_updates").as_deref(), Some("off"));
+    ui.wait(30. * HOUR);
+    assert_eq!(releases.take(), [""; 0]);
+}
+
+#[gpui_kit::test]
+fn a_build_that_isnt_installed_has_no_updates(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    ui.sees("This copy doesn't update itself.");
+    assert!(!ui.has("settings-update-app"));
+    assert!(!ui.has("settings-app-updates"));
+}
+
+#[gpui_kit::test]
+fn an_update_from_before_can_still_be_installed(cx: &mut TestAppContext) {
+    let releases = Arc::new(Releases::default());
+    *releases.waiting.lock().unwrap() = Some("0.2.0".into());
+    releases.open_twice.store(true, Ordering::SeqCst);
+    let setup = Setup {
+        updates: Some(releases.clone()),
+        ..Setup::default()
+    };
+    let mut ui = open(cx, setup);
+    assert!(ui.has("update-ready"));
+    // The other one could lose something.
+    ui.click("update-ready");
+    assert_eq!(releases.take(), ["install"]);
+    assert_eq!(ui.notifications(), 1);
+    releases.open_twice.store(false, Ordering::SeqCst);
+    ui.click("update-ready");
+    assert_eq!(releases.take(), ["install"]);
+    assert_eq!(ui.notifications(), 1);
+}
+
+#[gpui_kit::test]
+fn too_old_to_sync_gets_the_update(cx: &mut TestAppContext) {
+    let setup = Setup {
+        signed_in: true,
+        ..Setup::default()
+    };
+    let (mut ui, releases) = with_releases(cx, setup);
+    ui.wait(16.);
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.fake.set(|s| s.refuse = Some(ErrorCode::UpdateRequired));
+    ui.wait(61.);
+    // Right away, and more often than usual until it's there.
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.open_account();
+    ui.sees("This version of Scroll Rack is too old to sync. The update is on its way.");
+    assert!(!ui.has("account-update"));
+    releases.publish("0.2.0");
+    ui.wait(HOUR);
+    ui.wait(HOUR);
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.sees("too old to sync. Restart it to get the new one.");
+    ui.click("account-update");
+    assert_eq!(releases.take(), ["install"]);
+}
+
+#[gpui_kit::test]
+fn too_old_to_sync_can_check_by_hand(cx: &mut TestAppContext) {
+    let setup = Setup {
+        signed_in: true,
+        data: Some(|conn| settings::set(conn, "app_updates", "off").unwrap()),
+        ..Setup::default()
+    };
+    let (mut ui, releases) = with_releases(cx, setup);
+    ui.fake.set(|s| s.refuse = Some(ErrorCode::UpdateRequired));
+    ui.wait(61.);
+    ui.wait(2. * HOUR);
+    assert_eq!(releases.take(), [""; 0]);
+    ui.open_account();
+    ui.sees("too old to sync. There should be a new one.");
+    releases.publish("0.2.0");
+    ui.click("account-update");
+    assert_eq!(releases.take(), ["fetch"]);
+    ui.sees("Restart it to get the new one.");
+}
+
+#[gpui_kit::test]
+fn too_old_to_sign_in_gets_the_update(cx: &mut TestAppContext) {
+    let (mut ui, releases) = with_releases(cx, Setup::default());
+    ui.wait(16.);
+    assert_eq!(releases.take(), ["fetch"]);
+    releases.publish("0.2.0");
+    ui.fake
+        .set(|s| s.refuse_codes = Some(ErrorCode::UpdateRequired));
+    ui.open_account();
+    ui.input(EMAIL);
+    ui.click("account-send-code");
+    assert_eq!(releases.take(), ["fetch"]);
+    // The title bar, and the button there, is covered.
+    assert!(!ui.has("update-ready"));
+    ui.sees("too old to sync. Restart it to get the new one.");
+    ui.click("account-update");
+    assert_eq!(releases.take(), ["install"]);
+}
+
+#[gpui_kit::test]
+fn a_database_that_cant_be_opened_can_wait_for_an_update(cx: &mut TestAppContext) {
+    let setup = Setup {
+        broken_user: true,
+        ..Setup::default()
+    };
+    let (mut ui, releases) = with_releases(cx, setup);
+    // Also on Home, which would look as if there were no decks.
+    for tab in [2usize, 0] {
+        ui.click_id(("tabs", tab));
+        assert!(ui.has("check-for-updates"), "{tab}");
+    }
+    // The switch is in that database, so it isn't known to be on.
+    for _ in 0..30 {
+        ui.wait(HOUR);
+    }
+    assert_eq!(releases.take(), [""; 0]);
+    ui.click("check-for-updates");
+    ui.sees("You have the latest version.");
+    releases.publish("0.2.0");
+    ui.click("check-for-updates");
+    assert_eq!(releases.take(), ["fetch", "fetch"]);
+    ui.sees("Version 0.2.0 is ready.");
+    assert!(ui.has("update-ready"));
+    ui.click("check-for-updates");
+    assert_eq!(releases.take(), ["install"]);
+}
+
+/// Restarting for an update is quicker than saving in the background can be.
+#[gpui_kit::test]
+fn settings_are_saved_on_the_way_out(cx: &mut TestAppContext) {
+    let ui = open(cx, Setup::default());
+    ui.user.queue_settings([("accent", "green".to_string())]);
+    ui.cx.update(|cx| cx.shutdown());
+    assert_eq!(ui.saved("accent").as_deref(), Some("green"));
+}
+
+#[gpui_kit::test]
+fn the_update_button_fits(cx: &mut TestAppContext) {
+    let (mut ui, releases) = with_releases(cx, Setup::default());
+    releases.publish("0.2.0");
+    ui.wait(16.);
+    for tab in 0..6usize {
+        ui.click_id(("tabs", tab));
+        for width in [app::MIN_WINDOW_WIDTH, 1299., 1300., 2000.] {
+            ui.resize(width, 700.);
+            let button = ui.bounds(SharedString::from("update-ready"));
+            let settings = ui.bounds(SharedString::from("settings-button"));
+            let last_tab = ui.bounds(("tabs", 5usize));
+            assert!(button.right() <= settings.left(), "{tab} at {width}");
+            assert!(last_tab.right() <= button.left(), "{tab} at {width}");
+            if tab == 1 {
+                // What's left of the row is the search box's, see `title_bar`.
+                let start = f32::from(ui.bounds(("tabs", 0usize)).left()) + app::TITLE_BAR_SIDE;
+                let room = f32::from(button.left()) - start - 160. - 16.;
+                assert!(room >= 200., "{room} for the search box at {width}");
+            }
+        }
+    }
 }

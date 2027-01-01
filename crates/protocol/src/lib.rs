@@ -946,6 +946,78 @@ mod tests {
         );
     }
 
+    /// What lets the server add something without stopping the sync of the apps
+    /// that are out already. Those can't be changed any more, so this has to
+    /// stay true.
+    #[test]
+    fn apps_ignore_what_they_do_not_know() {
+        let known = SyncResponse {
+            cursor: 7,
+            more: false,
+            epoch: "e".into(),
+            decks: vec![DeckRow {
+                id: "d".into(),
+                name: "Elves".into(),
+                format: None,
+                description: String::new(),
+                banner_card_id: None,
+                banner_position: None,
+                bracket: None,
+                public: false,
+                deleted: false,
+                created_at: 1,
+                updated_at: 2,
+            }],
+            deck_cards: vec![DeckCardRow {
+                deck_id: "d".into(),
+                board: "main".into(),
+                card_id: "c".into(),
+                finish: "nonfoil".into(),
+                oracle_id: "o".into(),
+                quantity: 4,
+                updated_at: 3,
+            }],
+            collection: vec![CollectionRow {
+                card_id: "c".into(),
+                finish: "nonfoil".into(),
+                condition: "NM".into(),
+                lang: "en".into(),
+                oracle_id: "o".into(),
+                quantity: 2,
+                updated_at: 4,
+            }],
+            groups: vec![GroupRow {
+                id: "g".into(),
+                name: "Trades".into(),
+                kind: "binder".into(),
+                deleted: false,
+                created_at: 5,
+                updated_at: 6,
+            }],
+            group_cards: vec![GroupCardRow {
+                group_id: "g".into(),
+                card_id: "c".into(),
+                finish: "nonfoil".into(),
+                condition: "NM".into(),
+                lang: "en".into(),
+                oracle_id: "o".into(),
+                quantity: 1,
+                updated_at: 7,
+            }],
+        };
+        let mut newer = serde_json::to_value(&known).unwrap();
+        for list in ["decks", "deck_cards", "collection", "groups", "group_cards"] {
+            let row = &mut newer[list][0];
+            assert!(row.is_object(), "no row in {list}");
+            row["new_text"] = "new".into();
+            row["new_fields"] = serde_json::json!({ "a": [1, null] });
+        }
+        newer["new_field"] = 1.into();
+        newer["new_rows"] = serde_json::json!([{ "id": "n", "deck_id": "d" }]);
+        let read: SyncResponse = serde_json::from_value(newer).unwrap();
+        assert_eq!(read, known);
+    }
+
     #[test]
     fn unknown_error_codes_are_read() {
         let body: ErrorBody = serde_json::from_str(r#"{"code":"new_one","message":""}"#).unwrap();

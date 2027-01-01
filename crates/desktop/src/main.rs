@@ -41,13 +41,15 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod updates;
 mod user_data;
 mod username_dialog;
 
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum as _};
 use gpui_kit::{
     App, AppContext as _, Bounds, Menu, MenuItem, WindowBounds, WindowOptions, actions, px, size,
 };
@@ -107,11 +109,68 @@ enum TabArg {
     Settings,
 }
 
+impl Args {
+    /// What to open the app with again after an update, for the same data and
+    /// account server. That can be in another directory.
+    fn again(&self) -> Vec<OsString> {
+        let mut args = Vec::new();
+        if self.db != scrollrack_core::dirs::default_catalog() {
+            args.push(arg("--db", absolute(&self.db)));
+        }
+        if let Some(path) = &self.user_db {
+            args.push(arg("--user-db", absolute(path)));
+        }
+        if let Some(server) = &self.server {
+            args.push(arg("--server", server));
+        }
+        args
+    }
+
+    /// The same as these, for when an update is installed before the window
+    /// opens.
+    fn all(&self) -> Vec<OsString> {
+        let mut args = self.again();
+        if let Some(tab) = self.tab.and_then(|tab| tab.to_possible_value()) {
+            args.push(arg("--tab", tab.get_name()));
+        }
+        if let Some(path) = &self.import_deck {
+            args.push(arg("--import-deck", absolute(path)));
+        }
+        let texts = [
+            ("--deck", &self.deck),
+            ("--query", &self.query),
+            ("--card", &self.card),
+        ];
+        for (name, text) in texts {
+            args.extend(text.as_ref().map(|text| arg(name, text)));
+        }
+        args
+    }
+}
+
+/// In one, as a value can start with a dash.
+fn arg(name: &str, value: impl AsRef<OsStr>) -> OsString {
+    let mut arg = OsString::from(name);
+    arg.push("=");
+    arg.push(value);
+    arg
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 actions!(scrollrack, [Quit]);
 
 fn main() {
+    // Before anything looks at the arguments, which can be the installer's.
+    let installed = updates::start();
     scrollrack_core::env::load_dotenv();
     let args = Args::parse();
+    if let Some(installed) = &installed {
+        installed.install_waiting(args.all());
+    }
+    let updates = installed.and_then(|installed| installed.source(args.again()));
     let catalog = Catalog::open(&args.db);
     let server = args
         .server
@@ -177,6 +236,9 @@ fn main() {
             combos::init(Arc::new(CommanderSpellbook), combos, cx);
             let known = catalog.as_ref().ok().cloned();
             card_data::init(Arc::new(Online), args.db, known, cx);
+            if let Some(source) = updates {
+                updates::init(source, cx);
+            }
 
             app::bind_keys(cx);
             cx.bind_keys([app::shortcut("q", Quit, cx)]);
@@ -222,4 +284,40 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    #[test]
+    fn an_update_opens_the_app_with_the_same_arguments() {
+        let given = [
+            "scrollrack",
+            "--db=catalog.sqlite",
+            "--user-db=my data/user.sqlite",
+            "--server=http://localhost:1",
+            "--tab=decks",
+            "--import-deck=deck.txt",
+            "--deck=d",
+            "--query=-t:elf c:g",
+            "--card=c",
+        ];
+        let args = Args::parse_from(given);
+        let here = std::env::current_dir().unwrap();
+        let all = args.all();
+        let again = Args::parse_from(
+            [OsString::from("scrollrack")]
+                .into_iter()
+                .chain(all.clone()),
+        );
+        assert_eq!(again.db, here.join("catalog.sqlite"));
+        assert_eq!(again.user_db, Some(here.join("my data/user.sqlite")));
+        assert_eq!(again.import_deck, Some(here.join("deck.txt")));
+        assert_eq!(again.query.as_deref(), Some("-t:elf c:g"));
+        assert_eq!(all.len(), given.len() - 1);
+        assert_eq!(again.all(), all);
+        // After a restart from within, only the data is the same.
+        assert_eq!(args.again(), all[..3]);
+    }
 }

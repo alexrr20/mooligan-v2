@@ -37,6 +37,7 @@ use crate::friends::Friends;
 use crate::image_cache::LruImageCache;
 use crate::sync::{Acted, Failure, FailureKind, FriendAction, Health};
 use crate::ui;
+use crate::updates;
 use crate::user_data::UserData;
 
 const SIDEBAR_WIDTH: f32 = 300.;
@@ -536,7 +537,7 @@ impl FriendsView {
         let friends = self.friends.read(cx);
         match friends.failure() {
             Some(failure) if !friends.refreshing() => {
-                let message = failure.message.clone();
+                let message = problem(failure, cx);
                 empty_state("Couldn't load your friends", message, cx)
                     .child(
                         div().pt_2().child(
@@ -1049,7 +1050,7 @@ impl FriendsView {
         let friends = self.friends.read(cx);
         let offline = matches!(friends.account().read(cx).health(), Health::Offline);
         let problem = match friends.failure() {
-            Some(failure) if failure.kind != FailureKind::Offline => failure.message.clone(),
+            Some(failure) if failure.kind != FailureKind::Offline => problem(failure, cx),
             Some(_) => SharedString::from("Offline"),
             None if offline => SharedString::from("Offline"),
             None => return None,
@@ -1166,6 +1167,17 @@ impl Render for FriendsView {
                     .child(self.render_pane(&snapshot, cx)),
             )
             .into_any_element()
+    }
+}
+
+/// What to say about `failure`, without a period.
+fn problem(failure: &Failure, cx: &App) -> SharedString {
+    match failure.kind {
+        FailureKind::Outdated => {
+            let (text, _) = updates::too_old(cx);
+            text.trim_end_matches('.').to_string().into()
+        }
+        _ => failure.message.clone(),
     }
 }
 

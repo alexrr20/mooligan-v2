@@ -7,6 +7,7 @@
 //! [`db::open_user`]), which attaches the catalog read-only.
 
 pub mod art;
+pub mod backup;
 pub mod bracket;
 pub mod buildable;
 pub mod cards;

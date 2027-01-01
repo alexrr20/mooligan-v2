@@ -25,6 +25,7 @@ use crate::catalog::Catalog;
 use crate::image_cache::ImageStore;
 use crate::preferences::{Accent, Appearance, MOTIONS, Preferences};
 use crate::ui;
+use crate::updates::{self, Updates};
 use crate::user_data::{Revision, UserData, run, run_in};
 
 const MAX_WIDTH: f32 = 720.;
@@ -54,6 +55,9 @@ impl SettingsView {
         })];
         if let Some(data) = CardData::global(cx) {
             subscriptions.push(cx.observe(&data, |_, _, cx| cx.notify()));
+        }
+        if let Some(updates) = Updates::global(cx) {
+            subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
         Self {
             user,
@@ -343,6 +347,44 @@ impl SettingsView {
             .on_click(move |_, _, cx| data.update(cx, |data, cx| data.update_now(part, cx)));
         row(title, text, Some(button.into_any_element()), cx)
     }
+
+    /// The version, and what there is to say and do about newer ones.
+    fn render_updates(&self, now: &Preferences, cx: &mut Context<Self>) -> AnyElement {
+        let version = concat!("Scroll Rack ", env!("CARGO_PKG_VERSION"));
+        let Some(updates) = Updates::global(cx) else {
+            let text = "This copy doesn't update itself.";
+            return group("Updates", vec![row(version, text, None, cx)], cx);
+        };
+        let status = updates.read(cx).status();
+        let check = updates::button("settings-update-app", cx).map(|b| b.into_any_element());
+        let automatic = Switch::new("settings-app-updates")
+            .checked(now.app_updates)
+            .accessibility_label("Update Scroll Rack automatically")
+            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                this.change(|p| p.app_updates = *on, window, cx);
+            }))
+            .into_any_element();
+        group(
+            "Updates",
+            vec![
+                row(
+                    version,
+                    status.unwrap_or("Not checked for a newer version yet.".into()),
+                    check,
+                    cx,
+                ),
+                row(
+                    "Update Scroll Rack automatically",
+                    "Asks GitHub for a new version every day and downloads it. It's never \
+                     installed while you use the app. Off, GitHub is only contacted when you \
+                     check yourself.",
+                    Some(automatic),
+                    cx,
+                ),
+            ],
+            cx,
+        )
+    }
 }
 
 /// A heading with its settings in a box below.
@@ -519,6 +561,7 @@ impl Render for SettingsView {
                 ],
                 cx,
             ),
+            self.render_updates(&now, cx),
         ];
         div().id("settings").size_full().overflow_y_scroll().child(
             v_flex()
@@ -537,11 +580,7 @@ impl Render for SettingsView {
                 )
                 .children(groups)
                 .child(ui::muted(
-                    concat!(
-                        "Scroll Rack ",
-                        env!("CARGO_PKG_VERSION"),
-                        " · These settings are for this device and aren't synced."
-                    ),
+                    "These settings are for this device and aren't synced.",
                     cx,
                 )),
         )

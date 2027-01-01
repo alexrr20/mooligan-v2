@@ -17,6 +17,7 @@ ureq.workspace = true
 clap = { workspace = true, features = ["env"] }
 futures.workspace = true
 serde_json.workspace = true
+velopack.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true

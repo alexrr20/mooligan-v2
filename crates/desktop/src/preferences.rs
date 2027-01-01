@@ -26,6 +26,8 @@ pub struct Preferences {
     pub format: Option<&'static str>,
     /// Whether new cards and prices are downloaded without being asked for.
     pub card_updates: bool,
+    /// Whether new versions of the app are.
+    pub app_updates: bool,
 }
 
 impl Default for Preferences {
@@ -39,6 +41,7 @@ impl Default for Preferences {
             news: true,
             format: None,
             card_updates: true,
+            app_updates: true,
         }
     }
 }
@@ -46,7 +49,7 @@ impl Default for Preferences {
 impl Global for Preferences {}
 
 /// The names of the settings, in the order of [`Preferences::values`].
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
     "appearance",
     "accent",
     "motion",
@@ -55,6 +58,7 @@ const NAMES: [&str; 8] = [
     "home_news",
     "default_format",
     "card_updates",
+    "app_updates",
 ];
 
 impl Preferences {
@@ -77,6 +81,7 @@ impl Preferences {
             news,
             format,
             card_updates,
+            app_updates,
         ] = values;
         let usual = Preferences::default();
         Preferences {
@@ -89,11 +94,12 @@ impl Preferences {
             news: news.map_or(usual.news, |news| news != "off"),
             format: format.and_then(|key| format::ALL.iter().copied().find(|f| *f == key)),
             card_updates: card_updates.map_or(usual.card_updates, |on| on != "off"),
+            app_updates: app_updates.map_or(usual.app_updates, |on| on != "off"),
         }
     }
 
     /// As settings, in the order of [`NAMES`].
-    fn values(&self) -> [&'static str; 8] {
+    fn values(&self) -> [&'static str; 9] {
         [
             self.appearance.key(),
             self.accent.key(),
@@ -103,6 +109,7 @@ impl Preferences {
             if self.news { "on" } else { "off" },
             self.format.unwrap_or_default(),
             if self.card_updates { "on" } else { "off" },
+            if self.app_updates { "on" } else { "off" },
         ]
     }
 

@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use scrollrack_protocol::Account;
 
 use super::Error;
-use crate::{friends, ids};
+use crate::{backup, friends, ids};
 
 /// The link between this database and an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,7 +223,7 @@ pub fn unlink_if(conn: &Connection, identity: &Identity) -> Result<bool, Error> 
 
 /// Copy the user database next to itself, if it's a file with anything in it.
 fn back_up(conn: &Connection) -> Result<Option<PathBuf>, Error> {
-    let Some(path) = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from) else {
+    let Some(path) = backup::file(conn) else {
         return Ok(None);
     };
     let has_data: bool = conn.query_row(
@@ -236,11 +236,5 @@ fn back_up(conn: &Connection) -> Result<Option<PathBuf>, Error> {
     if !has_data {
         return Ok(None);
     }
-    let stem = path
-        .file_stem()
-        .map_or_else(|| "user".into(), |s| s.to_string_lossy().into_owned());
-    let copy = path.with_file_name(format!("{stem}-before-sign-in-{}.sqlite", ids::now_ms()));
-    conn.execute("VACUUM main INTO ?1", [copy.to_string_lossy()])
-        .map_err(Error::Backup)?;
-    Ok(Some(copy))
+    Ok(Some(backup::copy(conn, &path, "sign-in")?))
 }

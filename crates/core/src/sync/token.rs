@@ -1,12 +1,17 @@
 //! Where the sign-in token is kept: the system keychain, not the database,
 //! so a copied or backed-up database doesn't carry access to the account.
+//!
+//! The Mac app that's given out keeps it in a file instead. Its signature is
+//! another one with every version, and the keychain asks for the password when
+//! an app it doesn't know wants a token.
 
 use std::path::{Path, PathBuf};
 
 use crate::ids;
 
 /// Set to `file` to keep tokens in a file only the user can read, next to the
-/// user database. For systems without a keychain, and for tests.
+/// user database. For systems without a keychain, and for tests. Set while
+/// building, it's what the build does unless told otherwise.
 pub const STORE_ENV: &str = "SCROLLRACK_TOKEN_STORE";
 
 const SERVICE: &str = "Scroll Rack";
@@ -24,7 +29,9 @@ pub enum Error {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenStore {
-    Keychain,
+    /// A token in a file in this directory is used too: another build may have
+    /// kept it there.
+    Keychain(PathBuf),
     /// Tokens are files in this directory.
     Files(PathBuf),
 }
@@ -38,19 +45,17 @@ pub fn new_key() -> String {
 impl TokenStore {
     /// The store for the user database at `user_db`, as [`STORE_ENV`] says.
     pub fn for_database(user_db: &Path) -> TokenStore {
-        match std::env::var(STORE_ENV).as_deref() {
-            Ok("file") => TokenStore::Files(
-                user_db
-                    .parent()
-                    .map_or_else(PathBuf::new, Path::to_path_buf),
-            ),
-            _ => TokenStore::Keychain,
+        let dir = (user_db.parent()).map_or_else(PathBuf::new, Path::to_path_buf);
+        let set = std::env::var(STORE_ENV).ok();
+        match set.as_deref().or(option_env!("SCROLLRACK_TOKEN_STORE")) {
+            Some("file") => TokenStore::Files(dir),
+            _ => TokenStore::Keychain(dir),
         }
     }
 
     pub fn save(&self, key: &str, token: &str) -> Result<(), Error> {
         match self {
-            TokenStore::Keychain => Ok(entry(key)?.set_password(token)?),
+            TokenStore::Keychain(_) => Ok(entry(key)?.set_password(token)?),
             TokenStore::Files(dir) => {
                 let path = file(dir, key);
                 write_private(&path, token).map_err(|source| Error::File { path, source })
@@ -59,40 +64,48 @@ impl TokenStore {
     }
 
     pub fn load(&self, key: &str) -> Result<Option<String>, Error> {
+        let (TokenStore::Keychain(dir) | TokenStore::Files(dir)) = self;
+        if let Some(token) = load_file(file(dir, key))? {
+            return Ok(Some(token));
+        }
         match self {
-            TokenStore::Keychain => match entry(key)?.get_password() {
+            TokenStore::Keychain(_) => match entry(key)?.get_password() {
                 Ok(token) => Ok(Some(token)),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(e) => Err(e.into()),
             },
-            TokenStore::Files(dir) => {
-                let path = file(dir, key);
-                match std::fs::read_to_string(&path) {
-                    Ok(token) => Ok(Some(token)),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(source) => Err(Error::File { path, source }),
-                }
-            }
+            TokenStore::Files(_) => Ok(None),
         }
     }
 
     /// Fine if there's none.
     pub fn delete(&self, key: &str) -> Result<(), Error> {
+        let (TokenStore::Keychain(dir) | TokenStore::Files(dir)) = self;
+        delete_file(file(dir, key))?;
         match self {
-            TokenStore::Keychain => match entry(key)?.delete_credential() {
+            TokenStore::Keychain(_) => match entry(key)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(e) => Err(e.into()),
             },
-            TokenStore::Files(dir) => {
-                let path = file(dir, key);
-                match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        Err(Error::File { path, source: e })
-                    }
-                    _ => Ok(()),
-                }
-            }
+            TokenStore::Files(_) => Ok(()),
         }
+    }
+}
+
+fn load_file(path: PathBuf) -> Result<Option<String>, Error> {
+    match std::fs::read_to_string(&path) {
+        Ok(token) => Ok(Some(token)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::File { path, source }),
+    }
+}
+
+fn delete_file(path: PathBuf) -> Result<(), Error> {
+    match std::fs::remove_file(&path) {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            Err(Error::File { path, source })
+        }
+        _ => Ok(()),
     }
 }
 

@@ -43,7 +43,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 | Android | Jetpack Compose | Core exposed through UniFFI. Comes after iOS |
 | Server DB | PostgreSQL (19 targeted; 17+ is fine) | Source of truth for user data |
 | Sync | Own server (Rust, Axum + `sqlx`) | One `POST /v1/sync` sends changes and returns news. Stateless; runs as a container |
-| Sign-in | One-time codes by email | Each device's token is in the system keychain |
+| Sign-in | One-time codes by email | Each device's token is in the system keychain, or in a file in the Mac releases (see [Installing and updating](#installing-and-updating)) |
 
 ### Rejected options
 
@@ -63,7 +63,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
   - When things were last imported, looked for in vain, or failed is in the catalog's `meta`, so a restart doesn't start over, and an import by the CLI counts. If Scryfall has nothing newer, it's asked again after 6 hours. After a failure it waits 15 minutes, then four times as long each time, up to a day.
   - Each import is one transaction in WAL mode: searches go on with the old catalog, edits of decks aren't held up, and a failed or interrupted import changes nothing. A full one takes about 20 seconds. Then `Revision::catalog` has the open views load again.
   - The [settings](#settings-page) can turn it off, and have buttons to update the cards or the prices at once. Updating the prices gets the cards too, as the current prices are in the same file; the history isn't downloaded again if that was done today.
-  - Without a catalog, or with one from before a schema change, the app opens on a start screen with a button to download the cards. Then it goes on without a restart, and the price history follows on its own. Nothing is downloaded before the button is clicked. A file that isn't a catalog, or one from a newer version, is left alone.
+  - Without a catalog, the app opens on a start screen with a button to download the cards, and downloads nothing before it's clicked. With one from before a schema change, as after an update of the app, it gets the cards by itself on that screen. Then it goes on without a restart, and the price history follows on its own. A file that isn't a catalog, or one from a newer version, is left alone.
   - A lock file next to the catalog keeps the CLI and other instances of the app from updating at the same time.
 - Searchable fully offline with Scryfall's full search syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`. Some results still differ slightly from scryfall.com; see [SEARCH_PARITY.md](SEARCH_PARITY.md).
 - For people who don't know the syntax, the Search tab has filter controls (colors, type, mana value, set, …). The query text is their only state: `crates/core/src/search/filters.rs` reads the filters out of a query and edits single terms in it, so typing and clicking stay in step and any UI can reuse it.
@@ -107,12 +107,12 @@ A card opens in the middle of the window, over the dimmed page (`crates/desktop/
 
 ### Settings page
 
-Opened with the gear in the title bar or cmd-, (ctrl-, outside macOS; `crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. Everything takes effect at once.
+Opened with the gear in the title bar or cmd-, (ctrl-, outside macOS; `crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. In an app that was installed, there's the same for [its own updates](#installing-and-updating). Everything takes effect at once.
 
 - What's picked is a GPUI global, `Preferences` (`crates/desktop/src/preferences.rs`), which views read when they render and observe if they have to load something again. It's kept as [settings](#user-data-synced), so it's per device.
 - The **accent** is one of six colors, or none, laid over the theme's own colors. The selected tab, buttons, checkboxes and charts have it. Lines and outlines get a darker shade where the color is too close to the background to be seen (3:1).
 - The **marketplace** (`model::Marketplace`) is whose prices the app shows, sums, sorts and filters by: TCGplayer in USD or Cardmarket in EUR. Nothing is converted: a card without a price there has none. An open card links to the card on the marketplace. The CLI uses TCGplayer's.
-- Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be updated before the app opens it, which the start screen offers.
+- Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be updated before the app opens it, which the start screen does.
 
 ### User data (synced)
 
@@ -213,6 +213,18 @@ They all need an account and build on sync. Friends (step 5) and public decks wo
 - Trades are shared state between two people, so last write wins is not safe. The server decides each change of state, and answering a proposal needs a connection.
 - Both collections are updated only after both people confirm that the cards changed hands.
 - Out of scope: payments, shipping and trading with strangers.
+
+## Installing and updating
+
+The desktop app is packaged with [Velopack](https://docs.velopack.io): an installer on Windows, a universal app on macOS, an AppImage on Linux. It gets new versions from the repository's releases on GitHub (`crates/desktop/src/updates.rs`). The reasons and what's still open are in [UPDATES_PLAN.md](UPDATES_PLAN.md), how to release in [DEPLOYING.md](DEPLOYING.md#releasing-the-app).
+
+- **Only what was installed updates itself.** Other builds (`cargo run`, `tools/bundle-macos.sh`) have no updater and contact nobody.
+- **When:** it looks for a version 15 seconds after the start and then once a day, or after an hour if that failed, and downloads it in the background. Failures only show in the [settings](#settings-page), where this can be turned off. It sends nothing about the user or their data, and doesn't use GitHub's API, which refuses addresses that many people share.
+- **Nothing restarts on its own.** A button in the title bar restarts into the new version, with everything saved first. Otherwise it's installed when the app is next opened. Neither happens while a second copy of the app is open, as on Windows that would be closed for it: each copy holds a shared lock on `app-lock`, in the folder the data is in by default, and only one at a time looks for the others (`app-lock.looking`).
+- **Too old to sync:** if the account server refuses this version, the app looks for a new one at once, and offers it where it says so.
+- **The user database is copied before it's migrated** (`crates/core/src/backup.rs`), to `user-before-update-<ms>.sqlite` next to it; the last 3 are kept. Without a copy, on a full disk for example, nothing is migrated and the app says why. If the database can't be opened, that screen can still check for updates.
+- **The sign-in token is in a file in Mac releases,** readable only by the user. They have no certificate from Apple, so each version looks like another app to the keychain, which would ask for a password. Builds that use the keychain look for that file first.
+- **The pack ID is `dev.scrollrack.desktop`** and can't change. It must never be `scrollrack`: on Windows, uninstalling deletes the folder of that name, and the user's data is in `%LOCALAPPDATA%\scrollrack`.
 
 ## Repository layout (`ffi` and `apps` are planned)
 

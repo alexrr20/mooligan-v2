@@ -32,6 +32,7 @@ use scrollrack_core::sync::{
 };
 
 use crate::catalog::{Guarded, guard};
+use crate::updates;
 use crate::user_data::{Revision, UserData};
 
 /// Sync this long after the last edit.
@@ -800,8 +801,17 @@ pub enum Health {
     Offline,
     /// Tried again later by itself.
     Failing(SharedString),
+    /// This version of the app is too old, see [`updates::too_old`]. As with
+    /// `Stopped`.
+    Outdated,
     /// Only tried again when the user asks.
     Stopped(SharedString),
+}
+
+impl Health {
+    fn is_stopped(&self) -> bool {
+        matches!(self, Health::Outdated | Health::Stopped(_))
+    }
 }
 
 pub enum AccountEvent {
@@ -991,9 +1001,7 @@ impl AccountSync {
     }
 
     fn request(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
-        if self.link.is_none()
-            || (matches!(self.health, Health::Stopped(_)) && trigger != Trigger::User)
-        {
+        if self.link.is_none() || (self.health.is_stopped() && trigger != Trigger::User) {
             return;
         }
         if self.syncing.is_some() {
@@ -1058,6 +1066,7 @@ impl AccountSync {
                 self.link = report.link;
                 self.health = Health::Fine;
                 self.failures = 0;
+                updates::set_too_old(false, cx);
                 if self.link.is_some() {
                     cx.emit(AccountEvent::Synced);
                 }
@@ -1066,9 +1075,11 @@ impl AccountSync {
                 self.failures += 1;
                 self.health = match failure.kind {
                     FailureKind::Offline => Health::Offline,
-                    FailureKind::Outdated | FailureKind::Keychain => {
-                        Health::Stopped(failure.message)
+                    FailureKind::Outdated => {
+                        updates::set_too_old(true, cx);
+                        Health::Outdated
                     }
+                    FailureKind::Keychain => Health::Stopped(failure.message),
                     FailureKind::Expired => {
                         self.expired = self.link.take();
                         Health::Fine
@@ -1086,7 +1097,7 @@ impl AccountSync {
             return;
         }
         let again = std::mem::take(&mut self.again);
-        if matches!(self.health, Health::Stopped(_)) {
+        if self.health.is_stopped() {
             return;
         }
         if again && self.failures == 0 {
