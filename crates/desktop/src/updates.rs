@@ -68,31 +68,40 @@ pub trait Source: Send + Sync {
 }
 
 /// The first thing the app does. The installer and the updater start it with
-/// arguments of their own, and then it ends here. It also does when a version
-/// that was downloaded earlier is to be installed now: the new one opens
-/// instead.
+/// arguments of their own, and then it ends here.
 ///
 /// `None` if this copy can't be updated.
 pub fn start() -> Option<Installed> {
-    let mut velopack = VelopackApp::build();
     let theirs = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg.to_string_lossy().starts_with("--veloapp-"));
     if theirs || UpdateManager::new(NoneSource {}, None, None).is_err() {
-        velopack.run();
+        VelopackApp::build().run();
         return None;
     }
-    let copies = Copies::open(&dirs::default_catalog().with_file_name("app-lock"));
-    // On Windows, installing an update ends every copy that's open, whatever
-    // it's in the middle of.
-    velopack.set_auto_apply_on_startup(copies.alone()).run();
-    Some(Installed(copies))
+    let lock = dirs::default_catalog().with_file_name("app-lock");
+    Some(Installed(Copies::open(&lock)))
 }
 
 /// An app that Velopack put where it is.
 pub struct Installed(Copies);
 
 impl Installed {
+    /// Install a version that was downloaded earlier. If there's one, this
+    /// ends here and the new one opens instead, with `args`. It may do so in
+    /// another directory.
+    pub fn install_waiting(&self, args: Vec<OsString>) {
+        // Velopack only takes text. Without it, this can wait for a restart.
+        let args: Result<Vec<_>, _> = args.into_iter().map(OsString::into_string).collect();
+        // On Windows, installing an update ends every copy that's open,
+        // whatever it's in the middle of.
+        let now = args.is_ok() && self.0.alone();
+        VelopackApp::build()
+            .set_args(args.unwrap_or_default())
+            .set_auto_apply_on_startup(now)
+            .run();
+    }
+
     /// Where its updates come from. `args` are for opening it again.
     pub fn source(self, args: Vec<OsString>) -> Option<Arc<dyn Source>> {
         // Another folder or address, to rehearse a release.
@@ -114,7 +123,14 @@ impl Installed {
 
 /// The open copies of the app: each keeps a lock on the same file that others
 /// can have as well.
-struct Copies(Option<File>);
+struct Copies(Option<Locks>);
+
+struct Locks {
+    open: File,
+    /// Had by the one that's looking for others, as it lets go of `open` for
+    /// that. Nobody else may look then: they'd miss it.
+    looking: File,
+}
 
 impl Copies {
     fn open(path: &Path) -> Self {
@@ -122,29 +138,40 @@ impl Copies {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let file = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)?;
-            file.lock_shared()?;
-            Ok(file)
+            let file = |path: &Path| {
+                File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(path)
+            };
+            let locks = Locks {
+                open: file(path)?,
+                looking: file(&path.with_extension("looking"))?,
+            };
+            locks.open.lock_shared()?;
+            Ok(locks)
         };
-        let file: std::io::Result<File> = open();
+        let locks: std::io::Result<Locks> = open();
         Copies(
-            file.inspect_err(|e| eprintln!("updates: can't lock {}: {e}", path.display()))
+            locks
+                .inspect_err(|e| eprintln!("updates: can't lock {}: {e}", path.display()))
                 .ok(),
         )
     }
 
     /// Whether this is the only one, as far as can be told.
     fn alone(&self) -> bool {
-        let Some(file) = &self.0 else { return true };
-        // Only for a moment, so that nobody waits for the lock.
-        let _ = file.unlock();
-        let alone = !matches!(file.try_lock(), Err(TryLockError::WouldBlock));
-        let _ = file.unlock();
-        let _ = file.lock_shared();
+        let Some(Locks { open, looking }) = &self.0 else {
+            return true;
+        };
+        // Both only for a moment, so that nobody waits for long.
+        let _ = looking.lock();
+        let _ = open.unlock();
+        let alone = !matches!(open.try_lock(), Err(TryLockError::WouldBlock));
+        let _ = open.unlock();
+        let _ = open.lock_shared();
+        let _ = looking.unlock();
         alone
     }
 }
@@ -623,6 +650,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // Better than never updating.
         assert!(Copies(None).alone());
+    }
+
+    #[test]
+    fn copies_that_look_at_the_same_time_see_each_other() {
+        let dir = std::env::temp_dir().join(format!("scrollrack-looking-{}", std::process::id()));
+        let copies: Vec<_> = (0..4)
+            .map(|_| Copies::open(&dir.join("app-lock")))
+            .collect();
+        std::thread::scope(|scope| {
+            for copy in &copies {
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        assert!(!copy.alone());
+                    }
+                });
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What `tools/package.sh` puts in the list of a release.

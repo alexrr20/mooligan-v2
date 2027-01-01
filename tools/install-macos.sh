@@ -20,6 +20,18 @@ fail() {
     exit 1
 }
 
+# However this ends, the app that was there is only gone once the new one is in
+# its place.
+clean_up() {
+    trap '' HUP INT TERM
+    if [ -e "$temp/old.app" ] && [ ! -e "$dir/$name" ] &&
+        ! mv "$temp/old.app" "$dir/$name"; then
+        echo "The app you had is in $temp/old.app." >&2
+        return
+    fi
+    rm -rf "$temp"
+}
+
 # In a function, so that nothing runs unless all of this arrived.
 main() {
     [ "$(uname -s)" = Darwin ] || fail "This is only for macOS."
@@ -39,7 +51,7 @@ main() {
 
     # Next to where it goes, so that moving it there takes no time.
     temp=$(mktemp -d "$dir/.scrollrack.XXXXXX")
-    trap 'rm -rf "$temp"' EXIT
+    trap clean_up EXIT
     trap 'exit 1' HUP INT TERM
 
     echo "Downloading Scroll Rack…"
@@ -51,10 +63,7 @@ main() {
     if [ -e "$dir/$name" ]; then
         mv "$dir/$name" "$temp/old.app"
     fi
-    if ! mv "$temp/new/$name" "$dir/$name"; then
-        [ ! -e "$temp/old.app" ] || mv "$temp/old.app" "$dir/$name"
-        fail "Couldn't put it into $dir."
-    fi
+    mv "$temp/new/$name" "$dir/$name" || fail "Couldn't put it into $dir."
     echo "Scroll Rack is in $dir. It keeps itself up to date from now on."
 }
 
