@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
-use crate::cards::{SUMMARY_COLUMNS, summary_row};
+use crate::cards::{SUMMARY_COLUMNS, SUMMARY_LEN, summary_row};
 use crate::decklist::{self, ExportEntry, Exported, ImportReport, Resolved, Style};
 use crate::model::{Board, CardSummary, Condition, Finish, Marketplace};
 use crate::search;
@@ -855,17 +855,18 @@ fn entry_row(r: &Row) -> rusqlite::Result<CollectionEntry> {
         Some(_) => Some(summary_row(r)?),
         None => None,
     };
-    let finish: String = r.get(20)?;
-    let condition: String = r.get(21)?;
+    let n = SUMMARY_LEN;
+    let finish: String = r.get(n + 3)?;
+    let condition: String = r.get(n + 4)?;
     Ok(CollectionEntry {
-        id: r.get(17)?,
-        card_id: r.get(18)?,
-        oracle_id: r.get(19)?,
+        id: r.get(n)?,
+        card_id: r.get(n + 1)?,
+        oracle_id: r.get(n + 2)?,
         finish: Finish::from_key(&finish).unwrap_or_default(),
         condition: Condition::from_key(&condition).unwrap_or_default(),
-        lang: r.get(22)?,
-        quantity: r.get(23)?,
+        lang: r.get(n + 5)?,
+        quantity: r.get(n + 6)?,
         card,
-        updated_at: r.get(24)?,
+        updated_at: r.get(n + 7)?,
     })
 }

@@ -56,6 +56,7 @@ use scrollrack_core::prices::{PricePoint, PriceSeries};
 use crate::card_grid::{self, CARD_ASPECT};
 use crate::catalog::{CardPage, Catalog};
 use crate::dialogs;
+use crate::foil::{FoilSource, Shine};
 use crate::friends::Friends;
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
 use crate::mana;
@@ -185,19 +186,48 @@ pub struct DeckSlot {
     pub slot: decks::Slot,
 }
 
+/// A card in a list.
+#[derive(Clone, PartialEq)]
+pub struct Listed {
+    pub card_id: String,
+    /// The finish it's listed in, if the list says.
+    pub finish: Option<Finish>,
+    /// What it's in if it's one of the cards of a deck of the user's.
+    pub slot: Option<decks::Slot>,
+}
+
+impl Listed {
+    /// Just a printing.
+    pub fn new(card_id: String) -> Self {
+        Listed {
+            card_id,
+            finish: None,
+            slot: None,
+        }
+    }
+
+    pub fn of_slot(slot: decks::Slot) -> Self {
+        Listed {
+            card_id: slot.card_id.clone(),
+            finish: slot.finish,
+            slot: Some(slot),
+        }
+    }
+}
+
 /// Where the card is in the list it was opened from.
 #[derive(Clone, PartialEq)]
 pub struct Steps {
     /// The card before it, and the one after it.
-    pub previous: Option<String>,
-    pub next: Option<String>,
+    pub previous: Option<Listed>,
+    pub next: Option<Listed>,
     /// Which one it is, from 0, and how many there are.
     pub at: usize,
     pub of: usize,
 }
 
 impl Steps {
-    fn to(&self, forward: bool) -> Option<&String> {
+    fn to(&self, forward: bool) -> Option<&Listed> {
         if forward { &self.next } else { &self.previous }.as_ref()
     }
 }
@@ -367,6 +397,8 @@ pub struct CardDetailView {
     near: HashMap<String, Near>,
     near_load: Option<Task<()>>,
     glide: Glide,
+    /// The image of the card shown, if it's foil.
+    shine: Option<Entity<Shine>>,
     /// Ends a swipe that nothing says the end of.
     swipe_end: Option<Task<()>>,
     /// The way of the step asked for as the images passed halfway.
@@ -485,6 +517,7 @@ impl CardDetailView {
             near: HashMap::new(),
             near_load: None,
             glide: Glide::default(),
+            shine: None,
             swipe_end: None,
             turning: None,
             travel: IMAGE_WIDTH * CARD_ASPECT,
@@ -510,11 +543,13 @@ impl CardDetailView {
         }
     }
 
-    /// Show a card, opened from deck slot `slot` (or from anywhere else).
+    /// Show a card, opened from deck slot `slot` (or from anywhere else). If
+    /// it's listed in a `finish`, that's the one picked.
     pub fn show_in(
         &mut self,
         id: &str,
         slot: Option<DeckSlot>,
+        finish: Option<Finish>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -525,11 +560,12 @@ impl CardDetailView {
             self.reveal = true;
         }
         if slot != self.slot {
-            if let Some(DeckSlot { slot, .. }) = &slot {
-                self.finish = slot.finish.unwrap_or_default();
-            }
             self.slot = slot;
             self.load_owned(cx);
+        }
+        if let Some(finish) = finish {
+            self.finish = finish;
+            self.price_hover = None;
         }
         self.show(id, cx);
         match self.turning.take() {
@@ -565,7 +601,7 @@ impl CardDetailView {
     }
 
     /// The card before or after this one, if there's one.
-    fn to(&self, forward: bool) -> Option<&String> {
+    fn to(&self, forward: bool) -> Option<&Listed> {
         self.steps.as_ref().and_then(|steps| steps.to(forward))
     }
 
@@ -597,7 +633,7 @@ impl CardDetailView {
             return;
         }
         let forward = self.glide.offset() > 0.;
-        let Some(to) = self.to(forward).cloned() else {
+        let Some(to) = self.to(forward).map(|card| card.card_id.clone()) else {
             return;
         };
         if self.turning.is_some() || self.glide.offset().abs() < HALFWAY {
@@ -845,8 +881,8 @@ impl CardDetailView {
         let Some(steps) = self.steps.as_ref().filter(|_| here) else {
             return;
         };
-        let ids = [&steps.next, &steps.previous].map(|id| id.clone());
-        let ids: Vec<String> = ids.into_iter().flatten().collect();
+        let cards = [&steps.next, &steps.previous].into_iter().flatten();
+        let ids: Vec<String> = cards.map(|card| card.card_id.clone()).collect();
         self.near.retain(|id, _| ids.contains(id));
         let missing: Vec<String> = (ids.into_iter())
             .filter(|id| !self.near.contains_key(id))
@@ -1015,6 +1051,12 @@ impl CardDetailView {
                                 (&mut this.slot, &owned.slot)
                             && context.slot.card_id == card.card_id
                         {
+                            // A printing that isn't made in the finish the
+                            // last one had changed it.
+                            if context.slot.finish != Some(card.finish) {
+                                this.finish = card.finish;
+                                this.price_hover = None;
+                            }
                             context.slot = card.slot();
                         }
                         this.owned = Some(owned);
@@ -1121,12 +1163,11 @@ impl CardDetailView {
             .map(CollectionEntry::slot)
     }
 
-    /// The finish picked. Foil stands in for etched on cards without that.
-    fn finish(&self) -> Finish {
-        let etched = matches!(&self.state, State::Loaded(page) if has_etched(page));
-        match self.finish {
-            Finish::Etched if !etched => Finish::Foil,
-            finish => finish,
+    /// The finish picked, or else one the card shown is made in.
+    pub fn finish(&self) -> Finish {
+        match &self.state {
+            State::Loaded(page) => finish_in(page, self.finish),
+            _ => self.finish,
         }
     }
 
@@ -1384,25 +1425,41 @@ impl CardDetailView {
                 .into_any_element()
         };
         let this = cx.entity().downgrade();
-        // Three only fit beside the price if they're close together.
-        let (labels, padding) = match has_etched(page) {
-            true => (&["Nonfoil", "Foil", "Etched"][..], px(6.)),
-            false => (&["Nonfoil", "Foil"][..], px(12.)),
+        let made_in = finishes(page);
+        let labels: Vec<&str> = (made_in.iter())
+            .map(|f| match f {
+                Finish::Nonfoil => "Nonfoil",
+                Finish::Foil => "Foil",
+                Finish::Etched => "Etched",
+            })
+            .collect();
+        let finishes = match labels[..] {
+            // There's nothing to pick.
+            [only] => h_flex()
+                .id("card-only-finish")
+                .h(ui::CONTROL_HEIGHT)
+                .px(px(12.))
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().muted)
+                .child(Label::new(only).text_xs().font_weight(FontWeight::SEMIBOLD))
+                .test_support()
+                .into_any_element(),
+            _ => ui::segmented_padded(
+                "card-finish",
+                &labels,
+                (made_in.iter().position(|f| *f == finish)).unwrap_or(0),
+                // Three only fit beside the price if they're close together.
+                if labels.len() > 2 { px(6.) } else { px(12.) },
+                move |i, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish = made_in[i];
+                        this.price_hover = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            ),
         };
-        let finishes = ui::segmented_padded(
-            "card-finish",
-            labels,
-            (Finish::ALL.iter().position(|f| *f == finish)).unwrap_or(0),
-            padding,
-            move |i, _, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.finish = Finish::ALL[i];
-                    this.price_hover = None;
-                    cx.notify();
-                });
-            },
-            cx,
-        );
         let over = format!("over {} days", self.price_period.days());
         v_flex()
             .pt_4()
@@ -1813,10 +1870,11 @@ impl CardDetailView {
     }
 
     /// The image of a card: which face that is, and it as decoded, if it's
-    /// there. It's downloaded if `wanted`.
+    /// there. A foil shines. It's downloaded if `wanted`.
     fn image(
         &mut self,
         card: &CardDetail,
+        finish: Finish,
         face: usize,
         wanted: bool,
         window: &mut Window,
@@ -1839,15 +1897,19 @@ impl CardDetailView {
                 false => (store.ready(&key)).map_or(ImageState::Loading, ImageState::Ready),
             })
         });
+        let foiling = card.foiling.on(finish);
         let mut decoded = |path, cx: &mut Context<Self>| {
-            self.decoded.update(cx, |cache, cx| {
-                cache.load(&Resource::Path(path), window, cx)?.ok()
+            self.decoded.update(cx, |cache, cx| match foiling {
+                Some(foiling) => cache.foiled(&(path, foiling), window, cx)?.ok(),
+                None => cache.load(&Resource::Path(path), window, cx)?.ok(),
             })
         };
-        let sharp = match &state {
-            Some(ImageState::Ready(path)) => decoded(path.clone(), cx),
+        let file = match &state {
+            Some(ImageState::Ready(path)) => Some(path.clone()),
             _ => None,
         };
+        let sharp = (file.clone()).and_then(|path| decoded(path, cx));
+        let foil = file.zip(foiling).filter(|_| sharp.is_some());
         // The one of the lists, until the sharper one is there.
         let image = sharp.or_else(|| {
             let rough = ImageKey::new(&card.id, face, ImageSize::Normal);
@@ -1855,7 +1917,29 @@ impl CardDetailView {
             decoded(rough, cx)
         });
         let missing = matches!(state, None | Some(ImageState::Unavailable));
-        Picture { image, missing }
+        Picture {
+            image,
+            foil,
+            missing,
+        }
+    }
+
+    /// The image of the card shown, if it's foil: one that reacts to the
+    /// pointer.
+    fn shine(
+        &mut self,
+        picture: &Picture,
+        radius: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Shine>> {
+        let same = |shine: &Entity<Shine>| Some(shine.read(cx).source()) == picture.foil.as_ref();
+        if !self.shine.as_ref().is_some_and(same) {
+            let of = picture.foil.clone().zip(picture.image.clone());
+            self.shine = of.map(|(source, still)| cx.new(|cx| Shine::new(source, still, cx)));
+        }
+        let shine = self.shine.clone()?;
+        shine.update(cx, |shine, _| shine.set_radius(radius));
+        Some(shine)
     }
 
     /// The image, and those of the cards before and after it as they go by.
@@ -1868,31 +1952,33 @@ impl CardDetailView {
     ) -> AnyElement {
         let height = width * CARD_ASPECT;
         self.travel = f32::from(height) + IMAGE_GAP;
+        let radius = width * 0.045;
         let offset = self.glide.offset();
-        let shown = self.image(card, self.face, true, window, cx);
+        let shown = self.image(card, self.finish(), self.face, true, window, cx);
+        let shine = self.shine(&shown, radius, cx);
         // Those beside it come after it, unless they're on their way.
         let wanted = shown.missing || shown.image.is_some() || offset != 0.;
         let mut pictures = vec![(0., shown)];
         for (place, forward) in [(-1., false), (1., true)] {
-            let Some(id) = self.to(forward) else { continue };
-            let near = (self.near.get(id)).map(|near| (near.state.clone(), near.face));
+            let Some(card) = self.to(forward) else {
+                continue;
+            };
+            let picked = card.finish.unwrap_or(self.finish);
+            let near = (self.near.get(&card.card_id)).map(|near| (near.state.clone(), near.face));
             let picture = match near {
                 Some((State::Loaded(page), face)) => {
-                    self.image(&page.card, face, wanted, window, cx)
+                    let finish = finish_in(&page, picked);
+                    self.image(&page.card, finish, face, wanted, window, cx)
                 }
-                Some(_) => Picture {
+                near => Picture {
                     image: None,
-                    missing: true,
-                },
-                None => Picture {
-                    image: None,
-                    missing: false,
+                    foil: None,
+                    missing: near.is_some(),
                 },
             };
             pictures.push((place, picture));
         }
         let theme = cx.theme();
-        let radius = width * 0.045;
         let pictures = pictures.into_iter().filter_map(|(place, picture)| {
             let away: f32 = place - offset;
             // Out of sight, but decoded by now.
@@ -1906,7 +1992,9 @@ impl CardDetailView {
                 .w(width)
                 .h(height)
                 .opacity(1. - away.abs());
+            let shine = shine.clone().filter(|_| place == 0.);
             Some(match picture.image {
+                Some(_) if shine.is_some() => frame.children(shine),
                 Some(image) => frame.child(
                     img(image)
                         .size_full()
@@ -2470,10 +2558,7 @@ impl CardDetailView {
         ));
         let theme = cx.theme();
         let radius = px(PRINTING_PICTURE * 0.045 + 1.);
-        let accent = match theme.mode.is_dark() {
-            true => theme.primary,
-            false => theme.primary_foreground,
-        };
+        let accent = preferences::accent_text(cx);
         let picture = div()
             .relative()
             .flex_none()
@@ -2780,10 +2865,30 @@ fn pile_order(pile: &Slot) -> (Option<usize>, Option<usize>, Option<String>) {
     )
 }
 
-/// Whether the printing comes etched, or there are at least prices of that.
-fn has_etched(page: &CardPage) -> bool {
-    page.card.finishes.contains(&Finish::Etched)
-        || page.prices.iter().any(|s| s.finish == Finish::Etched)
+/// The finish `picked`, or else one the card is made in: foil and etched stand
+/// in for each other.
+fn finish_in(page: &CardPage, picked: Finish) -> Finish {
+    let finishes = finishes(page);
+    let other = match picked {
+        Finish::Nonfoil => Finish::Nonfoil,
+        Finish::Foil => Finish::Etched,
+        Finish::Etched => Finish::Foil,
+    };
+    ([picked, other].into_iter())
+        .find(|f| finishes.contains(f))
+        .unwrap_or_else(|| Finish::usual(&finishes))
+}
+
+/// The finishes a card is made in. Without knowing, nonfoil and foil, and
+/// etched if there are prices for it.
+fn finishes(page: &CardPage) -> Vec<Finish> {
+    if !page.card.finishes.is_empty() {
+        return page.card.finishes.clone();
+    }
+    let etched = page.prices.iter().any(|s| s.finish == Finish::Etched);
+    (Finish::ALL.into_iter())
+        .filter(|f| *f != Finish::Etched || etched)
+        .collect()
 }
 
 fn faces_with_images(card: &CardDetail) -> Vec<&CardFace> {
@@ -2804,6 +2909,8 @@ fn faced_images_len(state: &State) -> usize {
 /// An image to draw.
 struct Picture {
     image: Option<Arc<RenderImage>>,
+    /// What it's made from, if it's a foil in its best resolution.
+    foil: Option<FoilSource>,
     /// Whether there's none to wait for.
     missing: bool,
 }

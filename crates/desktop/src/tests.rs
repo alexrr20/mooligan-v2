@@ -12,10 +12,12 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, OperatingSystem,
-    Pixels, PlatformInfo, PlatformInput, PlatformTarget, ScrollDelta, ScrollEvent, SharedString,
-    TestAppContext, TouchPhase, VisualTestContext, Window, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Hsla, Modifiers,
+    MouseButton, OperatingSystem, Pixels, PlatformInfo, PlatformInput, PlatformTarget, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, TestAppContext, TouchPhase, VisualTestContext, Window,
+    point, px, size,
 };
+use image::{Frame, Rgba, RgbaImage};
 use rusqlite::Connection;
 use scrollrack_core::bracket::Bracket;
 use scrollrack_core::buildable;
@@ -25,7 +27,7 @@ use scrollrack_core::deck_sites::{self, Having, Listing, SiteDeck};
 use scrollrack_core::decks::{self, DeckUpdate};
 use scrollrack_core::friends;
 use scrollrack_core::groups::{self, Kind};
-use scrollrack_core::model::{Board, Finish, Marketplace};
+use scrollrack_core::model::{Board, Finish, Foiling, Marketplace};
 use scrollrack_core::news::{self, Feed};
 use scrollrack_core::prices::Files;
 use scrollrack_core::refresh;
@@ -43,12 +45,14 @@ use scrollrack_core::sync::protocol::{
 use scrollrack_core::sync::testkit::{self, MemoryServer, card_id};
 use scrollrack_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
 use scrollrack_core::{catalog, db, settings};
+use scrollrack_foil::Light;
 
 use crate::app::{self, OpenUser, ScrollRackApp, Startup, Tab};
 use crate::buildable_view::DeckSource;
 use crate::catalog::Catalog;
 use crate::deck_editor::{DeckEditor, EditorEvent};
 use crate::dialogs::FetchDeck;
+use crate::foil::Shine;
 use crate::friends_view::FriendsView;
 use crate::image_cache;
 use crate::preferences::{self, Accent, Appearance, Preferences};
@@ -866,6 +870,8 @@ impl Drop for Ui<'_> {
 struct Setup {
     no_server: bool,
     signed_in: bool,
+    /// The account has no username, otherwise it's "myname".
+    no_username: bool,
     /// Runs on the database before the app opens it.
     data: Option<fn(&Connection)>,
     /// Likewise on the catalog.
@@ -890,6 +896,13 @@ struct Setup {
     broken_user: bool,
 }
 
+fn nameless() -> Setup {
+    Setup {
+        no_username: true,
+        ..Setup::default()
+    }
+}
+
 fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -900,6 +913,7 @@ fn open(cx: &mut TestAppContext, setup: Setup) -> Ui<'_> {
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = TokenStore::Files(dir.clone());
     let fake = Arc::new(Fake::default());
+    fake.world(|w| w.profile.username = (!setup.no_username).then(|| "myname".into()));
 
     let files =
         (setup.cards.is_some()).then(|| (dir.join("catalog.sqlite"), dir.join("user.sqlite")));
@@ -1225,10 +1239,20 @@ impl Ui<'_> {
         let (app, id) = (self.app.clone(), id.to_string());
         self.window
             .update(self.cx, |_, window, cx| {
-                app.update(cx, |app, cx| app.open_card(&id, None, window, cx))
+                app.update(cx, |app, cx| app.open_card(&id, None, None, window, cx))
             })
             .unwrap();
         self.frame();
+    }
+
+    /// The finish picked for the price of the open card.
+    fn finish(&mut self) -> Finish {
+        self.frame();
+        let app = self.app.clone();
+        self.cx.update(|cx| {
+            let card = app.read(cx).detail().unwrap();
+            card.read(cx).finish()
+        })
     }
 
     /// The card that's open, if there's one.
@@ -1598,6 +1622,8 @@ fn signing_in(cx: &mut TestAppContext) {
     );
     let other = Other::new(&ui.fake);
     other.edit(|c| decks::create_deck(c, "From afar", None).unwrap());
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
     ui.open_account();
     ui.click("account-send-code");
     assert_eq!(ui.fake.take(), [""; 0], "no address yet");
@@ -1655,6 +1681,8 @@ fn conflict(cx: &mut TestAppContext) -> Ui<'_> {
     );
     Other::new(&ui.fake).edit(|c| add_cards(c, 3));
     ui.fake.set(|s| s.copies = 3);
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
     ui.enter_code();
     ui.sees("2 cards here, 3 cards in the account");
     ui.sees("every card ends up doubled");
@@ -1687,6 +1715,182 @@ fn signing_in_using_the_accounts(cx: &mut TestAppContext) {
     assert_eq!(ui.copies(), 3);
     let other = Other::new(&ui.fake);
     assert_eq!(testkit::collection_of(&other.conn).values().sum::<i64>(), 3);
+}
+
+#[gpui_kit::test]
+fn a_new_account_is_asked_for_a_username(cx: &mut TestAppContext) {
+    let mut ui = open(cx, nameless());
+    ui.fake.person("taken");
+    ui.resize(app::MIN_WINDOW_WIDTH, 480.);
+    ui.enter_code();
+    ui.sees("Pick a username");
+    assert!(ui.bounds("account-leave").bottom() <= px(480.));
+    assert!(ui.signed_in());
+    assert!(!ui.has("settings-button"), "before anything else");
+    ui.wait(10.);
+    ui.fake.take_social();
+
+    // It has the focus.
+    ui.press("enter");
+    ui.input("no way!");
+    ui.press("enter");
+    ui.sees("Usernames are 3 to 20 letters, digits or _, starting with a letter");
+    assert_eq!(ui.fake.take_social(), [""; 0], "checked here first");
+    ui.press("secondary-a");
+    ui.input("taken");
+    ui.press("enter");
+    ui.sees("That username is taken");
+    ui.press("secondary-a");
+    ui.input(" Alex_1 ");
+    ui.click("account-username");
+    assert_eq!(ui.fake.take_social(), ["profile", "profile", "social"]);
+    ui.sees_no("Pick a username");
+    ui.sees(EMAIL);
+    ui.press("escape");
+    ui.friends_tab();
+    ui.sees("alex_1");
+    ui.sees_no("Choose a username");
+}
+
+#[gpui_kit::test]
+fn an_account_has_to_have_a_username(cx: &mut TestAppContext) {
+    let mut ui = open(cx, nameless());
+    ui.enter_code();
+    ui.sees("Pick a username");
+    ui.press("escape");
+    ui.sees("Pick a username");
+    assert!(!ui.has("account-cancel"));
+    // Without the server, the way out.
+    ui.fake.set(|s| s.offline = true);
+    ui.input("alex_1");
+    ui.press("enter");
+    ui.sees("Can't reach the server");
+    ui.click("account-leave");
+    assert!(!ui.signed_in());
+    ui.sees_no("Pick a username");
+    assert!(ui.has("settings-button"));
+    ui.wait(1000.);
+    ui.sees_no("Pick a username");
+}
+
+#[gpui_kit::test]
+fn a_username_is_asked_for_at_the_start(cx: &mut TestAppContext) {
+    let setup = Setup {
+        signed_in: true,
+        ..nameless()
+    };
+    let mut ui = open(cx, setup);
+    ui.sees("Pick a username");
+    ui.input("alex_1");
+    ui.press("enter");
+    ui.sees_no("Pick a username");
+    assert!(ui.has("settings-button") && !ui.has("dialog"));
+    ui.wait(200.);
+    ui.sees_no("Pick a username");
+}
+
+#[gpui_kit::test]
+fn a_username_from_another_device_will_do(cx: &mut TestAppContext) {
+    let setup = Setup {
+        signed_in: true,
+        ..nameless()
+    };
+    let mut ui = open(cx, setup);
+    ui.sees("Pick a username");
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
+    ui.wait(60.);
+    ui.sees_no("Pick a username");
+}
+
+/// Signed in without a username, which isn't confirmed yet: the server could
+/// only be reached after the start.
+fn unconfirmed(cx: &mut TestAppContext, data: Option<fn(&Connection)>) -> Ui<'_> {
+    let setup = Setup {
+        signed_in: true,
+        cached_friends: true,
+        offline: true,
+        data,
+        ..nameless()
+    };
+    let ui = open(cx, setup);
+    ui.fake.set(|s| s.offline = false);
+    ui
+}
+
+#[gpui_kit::test]
+fn a_missing_username_is_confirmed_first(cx: &mut TestAppContext) {
+    let mut ui = unconfirmed(cx, None);
+    ui.wait(1.);
+    ui.sees_no("Pick a username");
+    ui.wait(60.);
+    ui.sees("Pick a username");
+}
+
+#[gpui_kit::test]
+fn a_username_that_cannot_be_read_is_not_missing(cx: &mut TestAppContext) {
+    // What a refresh stores can't be read back.
+    let unreadable = |conn: &Connection| {
+        conn.execute_batch(
+            "CREATE TRIGGER unreadable AFTER INSERT ON social_profile BEGIN
+                 UPDATE social_profile SET refreshed_at = 'never';
+             END",
+        )
+        .unwrap();
+    };
+    let mut ui = unconfirmed(cx, None);
+    ui.db(unreadable);
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
+    ui.wait(60.);
+    let stored = "SELECT username FROM social_profile";
+    let stored: Option<String> = ui.db(|c| c.query_row(stored, [], |r| r.get(0)).unwrap());
+    assert_eq!(stored.as_deref(), Some("myname"), "it was refreshed");
+    ui.sees_no("Pick a username");
+}
+
+#[gpui_kit::test]
+fn a_username_waits_for_what_is_being_done(cx: &mut TestAppContext) {
+    let setup = Setup {
+        signed_in: true,
+        offline: true,
+        ..nameless()
+    };
+    let mut ui = open(cx, setup);
+    ui.fake.set(|s| s.offline = false);
+    ui.click("new-deck");
+    ui.wait(60.);
+    ui.sees_no("Pick a username");
+    ui.press("escape");
+    ui.wait(60.);
+    ui.sees("Pick a username");
+}
+
+#[gpui_kit::test]
+fn signing_in_works_without_knowing_the_username(cx: &mut TestAppContext) {
+    let mut ui = open(cx, nameless());
+    ui.fake.world(|w| w.refuse = Some(ErrorCode::Internal));
+    ui.enter_code();
+    assert!(ui.signed_in());
+    ui.sees_no("Pick a username");
+    ui.sees(EMAIL);
+    ui.press("escape");
+    ui.fake.world(|w| w.refuse = None);
+    ui.wait(60.);
+    ui.sees("Pick a username");
+}
+
+#[gpui_kit::test]
+fn signed_out_while_choosing_a_username(cx: &mut TestAppContext) {
+    let mut ui = open(cx, nameless());
+    ui.enter_code();
+    ui.sees("Pick a username");
+    ui.fake.world(|w| w.refuse = Some(ErrorCode::Unauthorized));
+    ui.input("alex_1");
+    ui.press("enter");
+    assert!(!ui.signed_in());
+    ui.sees_no("Pick a username");
+    assert!(ui.has("settings-button"));
 }
 
 #[gpui_kit::test]
@@ -3031,6 +3235,23 @@ fn the_button_fits_the_smallest_window(cx: &mut TestAppContext) {
     }
 }
 
+/// Windows would take a press in the area that drags the window for itself.
+/// Here, dragging the window panics as the test platform can't.
+#[gpui_kit::test]
+fn the_tabs_do_not_drag_the_window(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    let tab = ui.bounds(("tabs", 1usize));
+    // Between two tabs, as the tabs themselves ignore drags anyway.
+    let gap = point(tab.left() - px(1.), tab.center().y);
+    let mut cx = VisualTestContext::from_window(ui.window, ui.cx);
+    cx.simulate_mouse_down(gap, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        point(gap.x, gap.y + px(3.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+}
+
 #[gpui_kit::test]
 fn exporting_the_account(cx: &mut TestAppContext) {
     let mut ui = signed_in(cx);
@@ -3190,12 +3411,26 @@ fn friends_are_fetched_after_every_sync(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn choosing_a_username(cx: &mut TestAppContext) {
+fn the_friends_tab_leads_to_a_username(cx: &mut TestAppContext) {
+    let mut ui = unconfirmed(cx, None);
+    ui.friends_tab();
+    ui.sees("Pick a username");
+    ui.input("alex_1");
+    ui.press("enter");
+    ui.sees("alex_1");
+    ui.sees("Friends (0)");
+}
+
+#[gpui_kit::test]
+fn changing_the_username(cx: &mut TestAppContext) {
     let mut ui = signed_in(cx);
     ui.fake.person("taken");
     ui.friends_tab();
-    ui.sees("Choose a username");
+    ui.sees("myname");
+    assert!(ui.has("friends-visibility"));
+    ui.sees("Your collection and groups are private");
     ui.fake.take_social();
+    ui.click("friends-change-username");
     ui.type_into(FriendsView::username_box, "no way!");
     ui.sees("Usernames are 3 to 20 letters, digits or _, starting with a letter");
     assert_eq!(ui.fake.take_social(), [""; 0], "checked here first");
@@ -3204,12 +3439,10 @@ fn choosing_a_username(cx: &mut TestAppContext) {
     assert_eq!(ui.fake.take_social(), ["profile"]);
     ui.type_into(FriendsView::username_box, " Alex_1 ");
     assert_eq!(ui.fake.take_social(), ["profile", "social"]);
-    ui.sees_no("Choose a username");
     ui.sees("alex_1");
-    assert!(ui.has("friends-visibility"));
-    ui.sees("Your collection and groups are private");
+    ui.sees_no("myname");
 
-    // And changed later.
+    // And again.
     ui.click("friends-change-username");
     ui.type_into(FriendsView::username_box, "taken");
     ui.sees("That username is taken");
@@ -3521,7 +3754,9 @@ fn owners_are_never_those_of_another_card(cx: &mut TestAppContext) {
     let detail = ui
         .window
         .update(ui.cx, |_, window, cx| {
-            app.update(cx, |app, cx| app.open_card(&card_id(4), None, window, cx));
+            app.update(cx, |app, cx| {
+                app.open_card(&card_id(4), None, None, window, cx)
+            });
             app.read(cx).detail().unwrap()
         })
         .unwrap();
@@ -4625,6 +4860,59 @@ fn an_open_card_fits_the_window(cx: &mut TestAppContext) {
     }
 }
 
+/// The light on a foil goes where the pointer is and back again, over a few
+/// frames, and then nothing is painted anymore.
+#[gpui_kit::test]
+fn the_light_on_a_foil_follows_the_pointer(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("scrollrack-foil-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.png");
+    let card = RgbaImage::from_pixel(50, 70, Rgba([90, 120, 60, 255]));
+    card.save(&path).unwrap();
+    let still = Arc::new(RenderImage::new(vec![Frame::new(card)]));
+    cx.update(gpui_kit::init);
+
+    let source = (Arc::from(path), Foiling::Traditional);
+    let (shine, cx) = cx.add_window_view(|_, cx| Shine::new(source, still, cx));
+    let frames = |cx: &mut VisualTestContext, count: usize| {
+        for _ in 0..count {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.run_until_parked();
+        }
+        shine.read_with(cx, |shine, _| (shine.light(), shine.is_lit()))
+    };
+    let point_at = |cx: &mut VisualTestContext, x: f32, y: f32| {
+        let card = cx.update(|window, _| window.find("card-foil").bounds());
+        let at = card.origin + point(card.size.width * x, card.size.height * y);
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+    };
+    assert_eq!(frames(cx, 3), (Light::REST, false));
+
+    point_at(cx, 0.75, 0.5);
+    let (light, lit) = frames(cx, 4);
+    assert!(Light::REST.x < light.x && light.x < 0.75, "{light:?}");
+    assert!(lit);
+    let (light, lit) = frames(cx, 100);
+    assert!((light.x - 0.75).abs() < 0.01, "{light:?}");
+    assert!((light.y - 0.5).abs() < 0.01, "{light:?}");
+    assert!(lit);
+
+    // Off the card.
+    cx.simulate_mouse_move(point(px(-5.), px(-5.)), None, Modifiers::default());
+    assert_eq!(frames(cx, 100), (Light::REST, false));
+
+    // Turned off while the light is on its way.
+    point_at(cx, 0.75, 0.5);
+    assert!(frames(cx, 4).1);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    assert_eq!(frames(cx, 1), (Light::REST, false));
+    assert_eq!(frames(cx, 10), (Light::REST, false));
+    point_at(cx, 0.75, 0.5);
+    assert_eq!(frames(cx, 10), (Light::REST, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A notch of a wheel over the image is one card, and a trackpad moves it
 /// along.
 #[gpui_kit::test]
@@ -4880,6 +5168,161 @@ fn another_printing_keeps_its_place(cx: &mut TestAppContext) {
     ui.sees_no("Back to overview");
 }
 
+/// Card A nonfoil and in foil, and Card B nonfoil.
+fn foil_cards(conn: &Connection) {
+    some_cards(conn);
+    let foil = Slot {
+        finish: Finish::Foil,
+        ..Slot::new(card_id(0))
+    };
+    collection::add(conn, &foil, 1).unwrap();
+}
+
+/// Nothing is downloaded in tests, so there are no pictures to show it.
+#[gpui_kit::test]
+fn a_tile_without_a_picture_names_the_finish(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(foil_cards),
+            ..Setup::default()
+        },
+    );
+    let deck = ui.db(|c| {
+        let deck = decks::create_deck(c, "Burn", None).unwrap();
+        let slot = decks::Slot::new(Board::Main, card_id(0));
+        decks::add_card(c, &deck.id, &slot, 1).unwrap();
+        decks::set_finish(c, &deck.id, &slot, Finish::Foil, 1).unwrap();
+        deck.id
+    });
+    let remove = |ui: &mut Ui| {
+        ui.edit(|c| {
+            c.execute("DELETE FROM cards", []).unwrap();
+        });
+        ui.frame();
+    };
+    ui.collection_tab();
+    ui.click_id(("collection-layout", 2usize));
+    ui.sees("Foil");
+    ui.open_deck(&deck);
+    ui.click_id(("deck-layout", 2usize));
+    ui.sees("Foil");
+
+    // Nor is there one of a card that left the catalog.
+    remove(&mut ui);
+    ui.sees("Foil");
+    ui.collection_tab();
+    ui.sees("Foil");
+}
+
+#[gpui_kit::test]
+fn a_card_of_the_collection_opens_in_its_finish(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(foil_cards),
+            ..Setup::default()
+        },
+    );
+    let page = ui.db(|c| collection::list(c, &ListOptions::default()).unwrap());
+    let rows: Vec<_> = (page.entries.iter())
+        .map(|e| (format!("collection-entry-{}", e.id), e.finish))
+        .collect();
+    let finishes: Vec<_> = rows.iter().map(|r| r.1).collect();
+    assert_eq!(finishes, [Finish::Nonfoil, Finish::Foil, Finish::Nonfoil]);
+    ui.collection_tab();
+    for (row, finish) in &rows {
+        ui.click(row);
+        assert_eq!(ui.finish(), *finish);
+        ui.press("escape");
+    }
+
+    // From one to the next too, whatever was picked to look at.
+    ui.click(&rows[0].0);
+    ui.sees("1 of 3");
+    ui.click_id(("card-finish", 1usize));
+    ui.press("down");
+    ui.sees("2 of 3");
+    assert_eq!((ui.card(), ui.finish()), (Some(card_id(0)), Finish::Foil));
+    ui.press("down");
+    ui.sees("3 of 3");
+    assert_eq!(
+        (ui.card(), ui.finish()),
+        (Some(card_id(2)), Finish::Nonfoil)
+    );
+    ui.press("up");
+    assert_eq!((ui.card(), ui.finish()), (Some(card_id(0)), Finish::Foil));
+
+    // Without its foil copy it goes on from the others.
+    ui.click("owned-remove");
+    ui.sees("1 of 2");
+    assert_eq!(ui.steps(), [Some(false), Some(true)]);
+}
+
+/// Two printings of Card A, of which the second isn't made in foil.
+fn one_in_foil(conn: &Connection) {
+    conn.execute(
+        "UPDATE cards SET oracle_id = 'same',
+             finishes = iif(id = ?1, '[\"nonfoil\",\"foil\"]', '[\"nonfoil\"]')
+         WHERE id IN (?1, ?2)",
+        [card_id(0), card_id(1)],
+    )
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_card_of_a_deck_opens_in_its_finish(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(one_in_foil),
+            // The user's data has a catalog of its own here.
+            data: Some(|conn| {
+                one_in_foil(conn);
+                let deck = decks::create_deck(conn, "Burn", None).unwrap();
+                let slot = decks::Slot::new(Board::Main, card_id(0));
+                decks::add_card(conn, &deck.id, &slot, 2).unwrap();
+                decks::set_finish(conn, &deck.id, &slot, Finish::Foil, 1).unwrap();
+            }),
+            ..Setup::default()
+        },
+    );
+    let deck = ui.db(|c| decks::list_decks(c).unwrap().remove(0).deck.id);
+    ui.open_deck(&deck);
+    let row = format!("row-main-{}", card_id(0));
+    ui.click(&row);
+    assert_eq!(ui.finish(), Finish::Nonfoil);
+    ui.press("escape");
+    ui.click(&format!("{row}-foil"));
+    assert_eq!(ui.finish(), Finish::Foil);
+
+    ui.click(&format!("printing-{}", card_id(1)));
+    assert_eq!(ui.finish(), Finish::Nonfoil, "there's no other");
+    ui.click(&format!("printing-{}", card_id(0)));
+    assert_eq!(ui.finish(), Finish::Foil, "it was just looked at");
+    ui.click(&format!("printing-{}", card_id(1)));
+    ui.click("use-printing");
+    assert!(finishes_in(&ui, &deck).contains(&(1, Finish::Nonfoil, 1)));
+    assert_eq!(ui.finish(), Finish::Nonfoil);
+}
+
+#[gpui_kit::test]
+fn a_card_of_someones_deck_opens_in_its_finish(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    let mut card = String::new();
+    ui.fake.world(|w| {
+        let (deck, _) = (w.decks.iter_mut())
+            .find(|(d, _)| d.deck.name == "Affinity")
+            .unwrap();
+        deck.cards[0].finish = "foil".into();
+        card = deck.cards[0].card_id.clone();
+    });
+    let affinity = tile(&ui, "carol", "Affinity");
+    ui.click(&affinity);
+    ui.click(&format!("row-main-{card}-foil"));
+    assert_eq!((ui.card(), ui.finish()), (Some(card), Finish::Foil));
+}
+
 #[gpui_kit::test]
 fn a_printing_added_to_the_collection_is_listed(cx: &mut TestAppContext) {
     let mut ui = open(
@@ -4948,6 +5391,57 @@ fn etched_copies_count_without_prices(cx: &mut TestAppContext) {
     ui.sees("This printing: 1 etched foil");
     ui.click("owned-remove");
     ui.sees("None of this printing");
+}
+
+#[gpui_kit::test]
+fn only_the_finishes_of_a_card_show(cx: &mut TestAppContext) {
+    fn finishes(conn: &Connection) {
+        for (i, finishes) in [
+            (0, r#"["foil"]"#),
+            (1, r#"["nonfoil"]"#),
+            (2, r#"["nonfoil","etched"]"#),
+        ] {
+            conn.execute(
+                "UPDATE cards SET usd = 1, usd_foil = 5, finishes = ?2 WHERE id = ?1",
+                [&card_id(i), finishes],
+            )
+            .unwrap();
+        }
+    }
+    let mut ui = open(
+        cx,
+        Setup {
+            catalog: Some(finishes),
+            // The user's data has a catalog of its own here.
+            data: Some(finishes),
+            ..Setup::default()
+        },
+    );
+    // One is all there is: its price shows, and there's nothing to pick.
+    ui.open_card(&card_id(0));
+    assert_eq!(ui.finish(), Finish::Foil);
+    assert!(ui.has("card-only-finish") && !ui.has_id(("card-finish", 0usize)));
+    ui.sees("$5.00");
+    ui.sees_no("Nonfoil");
+    ui.click("owned-add");
+    ui.sees("This printing: 1 foil");
+
+    // What's picked is still nonfoil.
+    ui.click(&format!("printing-{}", card_id(1)));
+    assert_eq!(ui.finish(), Finish::Nonfoil);
+    assert!(ui.has("card-only-finish") && !ui.has_id(("card-finish", 0usize)));
+    ui.sees("$1.00");
+    ui.click("owned-add");
+    ui.sees("This printing: 1 nonfoil");
+    ui.press("escape");
+
+    // The second of two can be etched.
+    ui.open_card(&card_id(2));
+    assert!(!ui.has("card-only-finish") && !ui.has_id(("card-finish", 2usize)));
+    ui.click_id(("card-finish", 1usize));
+    assert_eq!(ui.finish(), Finish::Etched);
+    ui.click("owned-add");
+    ui.sees("This printing: 1 etched foil");
 }
 
 /// Card A costs more etched, and is made of two halves.
@@ -5288,7 +5782,7 @@ fn choosing_an_avatar_and_a_banner(cx: &mut TestAppContext) {
         },
     );
     ui.open_profile();
-    ui.sees("Your profile");
+    ui.sees("myname");
     assert_eq!(ui.pictures(), Some([None, None]));
 
     // From the cards they have, without searching.
@@ -5498,6 +5992,24 @@ fn settings_open_with_the_gear_and_a_key(cx: &mut TestAppContext) {
     assert_eq!(ui.tab(), Tab::Settings);
     // Nothing was picked, so nothing is saved.
     assert_eq!(ui.saved("accent"), None);
+}
+
+/// Such as the price of the printing that's shown.
+#[gpui_kit::test]
+fn text_in_the_accent_can_be_read(cx: &mut TestAppContext) {
+    let mut ui = open(cx, Setup::default());
+    ui.click("settings-button");
+    for appearance in [1usize, 2] {
+        ui.click_id(("settings-appearance", appearance));
+        for accent in Accent::ALL {
+            ui.click(&format!("accent-{}", accent.key()));
+            let (text, background) = ui
+                .cx
+                .update(|cx| (preferences::accent_text(cx), cx.theme().background));
+            let contrast = preferences::contrast(text.into(), background.into());
+            assert!(contrast >= 4.5, "{} {appearance}: {contrast}", accent.key());
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -6405,7 +6917,17 @@ fn a_deck_is_made_public_and_private_again(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_public_deck_needs_a_username(cx: &mut TestAppContext) {
-    let (mut ui, _, deck) = with_deck(cx);
+    let mut ui = unconfirmed(
+        cx,
+        Some(|c| {
+            decks::create_deck(c, "Burn", None).unwrap();
+        }),
+    );
+    let deck: String = ui.db(|c| {
+        c.query_row("SELECT id FROM decks", [], |r| r.get(0))
+            .unwrap()
+    });
+    ui.open_deck(&deck);
     ui.fake.person("bob");
     ui.pick("deck-visibility", 2);
     assert!(!ui.has("ok"));
@@ -6679,10 +7201,9 @@ fn the_owner_can_delete_any_comment(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn commenting_needs_a_username(cx: &mut TestAppContext) {
-    let mut ui = signed_in(cx);
+    let mut ui = unconfirmed(cx, None);
     ui.fake.person("bob");
     ui.fake.publishes("bob", "Elves", &[], stats(0, 0, 0));
-    ui.wait(60.);
     ui.click("public-decks");
     let elves = tile(&ui, "bob", "Elves");
     ui.click(&elves);
@@ -6780,6 +7301,27 @@ fn a_deck_lists_its_combos(cx: &mut TestAppContext) {
     ui.sees("In this deck · 2");
     ui.sees_no("One card away");
     assert_eq!(site.0.load(Ordering::SeqCst), 2, "without asking again");
+}
+
+/// The deck's printing left the catalog, so its combos show another.
+#[gpui_kit::test]
+fn a_combo_has_the_finish_of_the_deck(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    let store = ui.dir.join("spellbook.sqlite");
+    let site = Arc::new(Spellbook(AtomicU32::new(1)));
+    ui.cx.update(|cx| crate::combos::init(site, store, cx));
+    ui.edit(|c| {
+        let slot = decks::Slot::new(Board::Main, card_id(0));
+        decks::set_finish(c, &deck, &slot, Finish::Foil, 2).unwrap();
+        let gone = "DELETE FROM cards WHERE id = ?1";
+        assert_eq!(c.execute(gone, [card_id(0)]).unwrap(), 1);
+    });
+    ui.open_deck(&deck);
+    ui.click_id(("deck-pane", 2usize));
+    ui.click("combos-update");
+    ui.sees("In this deck · 1");
+    ui.click(&format!("piece-one-{}", card_id(1)));
+    assert_eq!((ui.card(), ui.finish()), (Some(card_id(1)), Finish::Foil));
 }
 
 /// Card B is one.

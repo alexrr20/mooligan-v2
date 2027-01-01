@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::art::{self, Art};
 use crate::bracket::Bracket;
-use crate::cards::{SUMMARY_COLUMNS, summary_row};
+use crate::cards::{SUMMARY_COLUMNS, SUMMARY_LEN, summary_row};
 use crate::decklist::{
     self, ExportEntry, Exported, ImportReport, ParsedList, Resolved, ResolvedEntry, Style,
 };
@@ -1114,17 +1114,18 @@ fn facts_row(r: &Row) -> rusqlite::Result<Option<CardFacts>> {
     if r.get::<_, Option<String>>(0)?.is_none() {
         return Ok(None);
     }
+    let n = SUMMARY_LEN;
     Ok(Some(CardFacts {
         summary: summary_row(r)?,
-        cmc: r.get(17)?,
-        colors: r.get(18)?,
-        color_identity: r.get(19)?,
-        finishes: Finish::list(&r.get::<_, String>(20)?),
+        cmc: r.get(n)?,
+        colors: r.get(n + 1)?,
+        color_identity: r.get(n + 2)?,
+        finishes: Finish::list(&r.get::<_, String>(n + 3)?),
     }))
 }
 
 /// Number of columns [`facts_columns`] selects.
-const FACTS_LEN: usize = 21;
+const FACTS_LEN: usize = SUMMARY_LEN + 4;
 
 /// Facts of an Oracle card's default printing, for slots whose printing
 /// has left the catalog. Rare, so one query per such slot is fine.

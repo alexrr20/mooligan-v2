@@ -6984,11 +6984,20 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui-kit",
+ "image",
  "rusqlite",
  "scrollrack-core",
+ "scrollrack-foil",
  "serde_json",
  "ureq",
  "velopack",
+]
+
+[[package]]
+name = "scrollrack-foil"
+version = "0.1.0"
+dependencies = [
+ "scrollrack-core",
 ]
 
 [[package]]

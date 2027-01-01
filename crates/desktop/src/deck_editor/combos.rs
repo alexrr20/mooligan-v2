@@ -14,10 +14,11 @@ use gpui_kit::{
 use scrollrack_core::combos::{Combo, Found, Info, Lack, Near, SITE_URL};
 use scrollrack_core::date;
 use scrollrack_core::decks::Slot;
-use scrollrack_core::model::{Board, CardSummary};
+use scrollrack_core::model::{Board, CardSummary, Finish};
 
 use super::DeckEditor;
 use super::cards::PADDING;
+use crate::card_detail::Listed;
 use crate::card_grid;
 use crate::combos::Combos;
 use crate::mana;
@@ -391,7 +392,9 @@ impl DeckEditor {
 
     /// A card, as one of what `of` is about.
     fn render_piece(&self, of: &str, card: &CardSummary, cx: &mut Context<Self>) -> AnyElement {
-        let picture = card_grid::picture(card, px(CARD_WIDTH), &self.images, &self.decoded, cx);
+        let finish = self.finish_of(&card.id).unwrap_or_default();
+        let (images, decoded) = (&self.images, &self.decoded);
+        let picture = card_grid::picture(card, finish, px(CARD_WIDTH), images, decoded, cx);
         let ring = cx.theme().ring;
         let selected = self.selected.as_deref() == Some(card.id.as_str());
         let id = card.id.clone();
@@ -399,7 +402,13 @@ impl DeckEditor {
             .id(ElementId::Name(format!("piece-{of}-{id}").into()))
             .flex_none()
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_card(id.clone(), None, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let card = Listed {
+                    finish: this.finish_of(&id),
+                    ..Listed::new(id.clone())
+                };
+                this.open_card(card, cx)
+            }))
             .child(match selected {
                 true => picture.border_color(ring),
                 false => picture,
@@ -419,6 +428,7 @@ impl DeckEditor {
                 .flex_none()
                 .child(card_grid::unknown(
                     format!("Any {name}"),
+                    Finish::Nonfoil,
                     px(CARD_WIDTH),
                     cx,
                 ))

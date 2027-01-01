@@ -50,6 +50,7 @@ use self::combos::ComboPane;
 use self::comments::Comments;
 use self::primer::Draft;
 use self::social::Standing;
+use crate::card_detail::Listed;
 use crate::catalog::{Catalog, SearchError};
 use crate::combos::Combos;
 use crate::deck_name::DeckNameEdit;
@@ -145,11 +146,8 @@ pub enum EditorEvent {
     Back,
     /// Open the user's deck with this id: the preview was made one.
     Open(String),
-    /// Show a card; `slot` is the deck slot it came from.
-    OpenCard {
-        card_id: String,
-        slot: Option<Slot>,
-    },
+    /// Show a card.
+    OpenCard(Listed),
 }
 
 enum State {
@@ -332,7 +330,7 @@ impl DeckEditor {
 
     /// The cards listed along with one that was opened, in order. `slot` says
     /// whether it was opened as one of the deck's.
-    pub fn listed(&self, card_id: &str, slot: bool, cx: &App) -> Vec<(String, Option<Slot>)> {
+    pub fn listed(&self, card_id: &str, slot: bool, cx: &App) -> Vec<Listed> {
         let State::Loaded(page) = &self.state else {
             return Vec::new();
         };
@@ -347,7 +345,7 @@ impl DeckEditor {
                 _ => Vec::new(),
             };
             if let Some(ids) = [found, tokens].into_iter().find(|ids| has(ids)) {
-                return ids.into_iter().map(|id| (id, None)).collect();
+                return ids.into_iter().map(Listed::new).collect();
             }
             // Those of a preview have no slots.
             if self.editable() {
@@ -355,8 +353,29 @@ impl DeckEditor {
             }
         }
         self.arranged(page, cx)
-            .map(|card| (card.card_id.clone(), slot.then(|| card.slot())))
+            .map(|card| self.as_listed(card.slot()))
             .collect()
+    }
+
+    /// A card of the deck. Its slot is for changing it, so a deck that can't
+    /// be has none.
+    fn as_listed(&self, slot: Slot) -> Listed {
+        let mut card = Listed::of_slot(slot);
+        card.slot = card.slot.filter(|_| self.editable());
+        card
+    }
+
+    /// The finish the deck has a printing in, if it has it. Or has one that
+    /// left the catalog, which this one is shown for.
+    fn finish_of(&self, card_id: &str) -> Option<Finish> {
+        let State::Loaded(page) = &self.state else {
+            return None;
+        };
+        let cards = &page.list.cards;
+        let shown = |c: &&DeckCard| c.card.as_ref().is_some_and(|c| c.id == card_id);
+        (cards.iter().find(|c| c.card_id == card_id))
+            .or_else(|| cards.iter().find(shown))
+            .map(|c| c.finish)
     }
 
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {
@@ -845,11 +864,9 @@ impl DeckEditor {
         }
     }
 
-    fn open_card(&mut self, card_id: String, slot: Option<Slot>, cx: &mut Context<Self>) {
-        // A slot is for changing it.
-        let slot = slot.filter(|_| self.editable());
-        self.selected = Some(card_id.clone());
-        cx.emit(EditorEvent::OpenCard { card_id, slot });
+    fn open_card(&mut self, card: Listed, cx: &mut Context<Self>) {
+        self.selected = Some(card.card_id.clone());
+        cx.emit(EditorEvent::OpenCard(card));
         cx.notify();
     }
 

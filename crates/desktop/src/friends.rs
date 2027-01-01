@@ -30,6 +30,9 @@ pub struct Friends {
     /// showing it reload.
     revision: u64,
     refreshing: bool,
+    /// The last refresh went through: the snapshot is what the server says,
+    /// not just what was kept.
+    confirmed: bool,
     /// Refresh once more when the running one is done.
     again: bool,
     /// Why the last refresh failed; cleared by one that works.
@@ -37,6 +40,7 @@ pub struct Friends {
     /// Goes up on every sign-in and sign-out, to recognise results from
     /// before.
     epoch: u64,
+    /// The snapshot being read.
     load: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -60,6 +64,7 @@ impl Friends {
             snapshot: None,
             revision: 0,
             refreshing: false,
+            confirmed: false,
             again: false,
             failure: None,
             epoch: 0,
@@ -86,6 +91,17 @@ impl Friends {
     /// The signed-in account's username, once it has one and it's known here.
     pub fn username(&self) -> Option<&str> {
         self.snapshot()?.profile.username.as_deref()
+    }
+
+    /// Whether the signed-in account has no username, for certain: what's kept
+    /// here could be from before one was picked on another device.
+    pub fn needs_username(&self) -> bool {
+        self.confirmed
+            && !self.refreshing
+            && self.load.is_none()
+            && self
+                .snapshot()
+                .is_some_and(|s| s.profile.username.is_none())
     }
 
     /// What was last fetched; `None` while signed out or before the first
@@ -117,6 +133,7 @@ impl Friends {
         self.snapshot = None;
         self.failure = None;
         self.refreshing = false;
+        self.confirmed = false;
         self.again = false;
         self.load = None;
         // Signing out deleted what was here; signing in shows what's kept.
@@ -143,9 +160,14 @@ impl Friends {
                 if epoch != this.epoch {
                     return;
                 }
+                this.load = None;
                 match result {
                     Ok(snapshot) => this.snapshot = snapshot,
-                    Err(e) => eprintln!("friends: can't read them: {e}"),
+                    Err(e) => {
+                        // The snapshot is still the one from before.
+                        this.confirmed = false;
+                        eprintln!("friends: can't read them: {e}")
+                    }
                 }
                 cx.notify();
             },
@@ -175,6 +197,7 @@ impl Friends {
                     return;
                 }
                 this.refreshing = false;
+                this.confirmed = result.is_ok();
                 match result {
                     Ok(refreshed) => {
                         this.failure = None;

@@ -4,7 +4,7 @@ use super::*;
 use crate::db;
 use crate::model::color::{G, R, U};
 use crate::model::format::Status;
-use crate::model::text;
+use crate::model::{Foiling, text};
 
 /// A minimal printing; tests fill other columns with `UPDATE`s.
 fn add(
@@ -116,6 +116,7 @@ fn normal_card() {
         },
         legalities: format::ALL.iter().map(|&f| (f, Status::NotLegal)).collect(),
         game_changer: false,
+        foiling: Foiling::Traditional,
         images: ImageUris {
             small: Some("img/bolt/small".into()),
             normal: Some("img/bolt/normal".into()),
@@ -409,6 +410,7 @@ fn printings_order() {
             prices: Prices::default(),
             image_normal: Some("img/m10/normal".into()),
             game_changer: false,
+            foiling: Foiling::Traditional,
         }
     );
     assert!(

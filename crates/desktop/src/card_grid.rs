@@ -7,17 +7,16 @@ use std::sync::Arc;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    Anchor, AnyElement, App, Background, Context, Div, Edges, ElementId, Entity, EventEmitter,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Rgba,
-    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    UniformListScrollHandle, Window, anchored, deferred, div, img, linear_color_stop,
-    linear_gradient, px, rgb, uniform_list,
+    Anchor, AnyElement, App, Context, Div, Edges, ElementId, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Rgba, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
+    Window, anchored, deferred, div, linear_color_stop, linear_gradient, px, rgb, uniform_list,
 };
 use scrollrack_core::model::{CardSummary, Finish};
 
-use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache};
+use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache, card_image};
 use crate::mana;
 use crate::ui;
 
@@ -134,7 +133,8 @@ impl CardGrid {
         let width = self.card_width;
         let selected = self.selected.as_deref() == Some(card.id.as_str());
 
-        let mut picture = picture(&card, width, &self.images, &self.decoded, cx);
+        let (images, decoded) = (&self.images, &self.decoded);
+        let mut picture = picture(&card, Finish::Nonfoil, width, images, decoded, cx);
         let theme = cx.theme();
         if selected {
             picture = picture.border_color(theme.ring);
@@ -168,18 +168,21 @@ impl CardGrid {
 /// A card's [`face`] that lights up under the pointer.
 pub fn picture(
     card: &CardSummary,
+    finish: Finish,
     width: Pixels,
     images: &Entity<ImageStore>,
     decoded: &Entity<LruImageCache>,
     cx: &mut App,
 ) -> Div {
     let ring = cx.theme().ring;
-    face(card, width, images, decoded, cx).hover(|s| s.border_color(ring))
+    face(card, finish, width, images, decoded, cx).hover(|s| s.border_color(ring))
 }
 
-/// A card's image, or what's known of the card until there is one.
+/// A card's image, or what's known of the card until there is one. A foil
+/// shines.
 pub fn face(
     card: &CardSummary,
+    finish: Finish,
     width: Pixels,
     images: &Entity<ImageStore>,
     decoded: &Entity<LruImageCache>,
@@ -192,8 +195,7 @@ pub fn face(
     let radius = width * 0.045;
     let image = match image {
         Some(ImageState::Ready(path)) => Some(
-            img(path)
-                .image_cache(decoded)
+            card_image(path, card.foiling.on(finish), decoded)
                 .absolute()
                 .inset_0()
                 .size_full()
@@ -212,9 +214,9 @@ pub fn face(
         .bg(theme.muted)
         .overflow_hidden()
         // Placeholder text sits underneath; the image covers it once loaded.
-        .child(placeholder(card, cx))
+        .child(placeholder(card, finish, cx))
         .children(image)
-        // Across from the finish, which goes in the other corner.
+        // Across from what else there's to say, in the other corner.
         .children(card.game_changer.then(|| {
             div()
                 .absolute()
@@ -227,9 +229,10 @@ pub fn face(
 }
 
 /// Instead of a [`face`], for a card the catalog doesn't have.
-pub fn unknown(name: impl IntoElement, width: Pixels, cx: &App) -> Div {
+pub fn unknown(name: impl IntoElement, finish: Finish, width: Pixels, cx: &App) -> Div {
     let theme = cx.theme();
-    div()
+    v_flex()
+        .gap_1()
         .w(width)
         .h(width * CARD_ASPECT)
         .p_3()
@@ -239,17 +242,19 @@ pub fn unknown(name: impl IntoElement, width: Pixels, cx: &App) -> Div {
         .bg(theme.muted)
         .text_sm()
         .child(name)
+        .children(finish_chip(finish).map(|chip| h_flex().child(chip)))
 }
 
 /// The image of a hovered card, over everything else and inside the window.
 /// Put it in what it's for, and say where its left edge goes.
 pub fn preview(
     card: &CardSummary,
+    finish: Finish,
     images: &Entity<ImageStore>,
     decoded: &Entity<LruImageCache>,
     cx: &mut App,
 ) -> Div {
-    let picture = face(card, px(PREVIEW_WIDTH), images, decoded, cx);
+    let picture = face(card, finish, px(PREVIEW_WIDTH), images, decoded, cx);
     div().absolute().top_1_2().child(deferred(
         anchored()
             .anchor(Anchor::LeftCenter)
@@ -272,24 +277,15 @@ pub fn tiles(width: f32) -> (usize, Pixels) {
     (columns, px(ui::column_width(width, columns, TILE_GAP)))
 }
 
-/// The colors of a foil's shine, and the ink on it.
-pub fn finish_colors(finish: Finish) -> Option<(Background, Rgba)> {
-    let (from, to) = match finish {
+/// Says that a card is foil or etched, where there's no picture to show it.
+pub fn finish_chip(finish: Finish) -> Option<Div> {
+    let (label, from, to) = match finish {
         Finish::Nonfoil => return None,
-        Finish::Foil => (rgb(0xa5e3f0), rgb(0xf0b8dc)),
-        Finish::Etched => (rgb(0xf0dda5), rgb(0xd3b98c)),
+        Finish::Foil => ("Foil", rgb(0xa5e3f0), rgb(0xf0b8dc)),
+        Finish::Etched => ("Etched", rgb(0xf0dda5), rgb(0xd3b98c)),
     };
     let shine = linear_gradient(110., linear_color_stop(from, 0.), linear_color_stop(to, 1.));
-    Some((shine, rgb(0x2b2435)))
-}
-
-/// Says that a card is foil or etched.
-pub fn finish_chip(finish: Finish) -> Option<Div> {
-    let (shine, ink) = finish_colors(finish)?;
-    let label = match finish {
-        Finish::Etched => "Etched",
-        _ => "Foil",
-    };
+    let ink = rgb(0x2b2435);
     Some(chip().bg(shine).child(Label::new(label).text_color(ink)))
 }
 
@@ -322,7 +318,7 @@ pub fn chip() -> Div {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {
+fn placeholder(card: &CardSummary, finish: Finish, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
         .absolute()
@@ -340,6 +336,7 @@ fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {
         )
         .children(card.mana_cost.as_deref().map(|c| mana::mana_cost(c, cx)))
         .children(card.type_line.clone())
+        .children(finish_chip(finish).map(|chip| h_flex().child(chip)))
 }
 
 impl Render for CardGrid {

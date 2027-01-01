@@ -17,8 +17,11 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Global, ImageCache, ImageCacheError, ImageCacheItem,
-    RenderImage, Resource, Task, Window, hash,
+    Img, RenderImage, Resource, Task, Window, hash, img,
 };
+use scrollrack_core::model::Foiling;
+
+use crate::foil::{FoilSource, FoiledImage};
 
 const DOWNLOAD_THREADS: usize = 6;
 /// Pending downloads beyond this are dropped, oldest first (they are
@@ -410,6 +413,44 @@ fn download(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A card's image file as an element, with the foil it has, if any, on it.
+pub fn card_image(
+    path: Arc<Path>,
+    foiling: Option<Foiling>,
+    decoded: &Entity<LruImageCache>,
+) -> Img {
+    let Some(foiling) = foiling else {
+        return img(path).image_cache(decoded);
+    };
+    let (source, decoded) = ((path, foiling), decoded.clone());
+    img(move |window: &mut Window, cx: &mut App| {
+        decoded.update(cx, |cache, cx| cache.foiled(&source, window, cx))
+    })
+}
+
+type Decoded = Result<Arc<RenderImage>, ImageCacheError>;
+
+enum Item {
+    Plain(ImageCacheItem),
+    /// GPUI keeps it as long as it's here.
+    Foiled(FoilSource),
+}
+
+impl Item {
+    /// The image, if it's there.
+    fn take(self, cx: &mut App) -> Option<Arc<RenderImage>> {
+        let image = match self {
+            Item::Plain(item) => item.get(),
+            Item::Foiled(source) => {
+                let image = cx.fetch_asset::<FoiledImage>(&source);
+                cx.remove_asset::<FoiledImage>(&source);
+                image
+            }
+        };
+        image?.ok()
+    }
+}
+
 /// Decoded images kept in memory, least recently used evicted first.
 ///
 /// Without an explicit cache, `img()` keeps every decoded image for the life
@@ -421,14 +462,14 @@ pub struct LruImageCache {
     capacity: usize,
     /// Most recently used last.
     order: Vec<u64>,
-    items: HashMap<u64, ImageCacheItem>,
+    items: HashMap<u64, Item>,
 }
 
 impl LruImageCache {
     pub fn new(capacity: usize, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             for (_, item) in this.items.drain() {
-                if let Some(Ok(image)) = item.get() {
+                if let Some(image) = item.take(cx) {
                     cx.drop_image(image, None);
                 }
             }
@@ -448,40 +489,58 @@ impl LruImageCache {
     pub fn reserve(&mut self, images: usize) {
         self.capacity = self.usual.max(images);
     }
-}
 
-impl ImageCache for LruImageCache {
-    fn load(
+    /// Like [`ImageCache::load`], for an image with a foil on it.
+    pub fn foiled(
         &mut self,
-        resource: &Resource,
+        source: &FoilSource,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let key = hash(resource);
-        if let Some(item) = self.items.get_mut(&key) {
-            if let Some(pos) = self.order.iter().position(|k| *k == key) {
-                self.order.remove(pos);
-            }
-            self.order.push(key);
-            return item.use_image(window);
+    ) -> Option<Decoded> {
+        let key = hash(source);
+        if !self.used(key) {
+            self.insert(key, Item::Foiled(source.clone()), window, cx);
         }
+        window.use_asset::<FoiledImage>(source, cx)
+    }
 
+    /// Whether it's kept. If so, it's the one used last now.
+    fn used(&mut self, key: u64) -> bool {
+        if !self.items.contains_key(&key) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push(key);
+        true
+    }
+
+    fn insert(&mut self, key: u64, item: Item, window: &mut Window, cx: &mut App) {
         while self.order.len() >= self.capacity {
             let oldest = self.order.remove(0);
-            if let Some(item) = self.items.remove(&oldest)
-                && let Some(Ok(image)) = item.get()
-            {
+            if let Some(image) = self.items.remove(&oldest).and_then(|item| item.take(cx)) {
                 cx.drop_image(image, Some(window));
             }
         }
-
-        // The item starts the load; `use_image` re-renders the current view
-        // once the image is decoded.
-        let item = ImageCacheItem::new(resource, cx);
-        let result = item.use_image(window);
         self.items.insert(key, item);
         self.order.push(key);
-        result
+    }
+}
+
+impl ImageCache for LruImageCache {
+    fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Decoded> {
+        let key = hash(resource);
+        if !self.used(key) {
+            // The item starts the load; `use_image` re-renders the current
+            // view once the image is decoded.
+            let item = Item::Plain(ImageCacheItem::new(resource, cx));
+            self.insert(key, item, window, cx);
+        }
+        match self.items.get(&key)? {
+            Item::Plain(item) => item.use_image(window),
+            Item::Foiled(_) => None,
+        }
     }
 }
 

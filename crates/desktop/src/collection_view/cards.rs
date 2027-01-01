@@ -10,15 +10,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, div, img, px, uniform_list,
+    TestSupportExt as _, Window, div, px, uniform_list,
 };
 use scrollrack_core::collection::{CollectionEntry, Sort};
 use scrollrack_core::groups::Kind;
-use scrollrack_core::model::{Condition, text};
+use scrollrack_core::model::{Condition, Finish, text};
 
 use super::{CollectionEvent, CollectionView, Page, Source, State};
 use crate::card_grid::{self, CARD_ASPECT, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP};
-use crate::image_cache::{ImageKey, ImageSize, ImageState};
+use crate::image_cache::{ImageKey, ImageSize, ImageState, card_image};
 use crate::mana;
 use crate::preferences::Preferences;
 use crate::ui;
@@ -30,7 +30,7 @@ const PADDING: f32 = 20.;
 /// Of the list.
 const ROW_HEIGHT: f32 = 60.;
 const THUMB_WIDTH: f32 = 38.;
-/// Of the list's finish, condition and language.
+/// Of the list's condition and language.
 const TAGS_WIDTH: f32 = 150.;
 /// From this width on, the image of a row's card fits between the name and the
 /// tags.
@@ -335,13 +335,14 @@ impl CollectionView {
         entry: &CollectionEntry,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let open = entry.card_id.clone();
+        let (card_id, finish) = (entry.card_id.clone(), entry.finish);
         div()
             .id(self.element_id(&format!("{name}-{}", entry.id)))
             .cursor_pointer()
-            .on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(CollectionEvent::OpenCard(open.clone()))),
-            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let card_id = card_id.clone();
+                cx.emit(CollectionEvent::OpenCard { card_id, finish })
+            }))
     }
 
     /// An [`entry_element`](Self::entry_element) as wide as the page, which is
@@ -382,7 +383,7 @@ impl CollectionView {
     fn row_preview(&self, entry: &CollectionEntry, cx: &mut App) -> Option<Div> {
         (entry.card.as_ref())
             .filter(|_| self.hovered.as_ref() == Some(&entry.id))
-            .map(|card| card_grid::preview(card, &self.images, &self.decoded, cx))
+            .map(|card| card_grid::preview(card, entry.finish, &self.images, &self.decoded, cx))
     }
 
     /// Copies there are to put in the group shown, if that's limited.
@@ -463,10 +464,10 @@ impl CollectionView {
             let key = ImageKey::new(&c.id, 0, ImageSize::Normal);
             Some(self.images.update(cx, |store, _| store.request(&key, url)))
         });
+        let foiling = (entry.card.as_ref()).and_then(|c| c.foiling.on(entry.finish));
         let picture = match image {
             Some(ImageState::Ready(path)) => Some(
-                img(path)
-                    .image_cache(&self.decoded)
+                card_image(path, foiling, &self.decoded)
                     .absolute()
                     .inset_0()
                     .size_full()
@@ -474,7 +475,7 @@ impl CollectionView {
             ),
             _ => None,
         };
-        let set_line = match &entry.card {
+        let mut set_line = match &entry.card {
             Some(c) => format!(
                 "{} · {} #{}",
                 c.set_name,
@@ -483,6 +484,10 @@ impl CollectionView {
             ),
             None => entry.card_id.clone(),
         };
+        // The picture is too small to tell every foil by.
+        if entry.finish != Finish::Nonfoil {
+            set_line = format!("{set_line} · {}", entry.finish.display_name());
+        }
         let unit = entry.unit_price(Preferences::current(cx).marketplace);
         let groups = (self.editable()).then(|| self.render_row_groups(page, entry, cx));
         let limit = self.limit(page, entry);
@@ -553,7 +558,6 @@ impl CollectionView {
                     .w(px(TAGS_WIDTH))
                     .flex_none()
                     .gap_1()
-                    .children(card_grid::finish_chip(entry.finish))
                     .child(tag(entry.condition.label().into()))
                     .children(foreign(entry).map(tag))
                     .children(in_row.map(|p| p.right(px(preview_edge)))),
@@ -719,8 +723,11 @@ impl CollectionView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let face = match &entry.card {
-            Some(card) => card_grid::picture(card, width, &self.images, &self.decoded, cx),
-            None => card_grid::unknown(entry_name(entry), width, cx),
+            Some(card) => {
+                let (images, decoded) = (&self.images, &self.decoded);
+                card_grid::picture(card, entry.finish, width, images, decoded, cx)
+            }
+            None => card_grid::unknown(entry_name(entry), entry.finish, width, cx),
         };
         let groups = (self.editable()).then(|| self.render_row_groups(page, entry, cx));
         let quantity = self.render_quantity(page, entry, cx);
@@ -747,7 +754,6 @@ impl CollectionView {
                             .bottom(px(8.))
                             .left(px(8.))
                             .gap_1()
-                            .children(card_grid::finish_chip(entry.finish).map(|c| c.shadow_sm()))
                             .children(chips),
                     )
                     .test_support(),
