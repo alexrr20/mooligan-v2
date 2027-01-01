@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     Anchor, AnyElement, App, Context, Div, Edges, ElementId, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Rgba, ScrollStrategy,
@@ -214,7 +214,7 @@ pub fn face(
         .bg(theme.muted)
         .overflow_hidden()
         // Placeholder text sits underneath; the image covers it once loaded.
-        .child(placeholder(card, cx))
+        .child(placeholder(card, finish, cx))
         .children(image)
         // Across from what else there's to say, in the other corner.
         .children(card.game_changer.then(|| {
@@ -229,9 +229,10 @@ pub fn face(
 }
 
 /// Instead of a [`face`], for a card the catalog doesn't have.
-pub fn unknown(name: impl IntoElement, width: Pixels, cx: &App) -> Div {
+pub fn unknown(name: impl IntoElement, finish: Finish, width: Pixels, cx: &App) -> Div {
     let theme = cx.theme();
-    div()
+    v_flex()
+        .gap_1()
         .w(width)
         .h(width * CARD_ASPECT)
         .p_3()
@@ -241,6 +242,7 @@ pub fn unknown(name: impl IntoElement, width: Pixels, cx: &App) -> Div {
         .bg(theme.muted)
         .text_sm()
         .child(name)
+        .children(finish_chip(finish).map(|chip| h_flex().child(chip)))
 }
 
 /// The image of a hovered card, over everything else and inside the window.
@@ -316,7 +318,7 @@ pub fn chip() -> Div {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {
+fn placeholder(card: &CardSummary, finish: Finish, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
         .absolute()
@@ -334,6 +336,7 @@ fn placeholder(card: &CardSummary, cx: &App) -> impl IntoElement {
         )
         .children(card.mana_cost.as_deref().map(|c| mana::mana_cost(c, cx)))
         .children(card.type_line.clone())
+        .children(finish_chip(finish).map(|chip| h_flex().child(chip)))
 }
 
 impl Render for CardGrid {

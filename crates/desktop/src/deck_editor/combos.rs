@@ -14,7 +14,7 @@ use gpui_kit::{
 use scrollrack_core::combos::{Combo, Found, Info, Lack, Near, SITE_URL};
 use scrollrack_core::date;
 use scrollrack_core::decks::Slot;
-use scrollrack_core::model::{Board, CardSummary};
+use scrollrack_core::model::{Board, CardSummary, Finish};
 
 use super::DeckEditor;
 use super::cards::PADDING;
@@ -428,6 +428,7 @@ impl DeckEditor {
                 .flex_none()
                 .child(card_grid::unknown(
                     format!("Any {name}"),
+                    Finish::Nonfoil,
                     px(CARD_WIDTH),
                     cx,
                 ))

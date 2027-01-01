@@ -365,13 +365,17 @@ impl DeckEditor {
         card
     }
 
-    /// The finish the deck has a printing in, if it has it.
+    /// The finish the deck has a printing in, if it has it. Or has one that
+    /// left the catalog, which this one is shown for.
     fn finish_of(&self, card_id: &str) -> Option<Finish> {
         let State::Loaded(page) = &self.state else {
             return None;
         };
-        let mut cards = page.list.cards.iter();
-        cards.find(|c| c.card_id == card_id).map(|c| c.finish)
+        let cards = &page.list.cards;
+        let shown = |c: &&DeckCard| c.card.as_ref().is_some_and(|c| c.id == card_id);
+        (cards.iter().find(|c| c.card_id == card_id))
+            .or_else(|| cards.iter().find(shown))
+            .map(|c| c.finish)
     }
 
     pub fn set_selected(&mut self, id: Option<String>, cx: &mut Context<Self>) {

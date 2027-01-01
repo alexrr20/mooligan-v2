@@ -644,7 +644,7 @@ impl DeckEditor {
                 let (images, decoded) = (&self.images, &self.decoded);
                 card_grid::face(summary, card.finish, width, images, decoded, cx)
             }
-            None => card_grid::unknown(card_name(card), width, cx),
+            None => card_grid::unknown(card_name(card), card.finish, width, cx),
         }
     }
 

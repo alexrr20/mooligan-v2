@@ -727,7 +727,7 @@ impl CollectionView {
                 let (images, decoded) = (&self.images, &self.decoded);
                 card_grid::picture(card, entry.finish, width, images, decoded, cx)
             }
-            None => card_grid::unknown(entry_name(entry), width, cx),
+            None => card_grid::unknown(entry_name(entry), entry.finish, width, cx),
         };
         let groups = (self.editable()).then(|| self.render_row_groups(page, entry, cx));
         let quantity = self.render_quantity(page, entry, cx);

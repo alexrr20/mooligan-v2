@@ -1828,6 +1828,28 @@ fn a_missing_username_is_confirmed_first(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_username_that_cannot_be_read_is_not_missing(cx: &mut TestAppContext) {
+    // What a refresh stores can't be read back.
+    let unreadable = |conn: &Connection| {
+        conn.execute_batch(
+            "CREATE TRIGGER unreadable AFTER INSERT ON social_profile BEGIN
+                 UPDATE social_profile SET refreshed_at = 'never';
+             END",
+        )
+        .unwrap();
+    };
+    let mut ui = unconfirmed(cx, None);
+    ui.db(unreadable);
+    ui.fake
+        .world(|w| w.profile.username = Some("myname".into()));
+    ui.wait(60.);
+    let stored = "SELECT username FROM social_profile";
+    let stored: Option<String> = ui.db(|c| c.query_row(stored, [], |r| r.get(0)).unwrap());
+    assert_eq!(stored.as_deref(), Some("myname"), "it was refreshed");
+    ui.sees_no("Pick a username");
+}
+
+#[gpui_kit::test]
 fn a_username_waits_for_what_is_being_done(cx: &mut TestAppContext) {
     let setup = Setup {
         signed_in: true,
@@ -4880,7 +4902,12 @@ fn the_light_on_a_foil_follows_the_pointer(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(point(px(-5.), px(-5.)), None, Modifiers::default());
     assert_eq!(frames(cx, 100), (Light::REST, false));
 
+    // Turned off while the light is on its way.
+    point_at(cx, 0.75, 0.5);
+    assert!(frames(cx, 4).1);
     cx.update(|_, cx| cx.set_reduce_motion(true));
+    assert_eq!(frames(cx, 1), (Light::REST, false));
+    assert_eq!(frames(cx, 10), (Light::REST, false));
     point_at(cx, 0.75, 0.5);
     assert_eq!(frames(cx, 10), (Light::REST, false));
     let _ = std::fs::remove_dir_all(&dir);
@@ -5149,6 +5176,43 @@ fn foil_cards(conn: &Connection) {
         ..Slot::new(card_id(0))
     };
     collection::add(conn, &foil, 1).unwrap();
+}
+
+/// Nothing is downloaded in tests, so there are no pictures to show it.
+#[gpui_kit::test]
+fn a_tile_without_a_picture_names_the_finish(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            data: Some(foil_cards),
+            ..Setup::default()
+        },
+    );
+    let deck = ui.db(|c| {
+        let deck = decks::create_deck(c, "Burn", None).unwrap();
+        let slot = decks::Slot::new(Board::Main, card_id(0));
+        decks::add_card(c, &deck.id, &slot, 1).unwrap();
+        decks::set_finish(c, &deck.id, &slot, Finish::Foil, 1).unwrap();
+        deck.id
+    });
+    let remove = |ui: &mut Ui| {
+        ui.edit(|c| {
+            c.execute("DELETE FROM cards", []).unwrap();
+        });
+        ui.frame();
+    };
+    ui.collection_tab();
+    ui.click_id(("collection-layout", 2usize));
+    ui.sees("Foil");
+    ui.open_deck(&deck);
+    ui.click_id(("deck-layout", 2usize));
+    ui.sees("Foil");
+
+    // Nor is there one of a card that left the catalog.
+    remove(&mut ui);
+    ui.sees("Foil");
+    ui.collection_tab();
+    ui.sees("Foil");
 }
 
 #[gpui_kit::test]
@@ -7237,6 +7301,27 @@ fn a_deck_lists_its_combos(cx: &mut TestAppContext) {
     ui.sees("In this deck · 2");
     ui.sees_no("One card away");
     assert_eq!(site.0.load(Ordering::SeqCst), 2, "without asking again");
+}
+
+/// The deck's printing left the catalog, so its combos show another.
+#[gpui_kit::test]
+fn a_combo_has_the_finish_of_the_deck(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    let store = ui.dir.join("spellbook.sqlite");
+    let site = Arc::new(Spellbook(AtomicU32::new(1)));
+    ui.cx.update(|cx| crate::combos::init(site, store, cx));
+    ui.edit(|c| {
+        let slot = decks::Slot::new(Board::Main, card_id(0));
+        decks::set_finish(c, &deck, &slot, Finish::Foil, 2).unwrap();
+        let gone = "DELETE FROM cards WHERE id = ?1";
+        assert_eq!(c.execute(gone, [card_id(0)]).unwrap(), 1);
+    });
+    ui.open_deck(&deck);
+    ui.click_id(("deck-pane", 2usize));
+    ui.click("combos-update");
+    ui.sees("In this deck · 1");
+    ui.click(&format!("piece-one-{}", card_id(1)));
+    assert_eq!((ui.card(), ui.finish()), (Some(card_id(1)), Finish::Foil));
 }
 
 /// Card B is one.

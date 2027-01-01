@@ -163,7 +163,11 @@ impl Friends {
                 this.load = None;
                 match result {
                     Ok(snapshot) => this.snapshot = snapshot,
-                    Err(e) => eprintln!("friends: can't read them: {e}"),
+                    Err(e) => {
+                        // The snapshot is still the one from before.
+                        this.confirmed = false;
+                        eprintln!("friends: can't read them: {e}")
+                    }
                 }
                 cx.notify();
             },

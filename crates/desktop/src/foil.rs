@@ -166,6 +166,15 @@ impl Shine {
     /// Paint the next step of the light's way, unless one is being painted.
     /// Once per frame.
     fn advance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // That can be turned on with the light on its way.
+        if cx.reduce_motion() {
+            self.pointer = None;
+            self.light = Light::REST;
+            self.moved = None;
+            // A step still being painted would show the light again.
+            self.work = None;
+            return self.show(None, cx);
+        }
         let to = self.pointer.unwrap_or(Light::REST);
         if self.work.is_some() || self.light == to {
             return;
