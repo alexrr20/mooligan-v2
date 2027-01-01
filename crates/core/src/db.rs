@@ -1,9 +1,11 @@
 //! SQLite connection setup and schema migrations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::backup;
 use crate::model::text;
 
 /// One schema or data upgrade step.
@@ -31,6 +33,17 @@ const MIGRATIONS: &[Migration] = &[
 /// In the name of the imported file after an upgrade: what's new in the schema
 /// takes an import to fill, even of the same file. The kind of file is kept.
 const OUTDATED: &str = "outdated";
+
+/// Why the user database is copied before it's migrated, in the copy's name.
+const UPDATE: &str = "update";
+/// Copies kept of the user database from before its last migrations.
+const USER_BACKUPS: usize = 3;
+
+/// How long to wait for another process that's migrating the user database. The
+/// copy it makes first can take a while on a slow disk.
+const MIGRATION_WAIT: Duration = Duration::from_secs(60);
+/// What `rusqlite` waits for any other lock.
+const USUAL_WAIT: Duration = Duration::from_secs(5);
 
 /// Schema version of a fully migrated database.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -689,11 +702,22 @@ pub enum UserOpenError {
     Db(#[from] rusqlite::Error),
     /// The catalog to attach doesn't exist (run `scrollrack import` first).
     #[error("card catalog not found at {0}")]
-    CatalogMissing(std::path::PathBuf),
+    CatalogMissing(PathBuf),
     #[error("catalog schema is version {found}, this build needs {expected}")]
     CatalogSchemaVersion { found: usize, expected: usize },
-    #[error("user data schema is version {found}, newer than this build's {expected}")]
+    /// It's left alone.
+    #[error(
+        "it was last used with a newer version of Scroll Rack. Update this one to open it (its \
+         format is {found}, this version knows up to {expected})"
+    )]
     UserSchemaTooNew { found: usize, expected: usize },
+    /// No copy, no migration: the database is as it was.
+    #[error(
+        "it couldn't be copied, which Scroll Rack does before updating it: {0}.{hint} Nothing \
+         was changed",
+        hint = if .0.is_disk_full() { " Make some room on the disk, then try again." } else { "" }
+    )]
+    Backup(#[from] backup::Error),
 }
 
 /// Open (creating if needed) the user database at `user_path`, run its
@@ -766,41 +790,93 @@ fn uri_path(path: &Path) -> String {
     out
 }
 
-/// Run the user migrations. The user schema's version lives in
-/// `user_meta.schema_version`, not `PRAGMA user_version`, so the user
-/// schema can share a database with the catalog in tests.
-fn migrate_user(conn: &mut Connection) -> Result<(), UserOpenError> {
+/// The user schema's version, 0 for a new database. It lives in
+/// `user_meta.schema_version`, not `PRAGMA user_version`, so the user schema can
+/// share a database with the catalog in tests.
+fn user_version(conn: &Connection) -> rusqlite::Result<usize> {
     let has_meta: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM main.sqlite_master WHERE name = 'user_meta')",
         [],
         |r| r.get(0),
     )?;
-    let current: usize = if has_meta {
-        conn.query_row(
-            "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM user_meta
-                              WHERE key = 'schema_version'), 0)",
-            [],
-            |r| r.get(0),
-        )?
-    } else {
-        0
-    };
-    if current > USER_SCHEMA_VERSION {
-        return Err(UserOpenError::UserSchemaTooNew {
-            found: current,
-            expected: USER_SCHEMA_VERSION,
-        });
+    if !has_meta {
+        return Ok(0);
     }
-    for (i, sql) in USER_MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+    conn.query_row(
+        "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM user_meta
+                          WHERE key = 'schema_version'), 0)",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// The user schema's version if it's from before `expected`, `None` if it's that.
+fn older_version(conn: &Connection, expected: usize) -> Result<Option<usize>, UserOpenError> {
+    let found = user_version(conn)?;
+    if found > expected {
+        return Err(UserOpenError::UserSchemaTooNew { found, expected });
+    }
+    Ok((found < expected).then_some(found))
+}
+
+/// Run the user migrations: all of them or none. A database with anything in it
+/// is copied first, as it's the only one with the user's decks; see
+/// [`backup`].
+fn migrate_user(conn: &mut Connection) -> Result<(), UserOpenError> {
+    migrate_user_with(conn, USER_MIGRATIONS)
+}
+
+fn migrate_user_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), UserOpenError> {
+    // The usual case, without locking anything.
+    if older_version(conn, migrations.len())?.is_none() {
+        return Ok(());
+    }
+    conn.busy_timeout(MIGRATION_WAIT)?;
+    let migrated = run_user_migrations(conn, migrations);
+    conn.busy_timeout(USUAL_WAIT)?;
+    migrated
+}
+
+fn run_user_migrations(conn: &mut Connection, migrations: &[&str]) -> Result<(), UserOpenError> {
+    let path = backup::file(conn);
+    // From here on nobody else can write to it.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // The CLI or another window may have migrated it meanwhile.
+    let Some(current) = older_version(&tx, migrations.len())? else {
+        return Ok(());
+    };
+    let copy = match &path {
+        Some(path) if current > 0 => Some(copy_before_update(path)?),
+        _ => None,
+    };
+    let migrate = || {
+        for sql in &migrations[current..] {
+            tx.execute_batch(sql)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO user_meta (key, value) VALUES ('schema_version', ?1)",
-            [(i + 1).to_string()],
-        )?;
-        tx.commit()?;
+            [migrations.len().to_string()],
+        )
+    };
+    let migrated = migrate().and_then(|_| tx.commit());
+    if let Some(copy) = &copy
+        && migrated.is_err()
+    {
+        // Still the same as the database. They would pile up at every start.
+        let _ = std::fs::remove_file(copy);
+    }
+    migrated?;
+    if let Some(path) = &path {
+        backup::keep_newest(path, UPDATE, USER_BACKUPS);
     }
     Ok(())
+}
+
+/// Copy the user database at `path`, which is being migrated. On a connection of
+/// its own, as the other one is in a transaction; nothing of that is in the copy.
+fn copy_before_update(path: &Path) -> Result<PathBuf, backup::Error> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    backup::copy(&conn, path, UPDATE)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1016,6 +1092,195 @@ mod tests {
             .query_row("SELECT count(*) FROM decks", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    /// Decks at `path`, as an app that only knew the first `version` migrations
+    /// left them.
+    fn older_user_db(path: &Path, version: usize) {
+        let mut conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+        migrate_user_with(&mut conn, &USER_MIGRATIONS[..version]).unwrap();
+        conn.execute(
+            "INSERT INTO decks (id, name, created_at, updated_at) VALUES ('d', 'Burn', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn deck_names(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM decks ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The copies next to `path`, oldest first.
+    fn copies(path: &Path, why: &str) -> Vec<PathBuf> {
+        let start = format!("user-before-{why}-");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&start))
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn an_older_user_db_is_copied_before_it_is_migrated() {
+        let cat = temp_db("copied");
+        drop(open(&cat).unwrap());
+        let user = cat.with_file_name("user.sqlite");
+        older_user_db(&user, USER_SCHEMA_VERSION - 1);
+
+        let conn = open_user(&user, &cat).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), USER_SCHEMA_VERSION);
+        assert_eq!(deck_names(&conn), ["Burn"]);
+        drop(conn);
+        let made = copies(&user, UPDATE);
+        assert_eq!(made.len(), 1);
+        let copy = Connection::open(&made[0]).unwrap();
+        assert_eq!(user_version(&copy).unwrap(), USER_SCHEMA_VERSION - 1);
+        assert_eq!(deck_names(&copy), ["Burn"]);
+        drop(copy);
+
+        // Not again, nor for a new database.
+        drop(open_user(&user, &cat).unwrap());
+        assert_eq!(copies(&user, UPDATE), made);
+        std::fs::remove_file(&made[0]).unwrap();
+        let new = user.with_file_name("new.sqlite");
+        drop(open_user(&new, &cat).unwrap());
+        let left = std::fs::read_dir(cat.parent().unwrap()).unwrap();
+        assert!(
+            !left
+                .flatten()
+                .any(|f| f.file_name().to_string_lossy().contains("before"))
+        );
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    #[test]
+    fn a_copy_can_be_put_back() {
+        let cat = temp_db("put-back");
+        drop(open(&cat).unwrap());
+        let user = cat.with_file_name("user.sqlite");
+        older_user_db(&user, 5);
+        let conn = open_user(&user, &cat).unwrap();
+        conn.execute("DELETE FROM decks", []).unwrap();
+        drop(conn);
+
+        std::fs::rename(&copies(&user, UPDATE)[0], &user).unwrap();
+        let conn = open_user(&user, &cat).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), USER_SCHEMA_VERSION);
+        assert_eq!(deck_names(&conn), ["Burn"]);
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    #[test]
+    fn only_the_newest_copies_are_kept() {
+        let cat = temp_db("newest");
+        drop(open(&cat).unwrap());
+        let user = cat.with_file_name("user.sqlite");
+        older_user_db(&user, 1);
+        for (why, made) in [(UPDATE, 9), (UPDATE, 100), (UPDATE, 20), ("sign-in", 1)] {
+            let name = format!("user-before-{why}-{made}.sqlite");
+            std::fs::write(user.with_file_name(name), "").unwrap();
+        }
+        let other = user.with_file_name("user-before-update-notes.sqlite");
+        std::fs::write(&other, "").unwrap();
+
+        drop(open_user(&user, &cat).unwrap());
+        let is_there = |made: &str| {
+            let name = format!("user-before-{made}.sqlite");
+            user.with_file_name(name).exists()
+        };
+        assert!(!is_there("update-9"), "the oldest");
+        assert!(is_there("update-20") && is_there("update-100") && is_there("sign-in-1"));
+        assert!(other.exists(), "not one of them");
+        assert_eq!(copies(&user, UPDATE).len(), USER_BACKUPS + 1);
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_copy_nothing_is_migrated() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cat = temp_db("no-copy");
+        drop(open(&cat).unwrap());
+        let dir = cat.parent().unwrap().join("user");
+        std::fs::create_dir(&dir).unwrap();
+        let user = dir.join("user.sqlite");
+        older_user_db(&user, 4);
+        // Open, so that the files SQLite needs next to it are there already.
+        let open = Connection::open(&user).unwrap();
+        assert_eq!(user_version(&open).unwrap(), 4);
+        let allow = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        let refused = open_user(&user, &cat).map(drop);
+        allow(0o700);
+
+        let Err(UserOpenError::Backup(_)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(user_version(&open).unwrap(), 4);
+        assert_eq!(deck_names(&open), ["Burn"]);
+        assert_eq!(copies(&user, UPDATE), Vec::<PathBuf>::new());
+        drop(open_user(&user, &cat).unwrap());
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_migration_changes_nothing() {
+        let user = temp_db("failed").with_file_name("user.sqlite");
+        older_user_db(&user, 2);
+        let mut conn = Connection::open(&user).unwrap();
+        let before = [USER_SCHEMA_V1, USER_SCHEMA_V2, USER_SCHEMA_V3];
+        let broken = [&before[..], &["UPDATE decks SET name = 'Lost'", "no SQL"]].concat();
+        for _ in 0..2 {
+            assert!(migrate_user_with(&mut conn, &broken).is_err());
+            assert_eq!(user_version(&conn).unwrap(), 2);
+            assert_eq!(deck_names(&conn), ["Burn"]);
+            assert_eq!(copies(&user, UPDATE), Vec::<PathBuf>::new(), "it's no use");
+        }
+        migrate_user_with(&mut conn, &before).unwrap();
+        assert_eq!(copies(&user, UPDATE).len(), 1);
+        let _ = std::fs::remove_dir_all(user.parent().unwrap());
+    }
+
+    #[test]
+    fn a_user_db_is_migrated_once() {
+        let cat = temp_db("once");
+        drop(open(&cat).unwrap());
+        let user = cat.with_file_name("user.sqlite");
+        older_user_db(&user, 3);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| assert_eq!(deck_names(&open_user(&user, &cat).unwrap()), ["Burn"]));
+            }
+        });
+        assert_eq!(copies(&user, UPDATE).len(), 1);
+        let _ = std::fs::remove_dir_all(cat.parent().unwrap());
+    }
+
+    #[test]
+    fn a_newer_user_db_is_left_alone() {
+        let cat = temp_db("newer");
+        drop(open(&cat).unwrap());
+        let user = cat.with_file_name("user.sqlite");
+        let newer = USER_SCHEMA_VERSION + 1;
+        drop(open_user(&user, &cat).unwrap());
+        let set = "UPDATE user_meta SET value = ?1 WHERE key = 'schema_version'";
+        let conn = Connection::open(&user).unwrap();
+        conn.execute(set, [newer.to_string()]).unwrap();
+
+        let error = open_user(&user, &cat).unwrap_err();
+        assert!(error.to_string().contains("Update this one"), "{error}");
+        assert_eq!(user_version(&conn).unwrap(), newer);
         let _ = std::fs::remove_dir_all(cat.parent().unwrap());
     }
 

@@ -32,6 +32,8 @@ use scrollrack_protocol::{ErrorCode, SyncRequest, SyncResponse, VerifyResponse};
 
 use account::Link;
 
+use crate::backup;
+
 pub use account::{CollectionChoice, Identity};
 pub use client::{ApiError, Client};
 pub use lock::{SyncLock, lock};
@@ -59,7 +61,7 @@ pub enum Error {
     #[error("couldn't lock the database for syncing: {0}")]
     Lock(std::io::Error),
     #[error("couldn't back up your data before signing in: {0}")]
-    Backup(rusqlite::Error),
+    Backup(#[from] backup::Error),
     #[error("the saved sync state is damaged: {0}")]
     Damaged(String),
 }

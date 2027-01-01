@@ -24,6 +24,7 @@ use crate::dialogs;
 use crate::sign_in;
 use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, Health};
 use crate::ui::{self, DialogPresentation as _};
+use crate::updates;
 use crate::user_data::run_in;
 
 /// How often "2 minutes ago" is brought up to date.
@@ -102,6 +103,7 @@ fn status(state: &AccountSync, cx: &App) -> (SharedString, Option<Hsla>) {
         (Some(_), Health::Failing(e) | Health::Stopped(e)) => {
             (format!("Not syncing: {e}").into(), Some(theme.warning))
         }
+        (Some(_), Health::Outdated) => (updates::too_old(cx).0, Some(theme.warning)),
         (Some(link), Health::Fine) => (synced(link).into(), None),
     }
 }
@@ -384,6 +386,7 @@ impl AccountDialog {
         let theme = cx.theme().clone();
         let state = self.account.read(cx);
         let syncing = state.syncing();
+        let mut update = None;
         let (status, color) = match (syncing, state.health()) {
             (Some(p), _) => {
                 let mut text = match link.last_synced_at {
@@ -406,7 +409,19 @@ impl AccountDialog {
             ),
             (None, Health::Failing(e)) => (format!("{e}. Will retry."), theme.danger),
             (None, Health::Stopped(e)) => (format!("{e}."), theme.danger),
+            (None, Health::Outdated) => {
+                let (text, action) = updates::too_old(cx);
+                update = action;
+                (text.into(), theme.danger)
+            }
         };
+        let update = update.map(|action| {
+            Button::new("account-update")
+                .outline()
+                .small()
+                .label(action.label())
+                .on_click(move |_, window, cx| action.run(window, cx))
+        });
         let backup = state.backup().map(|path| {
             let name = path
                 .file_name()
@@ -448,6 +463,7 @@ impl AccountDialog {
                             })),
                     ),
             )
+            .children(update.map(|button| h_flex().child(button)))
             .children(backup)
             .child(self.render_devices(cx))
             .child(

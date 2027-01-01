@@ -7,6 +7,7 @@
 use std::path::Path;
 
 use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::base::{ReducedMotion, Transition, transition};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::Progress;
@@ -48,6 +49,7 @@ use crate::settings_view::SettingsView;
 use crate::sign_in::{self, SignInPage};
 use crate::sync::{self, AccountSync};
 use crate::ui;
+use crate::updates::{self, Updates};
 use crate::user_data::UserData;
 
 /// Decoded images kept in memory: a screenful of grid rows plus the open
@@ -66,6 +68,9 @@ const SEARCH_WIDTH: f32 = 480.;
 /// Width kept for the search summary, so the search box doesn't resize as the
 /// summary changes.
 const SUMMARY_WIDTH: f32 = 160.;
+/// On the Search tab of a window narrower than this, the update button is a
+/// short one: the search box needs the room.
+const WIDE_UPDATE_BUTTON: f32 = 1300.;
 /// Padding on either side of each tab in the switcher.
 const TAB_PADDING: f32 = 8.;
 /// macOS traffic light buttons are this tall; they're centered in the bar.
@@ -88,8 +93,8 @@ pub fn window_options() -> WindowOptions {
 
 /// The window's title bar: `start` (the tab switcher, or the app name),
 /// and, on the right, `search` (the search summary and box) and the `buttons`
-/// for the settings and the account. It drags the window, zooms it on double click, and draws
-/// the window buttons on Windows and Linux.
+/// for an update, the settings and the account. It drags the window, zooms it
+/// on double click, and draws the window buttons on Windows and Linux.
 fn title_bar(
     start: Option<AnyElement>,
     search: Option<(AnyElement, AnyElement)>,
@@ -137,6 +142,49 @@ fn title_bar(
                 })
                 .children(buttons),
         )
+}
+
+/// The button that restarts the app into the version that was downloaded, if
+/// there's one. Call it on every frame, so that it doesn't just pop up.
+fn update_button(short: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let updates = Updates::global(cx)?;
+    let version = updates.read(cx).ready().cloned();
+    let motion = cx.theme().motion_tokens().clone();
+    let entrance = Transition::new(motion.duration_normal).easing(motion.easing_enter);
+    let opacity = transition(
+        ("update-ready", "opacity"),
+        if version.is_some() { 1. } else { 0. },
+        (entrance.clone()).reduced_motion(ReducedMotion::Continue),
+        window,
+        cx,
+    );
+    let offset = transition(
+        ("update-ready", "offset"),
+        px(if version.is_some() { 0. } else { -6. }),
+        entrance,
+        window,
+        cx,
+    );
+    let version = version?;
+    let button = ui::button("update-ready")
+        .outline()
+        // As high as the tabs.
+        .h(px(26.))
+        .label(match short {
+            true => "Update",
+            false => "Update ready · Restart",
+        })
+        .tooltip(format!("Restart Scroll Rack to install version {version}"))
+        .on_click(|_, window, cx| updates::Action::Restart.run(window, cx));
+    Some(
+        div()
+            .relative()
+            .flex_none()
+            .top(offset)
+            .opacity(opacity)
+            .child(button)
+            .into_any_element(),
+    )
 }
 
 /// What to show at launch (from the command line).
@@ -393,6 +441,19 @@ impl ScrollRackApp {
         let mut subscriptions = vec![cx.observe_window_appearance(window, |_, window, cx| {
             preferences::apply_theme(window, cx);
         })];
+        if let Some(updates) = Updates::global(cx) {
+            subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
+        }
+        // Settings are saved in the background. There may be no later for that.
+        subscriptions.push(cx.on_app_quit(|this, _| {
+            if let Some(ready) = this.ready()
+                && let Ok(views) = &ready.user
+                && let Err(e) = views.user.save_settings()
+            {
+                eprintln!("can't save the settings: {e}");
+            }
+            async {}
+        }));
         // What had the focus was closed. A dialog looks after its own.
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
             if !window.has_active_dialog(cx) {
@@ -486,6 +547,11 @@ impl ScrollRackApp {
             Err((error, user)) => {
                 if let Some(data) = CardData::global(cx) {
                     subscriptions.push(cx.observe_in(&data, window, Self::card_data_changed));
+                    // The app was updated. There's nothing to decide, and
+                    // nothing else to do meanwhile.
+                    if matches!(error, OpenError::Outdated(_)) {
+                        data.update(cx, |data, cx| data.update_now(Part::Cards, cx));
+                    }
                 }
                 Content::NoCatalog(Box::new(Waiting {
                     error,
@@ -1291,10 +1357,16 @@ impl Render for ScrollRackApp {
                 )
                 .into_any_element()
         });
-        let buttons = settings.into_iter().chain(account).collect();
+        let short = tab == Tab::Search && width < px(WIDE_UPDATE_BUTTON);
+        let update = update_button(short, window, cx);
+        let buttons = (update.into_iter())
+            .chain(settings)
+            .chain(account)
+            .collect();
 
         let body: AnyElement = match (tab, &ready.user) {
-            (Tab::Home, _) => ready.home.clone().into_any_element(),
+            // Without them it would look as if there were no decks.
+            (Tab::Home, Ok(_)) => ready.home.clone().into_any_element(),
             (Tab::Search, _) => v_flex()
                 .size_full()
                 .child(ready.filters.clone())
@@ -1415,11 +1487,35 @@ fn no_user_data(error: &str, cx: &Context<ScrollRackApp>) -> impl IntoElement {
                 .text_sm()
                 .text_center()
                 .text_color(theme.muted_foreground)
-                .child(format!("Couldn't open the user database: {error}")),
+                .child(format!("Couldn't open the user database: {error}.")),
         )
         .child(div().text_sm().text_color(theme.muted_foreground).child(
             "Point Scroll Rack at another file with --user-db <path> or SCROLLRACK_USER_DB.",
         ))
+        .children(updates_help(cx))
+}
+
+/// The way to a newer version, on the screens that this one can't get past: it
+/// may be what's wrong. Nothing is checked on its own there, as the setting for
+/// that is out of reach.
+fn updates_help(cx: &App) -> Option<impl IntoElement> {
+    let button = updates::button("check-for-updates", cx)?;
+    let status = Updates::global(cx)?.read(cx).status();
+    Some(
+        v_flex()
+            .pt_3()
+            .gap_2()
+            .items_center()
+            .child(button)
+            .children(status.map(|status| {
+                div().max_w(px(560.)).child(
+                    Label::new(status)
+                        .text_sm()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground),
+                )
+            })),
+    )
 }
 
 /// The start screen while there's no catalog, with the button to get one.
@@ -1455,6 +1551,8 @@ fn no_catalog(error: &OpenError, cx: &App) -> impl IntoElement {
         ),
     };
     let data = CardData::global(cx);
+    let stuck = matches!(error, OpenError::Failed(..))
+        || (data.as_ref()).is_some_and(|data| data.read(cx).note(Part::Cards).is_some());
     let message = v_flex()
         .flex_1()
         .items_center()
@@ -1483,7 +1581,8 @@ fn no_catalog(error: &OpenError, cx: &App) -> impl IntoElement {
                     .text_center()
                     .text_color(theme.muted_foreground),
             ),
-        );
+        )
+        .when(stuck, |this| this.children(updates_help(cx)));
     v_flex()
         .size_full()
         .bg(theme.background)

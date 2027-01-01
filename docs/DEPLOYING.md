@@ -110,7 +110,7 @@ SCROLLRACK_SERVER=https://api.yourdomain cargo build --release -p scrollrack-des
 
 Without it, the desktop app shows no account button, and the CLI asks for `--server`.
 
-On a Mac, `tools/bundle-macos.sh` builds `target/bundle/Scroll Rack.app`, with `https://api.scrollrack.dev` unless `SCROLLRACK_SERVER` says otherwise. It's only signed for the Mac it was built on: giving it to others takes a Developer ID signature and notarization, still to do.
+On a Mac, `tools/bundle-macos.sh` builds `target/bundle/Scroll Rack.app`, with `https://api.scrollrack.dev` unless `SCROLLRACK_SERVER` says otherwise. It's for that Mac only, and doesn't update itself. What others install is made as in [Releasing the app](#releasing-the-app).
 
 Release builds keep their data in the system's place for it (`~/Library/Application Support/Scroll Rack` on macOS), debug builds in `data/` (`crates/core/src/dirs.rs`).
 
@@ -122,7 +122,7 @@ Every push to the connected branch that changes the server's files (the watch pa
 
 Old and new versions run side by side for a moment, on the same database. So a migration must work with the version before it: add tables and columns, and only remove what the running version no longer uses, in a later release.
 
-A change to the protocol that old apps can't follow means raising `PROTOCOL_VERSION`. Old apps then show "please update" and keep their data.
+A change to the protocol that old apps can't follow means raising `PROTOCOL_VERSION`. Old apps then say that they're too old to sync, get the update if there is one, and keep their data. Publish that at once: see "Changing the protocol" in [UPDATES_PLAN.md](UPDATES_PLAN.md).
 
 ### Limits
 
@@ -156,3 +156,43 @@ Hobby keeps logs for 7 days, less than the backups go back. Save the `deleted ac
 ### Accounts
 
 Users can export what the server keeps (`scrollrack account export`, or **Export account data** in the app) and delete their account (`scrollrack account delete`, or **Delete account** in the app). Deleting removes every row of the account at once; devices keep their local data and are signed out.
+
+## Releasing the app
+
+Installed apps look for a new version on the [releases page](https://github.com/alexrr20/scrollrack/releases) shortly after they start and then once a day. **Whoever can publish there runs code on the computer of everyone who has the app**, so everyone who can write to the repository needs two-factor sign-in. Only its admins can make or move `v*` tags (the ruleset "Release tags").
+
+1. Raise the version in `crates/desktop/Cargo.toml`, run `cargo update -p scrollrack-desktop` so that `Cargo.lock` has it too, and merge that.
+2. Tag it: `git tag v0.1.1 && git push origin v0.1.1`. The workflow (`.github/workflows/release.yml`) packages the app for the three systems, checks that each package starts, and puts them all in a draft release. If the tag doesn't match the version, it stops.
+3. Download the draft on one computer and install it over the previous version. Check that the app opens, with the decks still there.
+4. Publish the draft with **Set as the latest release**, not as a pre-release: apps only look at the latest one. They have the new version within a day.
+
+Leave all the files in the release, also in older ones, and don't rename its tag. The `.nupkg` files are what apps update from. The small ones (`-delta`) lead from one version to the next, so an app that's a few versions behind needs those in between. Apps only find them through `releases.win.json`, `releases.osx.json` and `releases.linux.json`, in the release that GitHub calls the latest and those before it.
+
+**Never go back to an older version.** Older apps refuse a database that a newer one has changed. Fix a bad release with a higher version. Unpublishing it only helps those who don't have it yet.
+
+If a release can't open the user database, its error screen has "Check for updates", so the next release can still fix it. If it doesn't even start, people have to install the next one by hand.
+
+### Restoring the decks from before an update
+
+Before the app changes the user database for a new version, it copies it to `user-before-update-<time>.sqlite`, next to it, and keeps the last 3 copies. The folder is in the [README](../README.md#your-decks-and-collection). To go back to one:
+
+1. Quit Scroll Rack.
+2. Move `user.sqlite`, and `user.sqlite-wal` and `user.sqlite-shm` if they're there, somewhere else. All three: the copy would be damaged by a `-wal` file that isn't its own.
+3. Copy `user-before-update-<time>.sqlite` to `user.sqlite`.
+4. Open Scroll Rack in a version that can read it: the same one brings it up to date again.
+
+What was changed after the copy is lost, unless it was synced: then it comes back from the account.
+
+### Rehearsing it
+
+`tools/package.sh` makes the same packages for the system it runs on, in `target/releases`. It needs the .NET SDK, and `tools/package.sh --vpk` once. If an older version is still in that folder, the new one also gets the small update from it. Installed apps take their updates from there if `SCROLLRACK_UPDATES` says so:
+
+```
+tools/package.sh                                    # the version that's installed first
+SCROLLRACK_ZIP="file://$PWD/target/releases/dev.scrollrack.desktop-osx-Portable.zip" sh tools/install-macos.sh
+# Raise the version, then:
+tools/package.sh
+open -n "/Applications/Scroll Rack.app" --env "SCROLLRACK_UPDATES=$PWD/target/releases"
+```
+
+Without your own data, add `--args --db <file> --user-db <file>`. An app that was restarted for the update doesn't have the variable any more, and asks GitHub again.

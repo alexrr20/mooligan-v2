@@ -23,8 +23,9 @@ use scrollrack_core::sync::account::Conflict;
 use scrollrack_core::sync::protocol::CODE_LENGTH;
 
 use crate::app::TITLE_BAR_HEIGHT;
-use crate::sync::{AccountEvent, AccountSync, PendingSignIn};
+use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, PendingSignIn};
 use crate::ui;
+use crate::updates;
 use crate::user_data::run_in;
 
 /// The title bar, Friends and the settings dialog all lead here.
@@ -58,6 +59,8 @@ pub struct SignInPage {
     /// answer.
     request: Option<Task<()>>,
     error: Option<SharedString>,
+    /// It's that this version of the app is too old.
+    outdated: bool,
     /// Good news about the code, e.g. that another one was sent.
     note: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -115,6 +118,7 @@ impl SignInPage {
             code,
             request: None,
             error: None,
+            outdated: false,
             note: None,
             _subscriptions: subscriptions,
         }
@@ -132,8 +136,17 @@ impl SignInPage {
         self.request.is_some()
     }
 
+    fn failed(&mut self, failure: Failure, cx: &mut Context<Self>) {
+        self.outdated = failure.kind == FailureKind::Outdated;
+        if self.outdated {
+            updates::set_too_old(true, cx);
+        }
+        self.error = Some(failure.message);
+    }
+
     fn clear_messages(&mut self, cx: &mut Context<Self>) {
         self.error = None;
+        self.outdated = false;
         self.note = None;
         cx.notify();
     }
@@ -148,6 +161,7 @@ impl SignInPage {
         self.step = Step::Email;
         self.request = None;
         self.error = error;
+        self.outdated = false;
         self.note = None;
         self.code.update(cx, |i, cx| i.set_value("", window, cx));
         self.focus(window, cx);
@@ -184,7 +198,7 @@ impl SignInPage {
                         this.step = Step::Code { email };
                         this.focus(window, cx);
                     }
-                    Err(e) => this.error = Some(e.message),
+                    Err(e) => this.failed(e, cx),
                 }
                 cx.notify();
             },
@@ -229,7 +243,7 @@ impl SignInPage {
                         // Nothing to combine, so it doesn't matter.
                         None => this.link(pending, CollectionChoice::Combine, cx),
                     },
-                    Err(e) => this.error = Some(e.message),
+                    Err(e) => this.failed(e, cx),
                 }
                 cx.notify();
             },
@@ -281,6 +295,13 @@ impl SignInPage {
             ),
         };
         let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        let (error, update) = match self.outdated {
+            true => {
+                let (text, action) = updates::too_old(cx);
+                (Some(text), action)
+            }
+            false => (self.error.clone(), None),
+        };
         // The text cursor and selection use the user's theme, even on this page.
         let field = Input::new(state)
             .aria_label(label)
@@ -334,10 +355,14 @@ impl SignInPage {
                     }),
             )
             .child(gpui_kit::Styled::h(field, px(48.)))
-            .children(self.error.as_ref().map(|error| {
-                Label::new(error.clone())
-                    .text_sm()
-                    .text_color(rgb(0xff9ca6))
+            .children(error.map(|error| Label::new(error).text_sm().text_color(rgb(0xff9ca6))))
+            .children(update.map(|action| {
+                h_flex().child(
+                    secondary("account-update", action.label(), cx)
+                        // Its label lines up with the message.
+                        .ml(px(-10.))
+                        .on_click(move |_, window, cx| action.run(window, cx)),
+                )
             }))
             .children(
                 self.note

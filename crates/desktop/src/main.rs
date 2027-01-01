@@ -41,9 +41,11 @@ mod sync;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod updates;
 mod user_data;
 mod username_dialog;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -107,11 +109,34 @@ enum TabArg {
     Settings,
 }
 
+impl Args {
+    /// What to open the app with again after an update, for the same data and
+    /// account server.
+    fn again(&self) -> Vec<OsString> {
+        let absolute = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        let mut args = Vec::new();
+        let mut add = |name: &str, value: OsString| args.extend([name.into(), value]);
+        if self.db != scrollrack_core::dirs::default_catalog() {
+            add("--db", absolute(&self.db).into());
+        }
+        if let Some(path) = &self.user_db {
+            add("--user-db", absolute(path).into());
+        }
+        if let Some(server) = &self.server {
+            add("--server", server.into());
+        }
+        args
+    }
+}
+
 actions!(scrollrack, [Quit]);
 
 fn main() {
+    // Before anything looks at the arguments, which can be the installer's.
+    let installed = updates::start();
     scrollrack_core::env::load_dotenv();
     let args = Args::parse();
+    let updates = installed.and_then(|installed| installed.source(args.again()));
     let catalog = Catalog::open(&args.db);
     let server = args
         .server
@@ -177,6 +202,9 @@ fn main() {
             combos::init(Arc::new(CommanderSpellbook), combos, cx);
             let known = catalog.as_ref().ok().cloned();
             card_data::init(Arc::new(Online), args.db, known, cx);
+            if let Some(source) = updates {
+                updates::init(source, cx);
+            }
 
             app::bind_keys(cx);
             cx.bind_keys([app::shortcut("q", Quit, cx)]);

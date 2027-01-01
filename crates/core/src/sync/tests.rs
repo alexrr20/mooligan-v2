@@ -1226,13 +1226,24 @@ fn token_files_are_private() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Going over to the keychain doesn't sign anyone out.
+#[test]
+fn a_token_file_is_found_by_a_keychain_build() {
+    let dir = std::env::temp_dir().join(format!("scrollrack-token-{}", crate::ids::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TokenStore::Files(dir.clone()).save("k", "kept").unwrap();
+    let store = TokenStore::Keychain(dir.clone());
+    assert_eq!(store.load("k").unwrap().as_deref(), Some("kept"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Uses the real keychain, so only on request:
 /// `cargo test -p scrollrack-core keychain -- --ignored`.
 #[test]
 #[ignore = "touches the system keychain"]
 fn keychain_round_trip() {
     let key = token::new_key();
-    let store = TokenStore::Keychain;
+    let store = TokenStore::Keychain(std::env::temp_dir());
     store.save(&key, "secret").unwrap();
     let loaded = store.load(&key);
     store.delete(&key).unwrap();
