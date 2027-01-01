@@ -25,12 +25,14 @@ use gpui_kit::{
 };
 use scrollrack_core::friends::{FriendSummary, Snapshot};
 use scrollrack_core::ids::now_ms;
+use scrollrack_core::model::Finish;
 use scrollrack_core::sync::protocol::validate::normalize_username;
 use scrollrack_core::sync::protocol::{
     ErrorCode, MAX_USERNAME, MIN_USERNAME, RequestOutcome, Visibility,
 };
 
 use crate::account_dialog;
+use crate::card_detail::Listed;
 use crate::collection_view::{CollectionEvent, CollectionView, Source};
 use crate::dialogs;
 use crate::friends::Friends;
@@ -43,7 +45,7 @@ use crate::user_data::UserData;
 const SIDEBAR_WIDTH: f32 = 300.;
 
 pub enum FriendsEvent {
-    OpenCard(String),
+    OpenCard { card_id: String, finish: Finish },
 }
 
 /// The friend whose collection is open.
@@ -155,10 +157,10 @@ impl FriendsView {
     }
 
     /// The cards listed in the open friend's collection, in order.
-    pub fn card_ids(&self, cx: &App) -> Vec<String> {
+    pub fn listed(&self, cx: &App) -> Vec<Listed> {
         (self.open.as_ref())
             .and_then(|o| o.collection.as_ref())
-            .map_or_else(Vec::new, |c| c.read(cx).card_ids())
+            .map_or_else(Vec::new, |c| c.read(cx).listed())
     }
 
     #[cfg(test)]
@@ -257,10 +259,13 @@ impl FriendsView {
                     view.set_selected(selected, cx);
                     view
                 });
-                // Its cards are listed as this view's, see [`Self::card_ids`].
+                // Its cards are listed as this view's, see [`Self::listed`].
                 cx.observe(&collection, |_, _, cx| cx.notify()).detach();
                 cx.subscribe(&collection, |_, _, event, cx| match event {
-                    CollectionEvent::OpenCard(id) => cx.emit(FriendsEvent::OpenCard(id.clone())),
+                    CollectionEvent::OpenCard { card_id, finish } => {
+                        let (card_id, finish) = (card_id.clone(), *finish);
+                        cx.emit(FriendsEvent::OpenCard { card_id, finish })
+                    }
                 })
                 .detach();
                 open.collection = Some(collection);
@@ -1186,7 +1191,7 @@ pub(crate) fn lost(failure: &Failure) -> bool {
     matches!(failure.kind, FailureKind::Expired | FailureKind::SignedOut)
 }
 
-fn username_rule() -> String {
+pub(crate) fn username_rule() -> String {
     format!("{MIN_USERNAME} to {MAX_USERNAME} letters, digits or _, starting with a letter.")
 }
 

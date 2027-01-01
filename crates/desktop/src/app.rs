@@ -16,11 +16,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    Action, AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
     Subscription, TitlebarOptions, WeakFocusHandle, Window, WindowOptions, div, point, px,
 };
-use scrollrack_core::decks::Slot;
+use scrollrack_core::model::Finish;
 use scrollrack_core::news::Feed;
 use scrollrack_core::refresh::{Part, Stage};
 use scrollrack_core::sets::CardSet;
@@ -28,7 +28,7 @@ use scrollrack_core::sets::CardSet;
 use crate::account_dialog;
 use crate::buildable_view::{BuildableEvent, BuildableView, DeckSource};
 use crate::card_data::CardData;
-use crate::card_detail::{self, CardDetailView, DeckSlot, DetailEvent, Steps};
+use crate::card_detail::{self, CardDetailView, DeckSlot, DetailEvent, Listed, Steps};
 use crate::card_grid::{CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
 use crate::collection_view::{CollectionEvent, CollectionView, Source};
@@ -115,7 +115,10 @@ fn title_bar(
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child(start.unwrap_or_else(|| "Scroll Rack".into_any_element())),
+                .child(match start {
+                    Some(start) => title_bar_control(start).into_any_element(),
+                    None => "Scroll Rack".into_any_element(),
+                }),
         )
         .child(
             h_flex()
@@ -133,15 +136,21 @@ fn title_bar(
                             .child(summary),
                     )
                     .child(
-                        div()
+                        title_bar_control(input)
                             .flex_1()
                             .min_w_0()
-                            .max_w(px(SEARCH_WIDTH))
-                            .child(input),
+                            .max_w(px(SEARCH_WIDTH)),
                     )
                 })
-                .children(buttons),
+                .children(buttons.into_iter().map(title_bar_control)),
         )
+}
+
+/// Keeps `control` out of the area of the title bar that drags the window.
+/// On Windows the system takes over a press in that area and keeps its
+/// release, so nothing in it can be clicked.
+fn title_bar_control(control: AnyElement) -> Div {
+    div().flex_none().occlude().child(control)
 }
 
 /// The button that restarts the app into the version that was downloaded, if
@@ -346,15 +355,14 @@ struct Ready {
     open_card: Option<OpenCard>,
 }
 
-/// A card in a list, and the deck slot it's in if it's a deck's.
-type Listed = (String, Option<Slot>);
-
 /// The card shown over the page.
 struct OpenCard {
     view: Entity<CardDetailView>,
     /// The card listed that it was opened as. The one shown can be another
     /// printing.
     id: String,
+    /// The finish it was listed in, if the list says.
+    finish: Option<Finish>,
     /// Where that was in the list, if it's in one.
     at: Option<usize>,
     /// What had the focus before.
@@ -400,22 +408,42 @@ impl Ready {
                 return (editor.as_ref())
                     .map_or_else(Vec::new, |e| e.read(cx).listed(card_id, slot, cx));
             }
-            (Tab::Collection, Ok(views)) => views.collection.read(cx).card_ids(),
-            (Tab::Friends, Ok(views)) => views.friends_view.read(cx).card_ids(cx),
-            (Tab::Profile, Ok(views)) => views.profile.read(cx).card_ids(),
+            (Tab::Collection, Ok(views)) => return views.collection.read(cx).listed(),
+            (Tab::Friends, Ok(views)) => return views.friends_view.read(cx).listed(cx),
+            (Tab::Profile, Ok(views)) => return views.profile.read(cx).listed(),
             (Tab::Settings, Ok(_)) | (_, Err(_)) => Vec::new(),
         };
-        ids.into_iter().map(|id| (id, None)).collect()
+        ids.into_iter().map(Listed::new).collect()
     }
 
     /// What the open card is listed as, and the list.
     fn listed_card(&self, cx: &App) -> Option<(Vec<Listed>, Listed)> {
         let open = self.open_card.as_ref()?;
         let card = match open.view.read(cx).slot() {
-            Some(DeckSlot { slot, .. }) => (slot.card_id.clone(), Some(slot.clone())),
-            None => (open.id.clone(), None),
+            Some(DeckSlot { slot, .. }) => Listed::of_slot(slot.clone()),
+            None => Listed {
+                finish: open.finish,
+                ..Listed::new(open.id.clone())
+            },
         };
-        Some((self.listed(&card.0, card.1.is_some(), cx), card))
+        let listed = self.listed(&card.card_id, card.slot.is_some(), cx);
+        Some((listed, card))
+    }
+
+    /// Have the open card, which isn't a deck slot's, be the one listed with
+    /// this printing, in the same finish if there's one. Whether it's listed.
+    fn relist(&mut self, id: &str, cx: &App) -> bool {
+        let listed = self.listed(id, false, cx);
+        let Some(open) = &mut self.open_card else {
+            return false;
+        };
+        let card = (listed.into_iter())
+            .filter(|c| c.card_id == id)
+            .min_by_key(|c| c.finish != open.finish);
+        let Some(card) = card else { return false };
+        open.id = card.card_id;
+        open.finish = card.finish;
+        true
     }
 }
 
@@ -491,7 +519,7 @@ impl ScrollRackApp {
                 subscriptions.push(cx.observe(&grid, |this, _, cx| this.list_changed(cx)));
                 subscriptions.push(
                     cx.subscribe_in(&grid, window, |this, _, event, window, cx| match event {
-                        GridEvent::Open(card) => this.open_card(&card.id, None, window, cx),
+                        GridEvent::Open(card) => this.open_card(&card.id, None, None, window, cx),
                     }),
                 );
                 let user = user.map(|(user, account)| {
@@ -584,7 +612,7 @@ impl ScrollRackApp {
             this.open_deck(deck, window, cx);
         }
         if let Some(id) = &startup.card {
-            this.open_card(id, None, window, cx);
+            this.open_card(id, None, None, window, cx);
         }
         if let Some(text) = startup.import_deck {
             // The dialog layer exists once the window's root is built.
@@ -606,7 +634,7 @@ impl ScrollRackApp {
                 self.set_tab(Tab::Decks, window, cx);
                 self.open_deck(id.clone(), window, cx);
             }
-            HomeEvent::OpenCard(id) => self.open_card(id, None, window, cx),
+            HomeEvent::OpenCard(id) => self.open_card(id, None, None, window, cx),
             HomeEvent::Show(tab) => self.show_list(*tab, window, cx),
             // The Decks tab opens the deck once there is one.
             HomeEvent::NewDeck | HomeEvent::ImportDeck => {
@@ -679,17 +707,32 @@ impl ScrollRackApp {
                 &collection,
                 window,
                 |this, _, event, window, cx| match event {
-                    CollectionEvent::OpenCard(id) => this.open_card(id, None, window, cx),
+                    CollectionEvent::OpenCard { card_id, finish } => {
+                        this.open_card(card_id, None, Some(*finish), window, cx)
+                    }
                 },
             ),
         );
-        subscriptions.push(cx.subscribe_in(
-            &account,
-            window,
-            |this, account, _: &sign_in::Requested, window, cx| {
-                this.show_sign_in(account.clone(), window, cx);
-            },
-        ));
+        subscriptions.push(cx.subscribe_in(&account, window, {
+            let friends = friends.clone();
+            move |this, _, _: &sign_in::Requested, window, cx| {
+                this.show_sign_in(friends.clone(), window, cx);
+            }
+        }));
+        // An account has to have a username, also one that was signed in to
+        // without this page, or whose page was closed with the app.
+        subscriptions.push(
+            cx.observe_in(&friends, window, |this, friends, window, cx| {
+                if this.sign_in.is_none()
+                && friends.read(cx).needs_username()
+                // What's being done there comes first; asked after a later
+                // refresh.
+                && !window.has_active_dialog(cx)
+                {
+                    this.show_sign_in(friends.clone(), window, cx);
+                }
+            }),
+        );
         subscriptions.push(cx.observe(&account, |this, account, cx| {
             // A profile is an account's, so its page goes with the sign-in, and
             // so do other people's decks.
@@ -731,7 +774,9 @@ impl ScrollRackApp {
                 &friends_view,
                 window,
                 |this, _, event, window, cx| match event {
-                    FriendsEvent::OpenCard(id) => this.open_card(id, None, window, cx),
+                    FriendsEvent::OpenCard { card_id, finish } => {
+                        this.open_card(card_id, None, Some(*finish), window, cx)
+                    }
                 },
             ),
         );
@@ -744,7 +789,9 @@ impl ScrollRackApp {
                     this.set_tab(Tab::Decks, window, cx);
                     this.open_deck(id.clone(), window, cx);
                 }
-                ProfileEvent::OpenCard(id) => this.open_card(id, None, window, cx),
+                ProfileEvent::OpenCard { card_id, finish } => {
+                    this.open_card(card_id, None, Some(*finish), window, cx)
+                }
                 ProfileEvent::Show(tab) => this.show_list(*tab, window, cx),
             }),
         );
@@ -765,20 +812,27 @@ impl ScrollRackApp {
         }
     }
 
-    /// Sign-in takes over the window without changing the open tab.
+    /// Sign-in takes over the window without changing the open tab. Signed in,
+    /// it asks for the username the account lacks.
     fn show_sign_in(
         &mut self,
-        account: Entity<AccountSync>,
+        friends: Entity<Friends>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let account = friends.read(cx).account().clone();
+        let signed_in = account.read(cx).link().is_some();
         let before = window.focused(cx).map(|focus| focus.downgrade());
-        let page = cx.new(|cx| SignInPage::new(account.clone(), self.focus.clone(), window, cx));
-        cx.subscribe_in(&page, window, move |this, _, _, window, cx| {
+        let page = cx.new(|cx| SignInPage::new(friends, self.focus.clone(), window, cx));
+        cx.subscribe_in(&page, window, move |this, page, _, window, cx| {
+            // It can say so more than once.
+            if this.sign_in.as_ref() != Some(page) {
+                return;
+            }
             this.sign_in = None;
             let focus = before.as_ref().and_then(|focus| focus.upgrade());
             focus.as_ref().unwrap_or(&this.focus).focus(window, cx);
-            if account.read(cx).link().is_some() {
+            if !signed_in && account.read(cx).link().is_some() {
                 account_dialog::open(&account, window, cx);
             }
             cx.notify();
@@ -939,7 +993,7 @@ impl ScrollRackApp {
         let page = cx.new(|cx| SetPage::new(catalog, set, decoded, cx));
         cx.subscribe_in(&page, window, |this, page, event, window, cx| match event {
             SetPageEvent::Back => this.close_set(page, window, cx),
-            SetPageEvent::OpenCard(id) => this.open_card(id, None, window, cx),
+            SetPageEvent::OpenCard(id) => this.open_card(id, None, None, window, cx),
         })
         .detach();
         page.update(cx, |page, cx| page.focus(window, cx));
@@ -991,10 +1045,10 @@ impl ScrollRackApp {
             |this, editor, event, window, cx| match event {
                 EditorEvent::Back => this.close_deck(editor, window, cx),
                 EditorEvent::Open(id) => this.open_deck(id.clone(), window, cx),
-                EditorEvent::OpenCard { card_id, slot } => {
+                EditorEvent::OpenCard(card) => {
                     let deck_id = editor.read(cx).deck_id().to_string();
-                    let slot = slot.clone().map(|slot| DeckSlot { deck_id, slot });
-                    this.open_card(card_id, slot, window, cx);
+                    let slot = card.slot.clone().map(|slot| DeckSlot { deck_id, slot });
+                    this.open_card(&card.card_id, slot, card.finish, window, cx);
                 }
             },
         )
@@ -1089,11 +1143,12 @@ impl ScrollRackApp {
     }
 
     /// Show a card over the page, opened from deck slot `slot` (or from
-    /// anywhere else).
+    /// anywhere else), in the `finish` it's listed in there.
     pub(crate) fn open_card(
         &mut self,
         id: &str,
         slot: Option<DeckSlot>,
+        finish: Option<Finish>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1116,11 +1171,12 @@ impl ScrollRackApp {
             ready.open_card = Some(OpenCard {
                 view,
                 id: String::new(),
+                finish: None,
                 at: None,
                 focus: focused,
             });
         }
-        self.show_card(id, slot, None, window, cx);
+        self.show_card(id, slot, finish, None, window, cx);
     }
 
     /// Show another card in the open one's place, listed at `at` if that's
@@ -1129,6 +1185,7 @@ impl ScrollRackApp {
         &mut self,
         id: &str,
         slot: Option<DeckSlot>,
+        finish: Option<Finish>,
         at: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1138,9 +1195,10 @@ impl ScrollRackApp {
             return;
         };
         open.id = id.to_string();
+        open.finish = finish;
         open.at = at;
         open.view
-            .update(cx, |view, cx| view.show_in(id, slot, window, cx));
+            .update(cx, |view, cx| view.show_in(id, slot, finish, window, cx));
         self.find_card(cx);
         self.select(Some(id.to_string()), cx);
         cx.notify();
@@ -1151,10 +1209,7 @@ impl ScrollRackApp {
         let Some(ready) = self.ready() else { return };
         let slot = (ready.open_card.as_ref()).is_some_and(|c| c.view.read(cx).slot().is_some());
         // From one that isn't listed, it goes on from the one that is.
-        if !slot && ready.listed(id, false, cx).iter().any(|c| c.0 == id) {
-            if let Some(open) = &mut ready.open_card {
-                open.id = id.to_string();
-            }
+        if !slot && ready.relist(id, cx) {
             self.find_card(cx);
         }
         self.select(Some(id.to_string()), cx);
@@ -1165,15 +1220,11 @@ impl ScrollRackApp {
         let Some(ready) = self.ready() else { return };
         let Some(open) = &ready.open_card else { return };
         let view = open.view.read(cx);
-        // A printing that wasn't listed when it was picked may be now.
-        let shown = view.card_id();
-        if view.slot().is_none() && shown != open.id {
-            let shown = shown.to_string();
-            if ready.listed(&shown, false, cx).iter().any(|c| c.0 == shown)
-                && let Some(open) = &mut ready.open_card
-            {
-                open.id = shown;
-            }
+        // A printing that wasn't listed when it was picked may be now, or only
+        // in another finish than it was.
+        if view.slot().is_none() {
+            let shown = view.card_id().to_string();
+            ready.relist(&shown, cx);
         }
         self.find_card(cx);
     }
@@ -1197,10 +1248,10 @@ impl ScrollRackApp {
         let at = open.at.filter(|_| !listed.is_empty());
         let steps = at.map(|at| {
             let (previous, next) = neighbors(&listed, &card, Some(at));
-            let id = |ix: usize| listed[ix].0.clone();
+            let card = |ix: usize| listed[ix].clone();
             Steps {
-                previous: previous.map(id),
-                next: next.map(id),
+                previous: previous.map(card),
+                next: next.map(card),
                 at: at.min(listed.len().saturating_sub(1)),
                 of: listed.len(),
             }
@@ -1221,9 +1272,9 @@ impl ScrollRackApp {
             // The list got shorter.
             return self.find_card(cx);
         };
-        let (id, slot) = listed[to].clone();
-        let slot = (deck_id.zip(slot)).map(|(deck_id, slot)| DeckSlot { deck_id, slot });
-        self.show_card(&id, slot, Some(to), window, cx);
+        let card = listed[to].clone();
+        let slot = (deck_id.zip(card.slot)).map(|(deck_id, slot)| DeckSlot { deck_id, slot });
+        self.show_card(&card.card_id, slot, card.finish, Some(to), window, cx);
     }
 
     fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1668,8 +1719,9 @@ mod tests {
 
     #[test]
     fn the_cards_next_to_one() {
-        let list =
-            |ids: &str| -> Vec<Listed> { ids.chars().map(|id| (id.to_string(), None)).collect() };
+        let list = |ids: &str| -> Vec<Listed> {
+            ids.chars().map(|id| Listed::new(id.to_string())).collect()
+        };
         let next_to = |ids: &str, card: &str, at| neighbors(&list(ids), &list(card)[0], at);
         assert_eq!(next_to("abc", "b", Some(1)), (Some(0), Some(2)));
         assert_eq!(next_to("abc", "a", None), (None, Some(1)));

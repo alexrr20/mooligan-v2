@@ -18,6 +18,7 @@ use scrollrack_core::model::{Board, CardSummary};
 
 use super::bracket::Room;
 use super::{DeckEditor, MAX_RESULTS, Origin, Results, SIDEBAR_WIDTH};
+use crate::card_detail::Listed;
 use crate::card_grid;
 use crate::mana;
 use crate::preferences;
@@ -238,7 +239,9 @@ impl DeckEditor {
             .rounded(theme.radius)
             .hover(|s| s.bg(theme.secondary_hover))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_card(id.clone(), None, cx)))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.open_card(Listed::new(id.clone()), cx)),
+            )
             .child(
                 v_flex()
                     .flex_1()

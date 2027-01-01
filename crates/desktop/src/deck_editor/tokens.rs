@@ -13,6 +13,9 @@ use scrollrack_core::decks::tokens::Token;
 
 use super::cards::PADDING;
 use super::{DeckEditor, SIDEBAR_WIDTH};
+use scrollrack_core::model::Finish;
+
+use crate::card_detail::Listed;
 use crate::card_grid::{self, TILE_GAP, tiles};
 use crate::user_data::DeckPage;
 
@@ -83,7 +86,8 @@ impl DeckEditor {
     }
 
     fn render_token(&self, token: &Token, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
-        let picture = card_grid::picture(&token.card, width, &self.images, &self.decoded, cx);
+        let (images, decoded) = (&self.images, &self.decoded);
+        let picture = card_grid::picture(&token.card, Finish::Nonfoil, width, images, decoded, cx);
         let selected = self.selected.as_deref() == Some(token.card.id.as_str());
         let theme = cx.theme();
         let ring = theme.ring;
@@ -98,7 +102,9 @@ impl DeckEditor {
             .flex_none()
             .gap(px(2.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_card(id.clone(), None, cx)))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.open_card(Listed::new(id.clone()), cx)),
+            )
             .child(picture)
             .child(
                 div()

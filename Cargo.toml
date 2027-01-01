@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/core", "crates/cli", "crates/desktop", "crates/server"]
+members = ["crates/protocol", "crates/core", "crates/cli", "crates/foil", "crates/desktop", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 scrollrack-core = { path = "crates/core" }
+scrollrack-foil = { path = "crates/foil" }
 # Sync and account messages, shared by the app and the server.
 scrollrack-protocol = { path = "crates/protocol" }
 # `functions`: custom SQL functions for search (regex, mana-cost comparisons).
@@ -33,6 +34,8 @@ uuid = { version = "1", features = ["v7"] }
 # and its icon assets, so the app depends on this one crate.
 gpui-kit = "0.13.0"
 futures = "0.3"
+# The pixels of card images. Already a dependency of GPUI's.
+image = { version = "0.25", default-features = false }
 # News feeds (RSS and Atom). Already a dependency of GPUI's.
 roxmltree = "0.21"
 # Sign-in tokens live in the system keychain.
@@ -75,4 +78,8 @@ debug = false
 opt-level = 1
 
 [profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+# Works on every pixel of a card for each frame that the light moves on it.
+[profile.dev.package.scrollrack-foil]
 opt-level = 3

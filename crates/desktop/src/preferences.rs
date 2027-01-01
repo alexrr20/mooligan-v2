@@ -283,6 +283,17 @@ pub fn outline(cx: &App) -> Hsla {
     }
 }
 
+/// The accent for text on the background: its ink on a light one, its fill on
+/// a dark one. The neutral accent's ink is that of the background itself.
+pub fn accent_text(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match Preferences::current(cx).accent {
+        Accent::Neutral => theme.primary,
+        _ if theme.mode.is_dark() => theme.primary,
+        _ => theme.primary_foreground,
+    }
+}
+
 /// Set the theme up as picked. Call it again when the system's appearance
 /// changes.
 pub fn apply_theme(window: &mut Window, cx: &mut App) {
@@ -334,7 +345,7 @@ fn line(fill: Rgba, ink: Rgba, background: Rgba) -> Rgba {
 }
 
 /// The contrast ratio of two opaque colors, by WCAG 2.
-fn contrast(a: Rgba, b: Rgba) -> f32 {
+pub(crate) fn contrast(a: Rgba, b: Rgba) -> f32 {
     let luminance = |c: Rgba| {
         let linear = |c: f32| match c {
             c if c <= 0.04045 => c / 12.92,

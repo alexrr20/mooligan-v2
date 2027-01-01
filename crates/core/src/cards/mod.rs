@@ -7,7 +7,7 @@ mod tests;
 use rusqlite::{Connection, OptionalExtension, Row};
 
 pub use crate::model::Prices;
-use crate::model::{CardSummary, Finish, format};
+use crate::model::{CardSummary, Finish, Foiling, format};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -56,6 +56,8 @@ pub struct CardDetail {
     pub legalities: Vec<(&'static str, format::Status)>,
     /// On Commander's list of cards that raise a deck's bracket.
     pub game_changer: bool,
+    /// What its foil looks like, if it's made in foil.
+    pub foiling: Foiling,
     /// Front-face images (from `card_images`).
     pub images: ImageUris,
     /// Empty for single-faced cards.
@@ -94,7 +96,8 @@ SELECT c.id, c.oracle_id, c.name, c.layout, c.mana_cost, c.cmc, c.type_line,
        c.set_code, c.set_name, c.collector_number, c.rarity, c.released_at,
        c.artist, c.digital, c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix,
        c.legal_formats, c.banned_formats, c.restricted_formats,
-       i.small, i.normal, i.large, i.art_crop, c.game_changer, c.finishes
+       i.small, i.normal, i.large, i.art_crop, c.game_changer, c.finishes,
+       c.promo_types
 FROM cards c
 LEFT JOIN card_images i ON i.card_id = c.id
 WHERE c.id = ?1";
@@ -111,21 +114,26 @@ ORDER BY face_index";
 pub(crate) const SUMMARY_COLUMNS: &str = "\
 c.id, c.oracle_id, c.name, c.mana_cost, c.type_line, c.set_code, \
 c.collector_number, c.rarity, c.set_name, c.released_at, \
-c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix, i.normal, c.game_changer";
+c.usd, c.usd_foil, c.eur, c.eur_foil, c.tix, i.normal, c.game_changer, c.promo_types";
+
+/// Number of [`SUMMARY_COLUMNS`].
+pub(crate) const SUMMARY_LEN: usize = 18;
 
 /// A row selecting [`SUMMARY_COLUMNS`] first.
 pub(crate) fn summary_row(r: &Row) -> rusqlite::Result<CardSummary> {
+    let (set_code, released_at): (String, String) = (r.get(5)?, r.get(9)?);
     Ok(CardSummary {
+        foiling: Foiling::of_printing(&set_code, &released_at, r.get_ref(17)?.as_str()?),
         id: r.get(0)?,
         oracle_id: r.get(1)?,
         name: r.get(2)?,
         mana_cost: r.get(3)?,
         type_line: r.get(4)?,
-        set_code: r.get(5)?,
+        set_code,
         collector_number: r.get(6)?,
         rarity: r.get(7)?,
         set_name: r.get(8)?,
-        released_at: r.get(9)?,
+        released_at,
         prices: Prices {
             usd: r.get(10)?,
             usd_foil: r.get(11)?,
@@ -189,7 +197,9 @@ fn card_row(r: &Row) -> rusqlite::Result<(CardDetail, String)> {
         .enumerate()
         .map(|(i, &f)| (f, format::status(1 << i, legal, banned, restricted)))
         .collect();
+    let (set_code, released_at): (String, String) = (r.get(15)?, r.get(19)?);
     let detail = CardDetail {
+        foiling: Foiling::of_printing(&set_code, &released_at, r.get_ref(36)?.as_str()?),
         id: r.get(0)?,
         oracle_id: r.get(1)?,
         name: r.get(2)?,
@@ -205,11 +215,11 @@ fn card_row(r: &Row) -> rusqlite::Result<(CardDetail, String)> {
         colors: r.get(12)?,
         color_identity: r.get(13)?,
         keywords: Vec::new(),
-        set_code: r.get(15)?,
+        set_code,
         set_name: r.get(16)?,
         collector_number: r.get(17)?,
         rarity: r.get(18)?,
-        released_at: r.get(19)?,
+        released_at,
         artist: r.get(20)?,
         digital: r.get(21)?,
         finishes: Finish::list(&r.get::<_, String>(35)?),

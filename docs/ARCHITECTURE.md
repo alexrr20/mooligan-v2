@@ -68,6 +68,7 @@ An MTG companion app for desktop and mobile. Solo hobby project, no release pres
 - Searchable fully offline with Scryfall's full search syntax, e.g. `t:creature c:g cmc<=3 o:"draw a card"`. Some results still differ slightly from scryfall.com; see [SEARCH_PARITY.md](SEARCH_PARITY.md).
 - For people who don't know the syntax, the Search tab has filter controls (colors, type, mana value, set, …). The query text is their only state: `crates/core/src/search/filters.rs` reads the filters out of a query and edits single terms in it, so typing and clicking stay in step and any UI can reuse it.
 - Card images are fetched on demand from Scryfall's image CDN and cached on disk.
+- **Foils** show on the card images instead of in a badge: the app paints them on (`crates/foil`). What a printing's foil looks like (`Foiling` in `crates/core/src/model.rs`) comes from its `promo_types`, such as `surgefoil` or `galaxyfoil`; those that look alike share a look, and etched cards have their own. Scryfall's pictures of many special foils already show the pattern, such as the paw prints of `chocobotrackfoil`. Those are `Pictured`: no pattern is drawn on them, and the light plays on the one that's there. Of surge, halo and galaxy foils there are pictures of both kinds, and `Foiling::of_printing` tells them apart by set and year. Nothing in the data says which kind a picture is, so **look at the pictures when a new set has one of these**. GPUI has no shaders of ours nor blend modes, so the pixels are worked out on the CPU, a few milliseconds per card, never on the main thread. The crate is apart from the app so that it's optimized in development builds too. `LruImageCache` keeps the results with the other images (`crates/desktop/src/foil.rs`). Tables have no pictures and name the finish instead, and so does the collection's list, whose pictures are tiny.
 - Mana and card symbols are Scryfall's SVGs, bundled in the desktop app (`crates/desktop/assets/mana`) so they show offline and without a delay. Card type symbols are from the Mana font (`crates/desktop/assets/types`).
 - The set list (`/sets`, announced sets included) is imported along with the cards. `scrollrack sets` refreshes it alone, at most one request a day, to pick up new announcements. The Sets tab lays it out as a timeline (`crates/core/src/sets.rs`): upcoming sets first, then by year, with tokens, promos and other companions under their parent set. Each set has a page with every printing in it, in collector number order, and what they cost together on the marketplace picked in the settings (`sets::price`): each in the cheaper of its finishes, and in a tooltip also one of each card, as the rare versions make up most of the total.
 - **Secret Lair drops** (`crates/core/src/drops.rs`) are on the timeline one by one, each with its own date and page. A switch on the tab hides them, and is remembered (`sets_drops`). Scryfall has them all in one set from 2019, so which card is from which drop comes from [MTGJSON](https://mtgjson.com)'s `SLD.json` (1 MB), downloaded by `scrollrack import` and `scrollrack sets` at most once a day into `card_drops`. Bonus cards, tokens and some others aren't assigned to a drop there. They are only on the page of the whole set, which stays. Drops aren't sets to search for: `s:sld` finds them all.
@@ -104,6 +105,7 @@ A card opens in the middle of the window, over the dimmed page (`crates/desktop/
 - `Layout` works out all sizes from the window's, so that whole printings show and there's always page left to click on. Only the printings and the rules scroll, and in a very low window the last column.
 - It's a modal dialog on the headless `Dialog` of `gpui-kit`, which looks after escape, clicks beside it and the focus. The app keeps it (`OpenCard` in `app.rs`) and closes it when the page changes.
 - Scrolling over the image, the arrows below it, or the arrow keys go to the previous and next card. `Glide` moves the images along with a trackpad, and a spring takes them on when it's let go of, or by the notches of a wheel; the keys don't wait for any of it. The card changes as the images pass halfway, while what's beside them is faded out. For that the cards before and after are loaded ahead (`near`). The order is that of the page: every view that opens cards also lists them (`card_ids`, and `DeckEditor::listed` with the deck slots).
+- The light on a foil follows the pointer over the image (`Shine` in `crates/desktop/src/foil.rs`), and goes back to where it is in lists when the pointer leaves. With reduced motion it stays there.
 
 ### Settings page
 
@@ -184,7 +186,7 @@ They all need an account and build on sync. Friends (step 5) and public decks wo
 
 **Friends:**
 
-- People find each other by a **username** (3 to 20 of `a-z`, `0-9`, `_`, starting with a letter, case-insensitive), never by email. Only someone with a username can send requests. It can be changed, not removed.
+- People find each other by a **username** (3 to 20 of `a-z`, `0-9`, `_`, starting with a letter, case-insensitive), never by email. Only someone with a username can send requests. It can be changed, not removed. The desktop app requires one: it asks as the last step of signing in, and again after a sync as long as the account has none. The only way around it is signing out.
 - Friend requests are accepted, declined or cancelled. Asking someone who already asked you makes you friends at once. Removing and declining are idempotent, so retries are harmless.
 - **Blocking** ends the friendship and drops requests both ways. The blocked person isn't told: their new requests look sent to them and never reach you, and unblocking drops them rather than surfacing them.
 - A friend's collection is read-only, and visible only if its owner allows it (*Share my collection and groups*: off by default, one setting for all friends). Its groups are part of it, wishlists included. Decks aren't: each is made public on its own, see below.
@@ -233,6 +235,7 @@ crates/
   core/      domain logic, SQLite, search, sync client
   cli/       dev tool: import bulk data, run searches
   desktop/   GPUI app
+  foil/      paints foils on card images
   ffi/       UniFFI bindings for mobile
   protocol/  messages between the app and the account server
   server/    account and sync server

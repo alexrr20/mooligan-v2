@@ -29,8 +29,10 @@ use gpui_kit::{
 use scrollrack_core::collection::{CollectionEntry, ListOptions, Slot, Sort};
 use scrollrack_core::decklist::Style;
 use scrollrack_core::groups::{Added, Group, GroupSummary, Kind};
+use scrollrack_core::model::Finish;
 
 use self::cards::Layout;
+use crate::card_detail::Listed;
 use crate::dialogs::{self, ImportTarget};
 use crate::friends::Friends;
 use crate::image_cache::{ImageStore, LruImageCache};
@@ -51,7 +53,7 @@ const SORTS: [(Sort, &str); 4] = [
 ];
 
 pub enum CollectionEvent {
-    OpenCard(String),
+    OpenCard { card_id: String, finish: Finish },
 }
 
 /// Whose collection is shown.
@@ -214,10 +216,13 @@ impl CollectionView {
     }
 
     /// The cards on the page shown, in order.
-    pub fn card_ids(&self) -> Vec<String> {
+    pub fn listed(&self) -> Vec<Listed> {
         match &self.state {
             State::Loaded(page) => (page.data.page.entries.iter())
-                .map(|e| e.card_id.clone())
+                .map(|e| Listed {
+                    finish: Some(e.finish),
+                    ..Listed::new(e.card_id.clone())
+                })
                 .collect(),
             _ => Vec::new(),
         }

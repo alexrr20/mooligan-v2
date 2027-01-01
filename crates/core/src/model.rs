@@ -47,6 +47,8 @@ pub struct CardSummary {
     pub image_normal: Option<String>,
     /// On Commander's list of cards that raise a deck's bracket.
     pub game_changer: bool,
+    /// What its foil looks like, if it's made in foil.
+    pub foiling: Foiling,
 }
 
 /// Market prices of one printing, from Scryfall at import time.
@@ -466,6 +468,95 @@ impl Finish {
     }
 }
 
+/// What a foil looks like. Newer sets have foils of their own besides the
+/// traditional one; those that look alike are one here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Foiling {
+    #[default]
+    Traditional,
+    /// Matte, with fine glitter.
+    Etched,
+    /// Without colors of its own.
+    Silver,
+    Gilded,
+    /// Bands in strong colors.
+    Rainbow,
+    /// Streaks across the card.
+    Surge,
+    /// Thin rings that overlap.
+    Ripple,
+    /// Marbled swirls.
+    Halo,
+    /// Stars and planets.
+    Galaxy,
+    /// A dragon's scales.
+    Dragonscale,
+    /// Fine lines to feel, along with the art.
+    Textured,
+    /// With a pattern that the card's picture already shows.
+    Pictured,
+}
+
+impl Foiling {
+    pub const ALL: [Foiling; 12] = [
+        Foiling::Traditional,
+        Foiling::Etched,
+        Foiling::Silver,
+        Foiling::Gilded,
+        Foiling::Rainbow,
+        Foiling::Surge,
+        Foiling::Ripple,
+        Foiling::Halo,
+        Foiling::Galaxy,
+        Foiling::Dragonscale,
+        Foiling::Textured,
+        Foiling::Pictured,
+    ];
+
+    /// That of a printing's foils. Its `promo_types` are a JSON array of
+    /// Scryfall's names.
+    pub fn of_printing(set_code: &str, released_at: &str, promo_types: &str) -> Foiling {
+        let named = |name| {
+            Some(match name {
+                "surgefoil" => Foiling::Surge,
+                "galaxyfoil" => Foiling::Galaxy,
+                "halofoil" => Foiling::Halo,
+                "ripplefoil" => Foiling::Ripple,
+                "dragonscalefoil" => Foiling::Dragonscale,
+                "textured" => Foiling::Textured,
+                "silverfoil" | "silverscroll" => Foiling::Silver,
+                "gilded" | "gleaminggold" | "firstplacefoil" => Foiling::Gilded,
+                "rainbowfoil" | "doublerainbow" => Foiling::Rainbow,
+                "chocobotrackfoil" | "stepandcompleat" | "confettifoil" | "manafoil"
+                | "fracturefoil" | "facetfoil" | "dazzlefoil" | "cosmicfoil"
+                | "singularityfoil" | "oilslick" | "raisedfoil" | "embossed" => Foiling::Pictured,
+                _ => return None,
+            })
+        };
+        let foiling = (promo_types.split('"').find_map(named)).unwrap_or_default();
+        // Of these, Scryfall has pictures both with the pattern and without.
+        // Which ones is from looking at them.
+        let pictured = match foiling {
+            Foiling::Surge => {
+                ["40k", "t40k", "pf23", "hob", "hoc", "trk", "ttrk", "ttrc"].contains(&set_code)
+            }
+            Foiling::Halo => set_code != "sld" || released_at >= "2024",
+            Foiling::Galaxy => released_at < "2024",
+            _ => false,
+        };
+        if pictured { Foiling::Pictured } else { foiling }
+    }
+
+    /// What's on a copy in `finish` of a printing with these foils.
+    pub fn on(self, finish: Finish) -> Option<Foiling> {
+        match finish {
+            Finish::Nonfoil => None,
+            Finish::Foil => Some(self),
+            Finish::Etched => Some(Foiling::Etched),
+        }
+    }
+}
+
 /// A physical card's condition (TCGplayer's scale). Stored as
 /// [`Condition::as_str`]; **never rename the stored keys**.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -556,6 +647,41 @@ mod tests {
             Marketplace::Cardmarket.search_url("Fire // Ice"),
             "https://www.cardmarket.com/en/Magic/Products/Search?searchString=Fire+Ice"
         );
+    }
+
+    #[test]
+    fn foils_differ_by_printing_and_finish() {
+        let of = |promo_types| Foiling::of_printing("ltr", "2023-06-23", promo_types);
+        assert_eq!(of("[]"), Foiling::Traditional);
+        assert_eq!(of("[\"prerelease\",\"datestamped\"]"), Foiling::Traditional);
+        assert_eq!(of("[\"boosterfun\",\"surgefoil\"]"), Foiling::Surge);
+        let on = |finish| Foiling::Surge.on(finish);
+        assert_eq!(
+            Finish::ALL.map(on),
+            [None, Some(Foiling::Surge), Some(Foiling::Etched)]
+        );
+    }
+
+    #[test]
+    fn a_pattern_that_the_picture_shows_is_not_drawn_again() {
+        let of = |set_code, released_at, name| {
+            Foiling::of_printing(set_code, released_at, &format!("[\"{name}\"]"))
+        };
+        // Paw prints, and Phyrexian symbols.
+        let chocobo = of("fin", "2025-06-13", "chocobotrackfoil");
+        assert_eq!(chocobo, Foiling::Pictured);
+        let phyrexian = of("one", "2023-02-10", "stepandcompleat");
+        assert_eq!(phyrexian, Foiling::Pictured);
+
+        // The same foil with either kind of picture.
+        for (name, drawn, shown) in [
+            ("surgefoil", ("ltc", "2023-11-03"), ("hoc", "2026-08-14")),
+            ("halofoil", ("sld", "2023-04-23"), ("sld", "2026-11-30")),
+            ("galaxyfoil", ("eos", "2025-08-01"), ("unf", "2022-10-07")),
+        ] {
+            assert_ne!(of(drawn.0, drawn.1, name), Foiling::Pictured, "{name}");
+            assert_eq!(of(shown.0, shown.1, name), Foiling::Pictured, "{name}");
+        }
     }
 
     #[test]

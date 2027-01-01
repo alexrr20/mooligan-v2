@@ -20,6 +20,7 @@ mod deck_stats;
 mod decks_view;
 mod dialogs;
 mod filter_bar;
+mod foil;
 mod fonts;
 mod friends;
 mod friends_view;

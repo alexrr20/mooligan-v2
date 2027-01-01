@@ -16,7 +16,8 @@ COPY crates/server crates/server
 COPY crates/core/Cargo.toml crates/core/Cargo.toml
 COPY crates/cli/Cargo.toml crates/cli/Cargo.toml
 COPY crates/desktop/Cargo.toml crates/desktop/Cargo.toml
-RUN for crate in core cli desktop; do \
+COPY crates/foil/Cargo.toml crates/foil/Cargo.toml
+RUN for crate in core cli desktop foil; do \
         mkdir -p crates/$crate/src && touch crates/$crate/src/lib.rs crates/$crate/src/main.rs; \
     done
 # No cache mounts: Railway only documents ones with its own service id in them.

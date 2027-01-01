@@ -587,12 +587,7 @@ impl DeckEditor {
                         false => s.into_any_element(),
                     }),
             )
-            .child(
-                h_flex()
-                    .gap(px(2.))
-                    .children(finish_dot(card))
-                    .children(game_changer_dot(card)),
-            )
+            .child(h_flex().gap(px(2.)).children(game_changer_dot(card)))
             .into_any_element()
     }
 
@@ -609,7 +604,7 @@ impl DeckEditor {
         let hovered = self.hovered.as_ref() == Some(&card.slot());
         let preview = (card.card.as_ref())
             .filter(|_| hovered && covered)
-            .map(|card| self.render_preview(card, cx));
+            .map(|summary| self.render_preview(summary, card.finish, cx));
         let steps = (hovered && self.editable()).then(|| self.render_steps(card, cx));
         let ring = hovered || self.selected.as_deref() == Some(card.card_id.as_str());
         let face = self.render_face(card, width, cx);
@@ -645,7 +640,10 @@ impl DeckEditor {
     /// A card's image, or its name if the catalog doesn't have it.
     fn render_face(&self, card: &DeckCard, width: Pixels, cx: &mut App) -> Div {
         match &card.card {
-            Some(summary) => card_grid::face(summary, width, &self.images, &self.decoded, cx),
+            Some(summary) => {
+                let (images, decoded) = (&self.images, &self.decoded);
+                card_grid::face(summary, card.finish, width, images, decoded, cx)
+            }
             None => card_grid::unknown(card_name(card), width, cx),
         }
     }
@@ -663,9 +661,9 @@ impl DeckEditor {
         div()
             .id(ElementId::Name(format!("{name}-{}", row_id(card)).into()))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_card(slot.card_id.clone(), Some(slot.clone()), cx)
-            }))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.open_card(this.as_listed(slot.clone()), cx)),
+            )
             .on_mouse_move(
                 cx.listener(move |this, _, _, cx| this.set_hovered(Some(moved_slot.clone()), cx)),
             )
@@ -699,13 +697,6 @@ impl DeckEditor {
                 self.card_element("tile", card, cx)
                     .relative()
                     .child(face.when(ring, |s| s.border_color(ring_color)))
-                    .children(card_grid::finish_chip(card.finish).map(|chip| {
-                        div()
-                            .absolute()
-                            .bottom(px(8.))
-                            .left(px(8.))
-                            .child(chip.shadow_sm())
-                    }))
                     .test_support()
                     .map(|s| self.with_menu(s, card, cx)),
             )
@@ -727,7 +718,7 @@ impl DeckEditor {
     fn row_preview(&self, card: &DeckCard, cx: &mut App) -> Option<AnyElement> {
         (card.card.as_ref())
             .filter(|_| self.hovered.as_ref() == Some(&card.slot()))
-            .map(|card| self.render_preview(card, cx))
+            .map(|summary| self.render_preview(summary, card.finish, cx))
     }
 
     /// A line of the table, still empty.
@@ -875,8 +866,8 @@ impl DeckEditor {
 
     /// The hovered card, to the right of what it's put in, and inside the
     /// window. Beside a row it's over the sidebar rather than other rows.
-    fn render_preview(&self, card: &CardSummary, cx: &mut App) -> AnyElement {
-        card_grid::preview(card, &self.images, &self.decoded, cx)
+    fn render_preview(&self, card: &CardSummary, finish: Finish, cx: &mut App) -> AnyElement {
+        card_grid::preview(card, finish, &self.images, &self.decoded, cx)
             .left_full()
             .into_any_element()
     }
@@ -983,21 +974,6 @@ fn render_quantity(card: &DeckCard, remove: AnyElement, add: AnyElement) -> Div 
 fn render_cost(card: &DeckCard, cx: &App) -> Option<impl IntoElement + use<>> {
     let cost = card.card.as_ref()?.mana_cost.as_deref()?;
     (!cost.is_empty()).then(|| mana::mana_cost(cost, cx))
-}
-
-/// [`finish_chip`] where there's no room for words.
-fn finish_dot(card: &DeckCard) -> Option<AnyElement> {
-    let (shine, _) = card_grid::finish_colors(card.finish)?;
-    let name = card.finish.display_name();
-    let dot = div()
-        .id(ElementId::Name(format!("finish-{}", row_id(card)).into()))
-        .w(px(14.))
-        .h(px(5.))
-        .rounded_full()
-        .bg(shine)
-        .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
-        .test_support();
-    Some(dot.into_any_element())
 }
 
 fn is_game_changer(card: &DeckCard) -> bool {

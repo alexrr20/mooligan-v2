@@ -14,6 +14,7 @@ use gpui_kit::{
 use scrollrack_core::sync::protocol::MAX_DECK_DESCRIPTION;
 
 use super::{DeckEditor, State};
+use crate::card_detail::Listed;
 use crate::dialogs;
 use crate::ui;
 use crate::user_data::{DeckPage, Revision, run_in, write_in};
@@ -294,7 +295,16 @@ impl DeckEditor {
                 Ok((slot.map(|c| c.slot()), found))
             },
             |this, result: Result<_, String>, window, cx| match result {
-                Ok((slot, card_id)) => this.open_card(card_id, slot, cx),
+                Ok((slot, card_id)) => {
+                    let card = match slot {
+                        Some(slot) => Listed {
+                            card_id,
+                            ..this.as_listed(slot)
+                        },
+                        None => Listed::new(card_id),
+                    };
+                    this.open_card(card, cx)
+                }
                 Err(e) => ui::notify_error(e, window, cx),
             },
         )

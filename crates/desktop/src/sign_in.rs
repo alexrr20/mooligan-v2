@@ -1,5 +1,7 @@
 //! Passwordless sign-in. Dropping this page cancels outstanding requests and
-//! gives up any token still waiting on a collection choice.
+//! gives up any token still waiting on a collection choice. An account without
+//! a username, as every new one, is asked for it last, and this page comes back
+//! for it until there's one.
 
 use std::time::Duration;
 
@@ -19,11 +21,14 @@ use gpui_kit::{
     linear_gradient, point, px, radians, rgb, size, svg, white,
 };
 use scrollrack_core::sync::CollectionChoice;
-use scrollrack_core::sync::account::Conflict;
+use scrollrack_core::sync::account::{Conflict, Identity, Link};
 use scrollrack_core::sync::protocol::CODE_LENGTH;
+use scrollrack_core::sync::protocol::validate::normalize_username;
 
 use crate::app::TITLE_BAR_HEIGHT;
-use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, PendingSignIn};
+use crate::friends::Friends;
+use crate::friends_view::{invalid_username, lost, username_rule};
+use crate::sync::{AccountEvent, AccountSync, Failure, FailureKind, FriendAction, PendingSignIn};
 use crate::ui;
 use crate::updates;
 use crate::user_data::run_in;
@@ -45,16 +50,24 @@ enum Step {
         choice: Option<CollectionChoice>,
     },
     /// The database is being linked. Too late to cancel.
-    Linking,
+    Linking {
+        needs_username: bool,
+    },
+    /// Signed in, as this. The way out is to sign out.
+    Username {
+        identity: Identity,
+    },
 }
 
 pub struct SignInPage {
     /// The app focuses this when the active control goes away.
     page_focus: FocusHandle,
     account: Entity<AccountSync>,
+    friends: Entity<Friends>,
     step: Step,
     email: Entity<InputState>,
     code: Entity<InputState>,
+    username: Entity<InputState>,
     /// The request being waited for. Replacing or dropping it ignores the
     /// answer.
     request: Option<Task<()>>,
@@ -69,12 +82,14 @@ pub struct SignInPage {
 impl EventEmitter<DismissEvent> for SignInPage {}
 
 impl SignInPage {
+    /// Signed in already, it's only for the username.
     pub fn new(
-        account: Entity<AccountSync>,
+        friends: Entity<Friends>,
         page_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let account = friends.read(cx).account().clone();
         let known_email = account.read(cx).expired().map(|l| l.email.clone());
         let email = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("you@example.com");
@@ -84,6 +99,7 @@ impl SignInPage {
             input
         });
         let code = cx.new(|cx| InputState::new(window, cx).placeholder("123456"));
+        let username = cx.new(|cx| InputState::new(window, cx).placeholder("username"));
         let subscriptions = vec![
             cx.subscribe_in(&email, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.send_code(window, cx),
@@ -95,40 +111,85 @@ impl SignInPage {
                 InputEvent::Change => this.clear_messages(cx),
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
             }),
-            cx.observe(&account, |_, account, cx| {
-                // Also follows sign-ins made by another program.
-                if account.read(cx).link().is_some() {
+            cx.subscribe_in(
+                &username,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.save_username(window, cx),
+                    InputEvent::Change => this.clear_messages(cx),
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                },
+            ),
+            cx.observe_in(&account, window, |this, _, window, cx| {
+                this.account_changed(window, cx)
+            }),
+            cx.observe(&friends, |this, friends, cx| {
+                // Picked on another device, for example.
+                if matches!(this.step, Step::Username { .. })
+                    && friends.read(cx).username().is_some()
+                {
                     cx.emit(DismissEvent);
                 }
             }),
             cx.subscribe_in(&account, window, |this, _, event, window, cx| {
                 if let AccountEvent::SignInFailed(error) = event
-                    && matches!(this.step, Step::Linking)
+                    && matches!(this.step, Step::Linking { .. })
                 {
                     this.restart(Some(error.clone()), window, cx);
                 }
             }),
         ];
-        email.update(cx, |input, cx| input.focus(window, cx));
-        Self {
+        let step = match account.read(cx).link() {
+            Some(link) => Step::Username {
+                identity: link.identity(),
+            },
+            None => Step::Email,
+        };
+        let this = Self {
             page_focus,
             account,
-            step: Step::Email,
+            friends,
+            step,
             email,
             code,
+            username,
             request: None,
             error: None,
             outdated: false,
             note: None,
             _subscriptions: subscriptions,
-        }
+        };
+        this.focus(window, cx);
+        this
     }
 
     fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.step {
             Step::Email => self.email.update(cx, |i, cx| i.focus(window, cx)),
             Step::Code { .. } => self.code.update(cx, |i, cx| i.focus(window, cx)),
+            Step::Username { .. } => self.username.update(cx, |i, cx| i.focus(window, cx)),
             _ => {}
+        }
+    }
+
+    /// Follow sign-ins and sign-outs, also those made by another program.
+    fn account_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.account.read(cx).link().map(Link::identity);
+        match (&self.step, now) {
+            (Step::Username { identity }, now) if now.as_ref() == Some(identity) => {}
+            (
+                Step::Linking {
+                    needs_username: true,
+                },
+                Some(identity),
+            ) => {
+                self.step = Step::Username { identity };
+                self.focus(window, cx);
+                cx.notify();
+            }
+            // The sign-in the username was for is over.
+            (Step::Username { .. }, _) | (_, Some(_)) => cx.emit(DismissEvent),
+            (_, None) => {}
         }
     }
 
@@ -251,7 +312,9 @@ impl SignInPage {
     }
 
     fn link(&mut self, pending: PendingSignIn, choice: CollectionChoice, cx: &mut Context<Self>) {
-        self.step = Step::Linking;
+        self.step = Step::Linking {
+            needs_username: pending.needs_username,
+        };
         self.account
             .update(cx, |account, cx| account.sign_in(pending, choice, cx));
         cx.notify();
@@ -278,6 +341,39 @@ impl SignInPage {
         }
     }
 
+    fn save_username(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !matches!(self.step, Step::Username { .. }) {
+            return;
+        }
+        let typed = self.username.read(cx).value();
+        if typed.trim().is_empty() {
+            return;
+        }
+        let Some(name) = normalize_username(&typed) else {
+            self.error = Some(invalid_username().into());
+            cx.notify();
+            return;
+        };
+        self.clear_messages(cx);
+        let set = self.friends.update(cx, |friends, cx| {
+            friends.act(FriendAction::SetUsername(name), cx)
+        });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = set.await;
+            let _ = this.update(cx, |this, cx| {
+                this.request = None;
+                match result {
+                    Ok(_) => cx.emit(DismissEvent),
+                    // The account says so, and this page closes.
+                    Err(e) if lost(&e) => {}
+                    Err(e) => this.failed(e, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn render_field(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::input::InputContentType;
         let (state, label, icon, kind) = match self.step {
@@ -287,6 +383,12 @@ impl SignInPage {
                 include_bytes!("../assets/sign_in/mail.svg").as_slice(),
                 InputContentType::EmailAddress,
             ),
+            Step::Username { .. } => (
+                &self.username,
+                "Username",
+                include_bytes!("../assets/icons/profile.svg").as_slice(),
+                InputContentType::Username,
+            ),
             _ => (
                 &self.code,
                 "Sign-in code",
@@ -295,6 +397,7 @@ impl SignInPage {
             ),
         };
         let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        let rule = matches!(self.step, Step::Username { .. }) && self.error.is_none();
         let (error, update) = match self.outdated {
             true => {
                 let (text, action) = updates::too_old(cx);
@@ -356,6 +459,9 @@ impl SignInPage {
             )
             .child(gpui_kit::Styled::h(field, px(48.)))
             .children(error.map(|error| Label::new(error).text_sm().text_color(rgb(0xff9ca6))))
+            .when(rule, |field| {
+                field.child(Label::new(username_rule()).text_sm().text_color(rgb(MUTED)))
+            })
             .children(update.map(|action| {
                 h_flex().child(
                     secondary("account-update", action.label(), cx)
@@ -425,6 +531,29 @@ impl SignInPage {
                             ),
                     )
                     .child(self.cancel("Cancel", cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_username(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let empty = self.username.read(cx).value().trim().is_empty();
+        v_flex()
+            .gap(px(16.))
+            .child(heading(
+                "Pick a username",
+                "It's how friends find you. Your email address stays private.",
+            ))
+            .child(self.render_field(window, cx))
+            .child(
+                primary("account-username", "Continue", empty, self.busy(), cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.save_username(window, cx))),
+            )
+            .child(
+                secondary("account-leave", "Sign out", cx)
+                    .w_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.account.update(cx, |account, cx| account.sign_out(cx))
+                    })),
             )
             .into_any_element()
     }
@@ -579,7 +708,8 @@ impl Render for SignInPage {
             Step::Choose {
                 conflict, choice, ..
             } => self.render_choice(*conflict, *choice, cx),
-            Step::Linking => {
+            Step::Username { .. } => self.render_username(window, cx),
+            Step::Linking { .. } => {
                 heading("Signing in…", "Syncing your decks and collection.").into_any_element()
             }
         };
@@ -616,7 +746,8 @@ impl Render for SignInPage {
             .text_color(white())
             .track_focus(&self.page_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !matches!(this.step, Step::Linking) {
+                let stays = matches!(this.step, Step::Linking { .. } | Step::Username { .. });
+                if event.keystroke.key == "escape" && !stays {
                     cx.emit(DismissEvent);
                     cx.stop_propagation();
                 }

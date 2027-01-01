@@ -490,11 +490,17 @@ impl Backend {
                 url: url.to_string(),
                 verified,
                 conflict: None,
+                needs_username: false,
                 executor,
             };
             pending.conflict = self
                 .user
                 .with(|conn| account::needs_choice(conn, &pending.verified.account))?;
+            // Signing in works without knowing: it's found out after the first
+            // sync then.
+            pending.needs_username = (pending.server.as_ref())
+                .and_then(|server| server.social().ok())
+                .is_some_and(|social| social.profile.username.is_none());
             Ok(pending)
         })
     }
@@ -766,6 +772,9 @@ pub struct PendingSignIn {
     verified: VerifyResponse,
     /// The user must choose what happens to the two collections.
     pub conflict: Option<Conflict>,
+    /// The account has no username yet, as every new one. `false` if the server
+    /// didn't say.
+    pub needs_username: bool,
     executor: BackgroundExecutor,
 }
 

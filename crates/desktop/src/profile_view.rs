@@ -19,11 +19,12 @@ use gpui_kit::{
 use scrollrack_core::art::Art;
 use scrollrack_core::collection::{CollectionEntry, ListOptions, Sort, Stats};
 use scrollrack_core::decks::DeckSummary;
-use scrollrack_core::model::Marketplace;
+use scrollrack_core::model::{Finish, Marketplace};
 
 use crate::account_dialog;
 use crate::app::Tab;
 use crate::art_picker::{self, Purpose, art_banner, art_image};
+use crate::card_detail::Listed;
 use crate::card_grid;
 use crate::decks_view::small_tile;
 use crate::friends::Friends;
@@ -60,8 +61,11 @@ const CARDS: usize = 16;
 
 pub enum ProfileEvent {
     OpenDeck(String),
-    /// Open the card with this Scryfall id.
-    OpenCard(String),
+    /// Open the card with this Scryfall id, as it is in the collection.
+    OpenCard {
+        card_id: String,
+        finish: Finish,
+    },
     Show(Tab),
 }
 
@@ -184,10 +188,14 @@ impl ProfileView {
     }
 
     /// The cards of the collection listed, in order.
-    pub fn card_ids(&self) -> Vec<String> {
+    pub fn listed(&self) -> Vec<Listed> {
         match &self.page {
             Some(Ok(page)) => (page.cards.iter())
-                .filter_map(|e| Some(e.card.as_ref()?.id.clone()))
+                .filter(|e| e.card.is_some())
+                .map(|e| Listed {
+                    finish: Some(e.finish),
+                    ..Listed::new(e.card_id.clone())
+                })
                 .collect(),
             _ => Vec::new(),
         }
@@ -530,8 +538,9 @@ impl ProfileView {
         let Some(card) = &entry.card else {
             return div().w(width).into_any_element();
         };
-        let picture = card_grid::picture(card, width, &self.images, &self.decoded, cx);
-        let id = card.id.clone();
+        let (images, decoded) = (&self.images, &self.decoded);
+        let picture = card_grid::picture(card, entry.finish, width, images, decoded, cx);
+        let (card_id, finish) = (card.id.clone(), entry.finish);
         let mut facts: Vec<String> = Vec::new();
         let market = Preferences::current(cx).marketplace;
         facts.extend(entry.unit_price(market).map(|p| ui::price(p, cx)));
@@ -544,7 +553,8 @@ impl ProfileView {
             .flex_none()
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(ProfileEvent::OpenCard(id.clone()));
+                let card_id = card_id.clone();
+                cx.emit(ProfileEvent::OpenCard { card_id, finish });
             }))
             .child(picture)
             .child(div().pt_1().truncate().text_xs().child(card.name.clone()))
