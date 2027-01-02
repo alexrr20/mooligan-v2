@@ -3,9 +3,10 @@
 //! change out rather than block everything behind it.
 
 use crate::{
-    BOARDS, BRACKETS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckChange, FINISHES,
-    GROUP_KINDS, GroupCardChange, GroupChange, MAX_BANNER_POSITION, MAX_BATCH_CHANGES, MAX_COMMENT,
-    MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
+    BOARDS, BRACKETS, Batch, CONDITIONS, CollectionChange, DeckCardChange, DeckCategoriesChange,
+    DeckChange, FINISHES, GROUP_KINDS, GroupCardChange, GroupChange, MAX_BANNER_POSITION,
+    MAX_BATCH_CHANGES, MAX_CARD_CATEGORIES, MAX_CATEGORY_NAME, MAX_COMMENT, MAX_DECK_DESCRIPTION,
+    MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, MAX_USERNAME, MIN_USERNAME,
 };
 use std::collections::HashSet;
 
@@ -25,6 +26,9 @@ impl Batch {
         if !c.deck_cards.iter().all(DeckCardChange::is_valid) {
             return Err("bad deck card");
         }
+        if !(c.deck_categories.iter()).all(DeckCategoriesChange::is_valid) {
+            return Err("bad categories");
+        }
         if !c.collection.iter().all(CollectionChange::is_valid) {
             return Err("bad collection entry");
         }
@@ -40,6 +44,11 @@ impl Batch {
             .iter()
             .map(|d| (&d.deck_id, &d.board, &d.card_id, &d.finish))
             .collect();
+        let deck_categories: HashSet<_> = c
+            .deck_categories
+            .iter()
+            .map(|d| (&d.deck_id, &d.oracle_id))
+            .collect();
         let collection: HashSet<_> = c
             .collection
             .iter()
@@ -51,8 +60,12 @@ impl Batch {
             .iter()
             .map(|e| (&e.group_id, &e.card_id, &e.finish, &e.condition, &e.lang))
             .collect();
-        let rows =
-            decks.len() + deck_cards.len() + collection.len() + groups.len() + group_cards.len();
+        let rows = decks.len()
+            + deck_cards.len()
+            + deck_categories.len()
+            + collection.len()
+            + groups.len()
+            + group_cards.len();
         if rows != c.len() {
             return Err("the same row twice");
         }
@@ -97,6 +110,17 @@ impl DeckCardChange {
             && BOARDS.contains(&self.board.as_str())
             && FINISHES.contains(&self.finish.as_str())
             && (0..=MAX_QUANTITY).contains(&self.quantity)
+    }
+}
+
+impl DeckCategoriesChange {
+    pub fn is_valid(&self) -> bool {
+        let names: HashSet<_> = self.categories.iter().collect();
+        is_uuid(&self.deck_id)
+            && is_uuid(&self.oracle_id)
+            && self.categories.len() <= MAX_CARD_CATEGORIES
+            && names.len() == self.categories.len()
+            && self.categories.iter().all(|name| is_category(name))
     }
 }
 
@@ -186,6 +210,12 @@ pub fn comment_text(s: &str) -> Option<String> {
 /// At most `max` characters, and none that Postgres can't store.
 fn is_text(s: &str, max: usize) -> bool {
     !s.contains('\0') && s.chars().count() <= max
+}
+
+/// What a category may be called. The app is stricter, to keep them readable in
+/// the deck lists of other sites.
+pub fn is_category(s: &str) -> bool {
+    !s.trim().is_empty() && !s.contains(char::is_control) && is_text(s, MAX_CATEGORY_NAME)
 }
 
 /// `s` made to fit [`DeckChange::is_valid`]'s rule for text.
@@ -326,6 +356,44 @@ mod tests {
             ..card.clone()
         };
         assert!(check(&[], &[&negative]).is_err());
+    }
+
+    #[test]
+    fn bad_categories_and_repeats_are_rejected() {
+        let change = |names: &[&str]| DeckCategoriesChange {
+            deck_id: ID.into(),
+            oracle_id: ID.into(),
+            categories: names.iter().map(|n| n.to_string()).collect(),
+        };
+        let check = |changes: &[DeckCategoriesChange]| {
+            Batch {
+                id: ID.into(),
+                changes: Changes {
+                    deck_categories: changes.to_vec(),
+                    ..Default::default()
+                },
+            }
+            .check()
+        };
+        for good in [&[][..], &["Ramp"], &["Ramp", "Card draw", "ramp"]] {
+            assert_eq!(check(&[change(good)]), Ok(()), "{good:?}");
+        }
+        let long = "é".repeat(MAX_CATEGORY_NAME + 1);
+        for bad in [
+            &["Ramp", "Ramp"][..],
+            &[""],
+            &[" "],
+            &["a\0"],
+            &["a\nb"],
+            &[&long],
+        ] {
+            assert!(check(&[change(bad)]).is_err(), "{bad:?}");
+        }
+        let many: Vec<String> = (0..=MAX_CARD_CATEGORIES).map(|i| i.to_string()).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(check(&[change(&many)]).is_err());
+        assert!(check(&[change(&many[1..])]).is_ok());
+        assert!(check(&[change(&["Ramp"]), change(&[])]).is_err());
     }
 
     #[test]

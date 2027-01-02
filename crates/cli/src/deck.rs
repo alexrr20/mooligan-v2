@@ -8,11 +8,12 @@ use clap::{Subcommand, ValueEnum};
 use rusqlite::Connection;
 use scrollrack_core::bracket::{self, Bracket};
 use scrollrack_core::buildable::{self, Archidekt, Match, Pool, Search, Store};
+use scrollrack_core::category;
 use scrollrack_core::combos::{self, Combo, Lack};
 use scrollrack_core::deck_sites::Having;
 use scrollrack_core::decklist::{self, Style};
 use scrollrack_core::decks::shopping::{self, Cart};
-use scrollrack_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot};
+use scrollrack_core::decks::{self, Deck, DeckCard, DeckList, DeckUpdate, Slot, categories};
 use scrollrack_core::friends;
 use scrollrack_core::legality::{self, Issue};
 use scrollrack_core::model::{Board, Finish, Marketplace, format};
@@ -51,14 +52,15 @@ pub enum DeckCommand {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Write a deck as an Arena or MTGO deck list, or a CSV.
+    /// Write a deck as an Arena or MTGO deck list, as one for Archidekt or
+    /// Moxfield, or as a CSV. The last three have the cards' categories.
     Export {
         /// Deck id, unambiguous id prefix, or name.
         deck: String,
         #[arg(long, value_enum, default_value_t = StyleArg::Arena)]
         style: StyleArg,
         /// Mark foil (`*F*`) and etched (`*E*`) cards, for deck sites. MTG
-        /// Arena doesn't take these. Not in MTGO lists; always in a CSV.
+        /// Arena doesn't take these. Not in MTGO lists; always in the others.
         #[arg(long)]
         finishes: bool,
         /// Output file (default: stdout).
@@ -97,6 +99,37 @@ pub enum DeckCommand {
         all: bool,
         #[arg(long, value_enum, default_value_t = BoardArg::Main)]
         board: BoardArg,
+    },
+    /// Say what a card is in a deck for, in your own words: put it in these
+    /// categories, besides those it has.
+    Categorize {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+        /// A card of the deck: its name, or the id of any printing.
+        card: String,
+        /// Such as Ramp or "Card draw".
+        #[arg(required_unless_present = "only")]
+        categories: Vec<String>,
+        /// Take the card out of any other category. Without categories, out of
+        /// all of them.
+        #[arg(long)]
+        only: bool,
+        /// Take the card out of these instead.
+        #[arg(long, conflicts_with = "only")]
+        remove: bool,
+    },
+    /// List the categories of a deck's cards, or change one on every card that
+    /// has it.
+    Categories {
+        /// Deck id, unambiguous id prefix, or name.
+        deck: String,
+        /// Give a category another name. With the name of another one, they
+        /// become one.
+        #[arg(long, num_args = 2, value_names = ["CATEGORY", "NAME"], conflicts_with = "delete")]
+        rename: Option<Vec<String>>,
+        /// Delete a category. Its cards stay in the deck.
+        #[arg(long, value_name = "CATEGORY")]
+        delete: Option<String>,
     },
     /// List the cards you don't have enough copies of, and a link to buy them.
     Missing {
@@ -212,6 +245,8 @@ pub enum DeckCommand {
 pub enum StyleArg {
     Arena,
     Mtgo,
+    Archidekt,
+    Moxfield,
     Csv,
 }
 
@@ -220,6 +255,8 @@ impl From<StyleArg> for Style {
         match s {
             StyleArg::Arena => Style::Arena,
             StyleArg::Mtgo => Style::Mtgo,
+            StyleArg::Archidekt => Style::Archidekt,
+            StyleArg::Moxfield => Style::Moxfield,
             StyleArg::Csv => Style::Csv,
         }
     }
@@ -352,6 +389,29 @@ pub fn run(
         } => {
             let deck = find_deck(conn, deck)?;
             remove(conn, &deck, card, (!all).then_some(*count), (*board).into())?;
+        }
+        DeckCommand::Categorize {
+            deck,
+            card,
+            categories,
+            only,
+            remove,
+        } => {
+            let list = load(conn, &find_deck(conn, deck)?)?;
+            let edit = match (only, remove) {
+                (true, _) => categories::set,
+                (_, true) => categories::remove,
+                _ => categories::add,
+            };
+            categorize(conn, &list, card, categories, edit)?;
+        }
+        DeckCommand::Categories {
+            deck,
+            rename,
+            delete,
+        } => {
+            let list = load(conn, &find_deck(conn, deck)?)?;
+            edit_categories(conn, &list, rename.as_deref(), delete.as_deref())?;
         }
         DeckCommand::Missing {
             deck,
@@ -645,7 +705,7 @@ fn show(conn: &Connection, deck: &Deck) -> Result<()> {
         for c in cards {
             match &c.card {
                 Some(card) => println!(
-                    "{:>4} {:<40} {:<16} {:<5} {}{}",
+                    "{:>4} {:<40} {:<16} {:<5} {}{}{}",
                     c.quantity,
                     card.name,
                     card.mana_cost.as_deref().unwrap_or(""),
@@ -655,6 +715,10 @@ fn show(conn: &Connection, deck: &Deck) -> Result<()> {
                         Finish::Nonfoil => "",
                         Finish::Foil => " foil",
                         Finish::Etched => " etched",
+                    },
+                    match c.categories.join(", ") {
+                        none if none.is_empty() => none,
+                        names => format!("  [{names}]"),
                     },
                 ),
                 None => println!("{:>4} {} (not in the catalog)", c.quantity, c.card_id),
@@ -1066,6 +1130,72 @@ fn remove(
         deck.name,
         present - removed
     );
+    Ok(())
+}
+
+/// What a change to a card's categories makes of them: [`categories::add`] and
+/// the like.
+type Edit = fn(&Connection, &str, &str, &[String]) -> Result<Vec<String>, decks::Error>;
+
+/// Change the categories of a card of the deck, in every printing of it.
+fn categorize(
+    conn: &Connection,
+    list: &DeckList,
+    input: &str,
+    names: &[String],
+    edit: Edit,
+) -> Result<()> {
+    let id = input.trim().to_ascii_lowercase();
+    let oracle_id = match list.cards.iter().find(|c| c.card_id == id) {
+        // Also of a printing that left the catalog.
+        Some(card) => card.oracle_id.clone(),
+        None => resolve_card(conn, input)?.oracle_id,
+    };
+    let Some(card) = list.cards.iter().find(|c| c.oracle_id == oracle_id) else {
+        bail!("{input} isn't in {}", list.deck.name);
+    };
+    let name = (card.card.as_ref()).map_or(card.card_id.as_str(), |c| &c.name);
+    let now = edit(conn, &list.deck.id, &oracle_id, names)?;
+    match now.as_slice() {
+        [] => println!("{name} has no categories in {}", list.deck.name),
+        now => println!("{name} in {}: {}", list.deck.name, now.join(", ")),
+    }
+    Ok(())
+}
+
+/// Rename (from and to) or delete a category of the deck, or list them all with
+/// how many cards are in each.
+fn edit_categories(
+    conn: &Connection,
+    list: &DeckList,
+    rename: Option<&[String]>,
+    delete: Option<&str>,
+) -> Result<()> {
+    let deck = &list.deck;
+    let all = categories::of_deck(&list.cards);
+    let known = |name: &str| match all.iter().find(|c| category::key(c) == category::key(name)) {
+        Some(known) => Ok(known),
+        None => bail!("{} has no category `{name}`", deck.name),
+    };
+    if let Some([from, to]) = rename {
+        let from = known(from)?;
+        categories::rename(conn, &deck.id, from, to)?;
+        println!("renamed {from} to {to} in {}", deck.name);
+    } else if let Some(name) = delete {
+        let name = known(name)?;
+        categories::delete(conn, &deck.id, name)?;
+        println!("deleted {name} from {}", deck.name);
+    } else if all.is_empty() {
+        eprintln!("no categories (give a card some with `scrollrack deck categorize`)");
+    } else {
+        for name in &all {
+            let has = |c: &&DeckCard| {
+                (c.categories.iter()).any(|has| category::key(has) == category::key(name))
+            };
+            let copies: u32 = list.cards.iter().filter(has).map(|c| c.quantity).sum();
+            println!("{copies:>4} {name}");
+        }
+    }
     Ok(())
 }
 

@@ -167,6 +167,7 @@ fn replace_link(
         "DELETE FROM sync_outbox;
          DELETE FROM sync_decks;
          DELETE FROM sync_deck_cards;
+         DELETE FROM sync_deck_categories;
          DELETE FROM sync_collection;
          DELETE FROM sync_groups;
          DELETE FROM sync_group_cards;

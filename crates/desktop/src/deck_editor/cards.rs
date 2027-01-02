@@ -1,6 +1,8 @@
-//! The deck's cards, grouped and sorted, in one of the [`Layout`]s.
+//! The deck's cards, grouped and sorted, in one of the [`Layout`]s. A card with
+//! several categories is shown in each of them: every one is a [`Place`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::rc::Rc;
 
 use gpui_kit::component::IconName;
@@ -14,14 +16,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity, div, px, size,
+    TestSupportExt as _, WeakEntity, Window, div, px, size,
 };
-use scrollrack_core::decks::DeckCard;
-use scrollrack_core::decks::arrange::{Group, GroupBy, Section, Sort, SortBy, TypeGroup, arrange};
+use scrollrack_core::decks::arrange::{Group, GroupBy, GroupKey, Section, Sort, SortBy, arrange};
+use scrollrack_core::decks::{DeckCard, Slot};
 use scrollrack_core::model::{Board, CardSummary, Finish, text};
 
 use super::{DeckEditor, SIDEBAR_WIDTH, fading, type_symbol};
 use crate::card_grid::{self, CARD_ASPECT, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP, tiles};
+use crate::categories::{self, Change};
 use crate::mana;
 use crate::preferences::Preferences;
 use crate::ui;
@@ -117,21 +120,76 @@ impl View {
     }
 }
 
+/// Where a card is shown: which one of the deck's cards, and how many times it
+/// was shown before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spot {
+    ix: usize,
+    nth: usize,
+}
+
+/// Counts how many times each card is shown.
+#[derive(Default)]
+struct Spots(HashMap<usize, usize>);
+
+impl Spots {
+    /// The next ones, for these cards.
+    fn of(&mut self, cards: &[usize]) -> Vec<Spot> {
+        let spots = cards.iter().map(|&ix| {
+            let shown = self.0.entry(ix).or_default();
+            let nth = *shown;
+            *shown += 1;
+            Spot { ix, nth }
+        });
+        spots.collect()
+    }
+}
+
+/// The card of a [`Spot`].
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    deck_card: &'a DeckCard,
+    nth: usize,
+}
+
+impl<'a> Place<'a> {
+    fn new(page: &'a DeckPage, spot: Spot) -> Self {
+        Place {
+            deck_card: &page.list.cards[spot.ix],
+            nth: spot.nth,
+        }
+    }
+
+    /// See [`DeckEditor::hovered`].
+    fn key(self) -> (Slot, usize) {
+        (self.deck_card.slot(), self.nth)
+    }
+}
+
+impl Deref for Place<'_> {
+    type Target = DeckCard;
+
+    fn deref(&self) -> &DeckCard {
+        self.deck_card
+    }
+}
+
 /// What the layouts scroll by.
 enum Line {
     Board(Board, u32),
     Group(GroupTitle),
     /// Tiles side by side.
-    Tiles(Vec<usize>),
+    Tiles(Vec<Spot>),
     /// Columns of piles.
     Piles(Vec<Vec<Pile>>),
-    Row(usize),
+    Row(Spot),
 }
 
 /// What a group's cards share, and how many copies.
 struct GroupTitle {
     label: String,
-    kind: Option<TypeGroup>,
+    /// `None` for a board's.
+    key: Option<GroupKey>,
     copies: u32,
 }
 
@@ -140,7 +198,7 @@ impl GroupTitle {
         let key = group.key.as_ref()?;
         Some(GroupTitle {
             label: key.label(),
-            kind: key.kind(),
+            key: Some(key.clone()),
             copies: group.copies,
         })
     }
@@ -152,7 +210,7 @@ struct Pile {
     title: Option<GroupTitle>,
     /// The height kept for the title, so that the group's piles line up.
     head: f32,
-    cards: Vec<usize>,
+    cards: Vec<Spot>,
 }
 
 impl Pile {
@@ -163,7 +221,7 @@ impl Pile {
 
 /// Split groups into piles, and those into columns no taller than the tallest
 /// pile there can be. `card` is how tall a card is.
-fn piles(groups: Vec<(Option<GroupTitle>, Vec<usize>)>, card: f32) -> Vec<Vec<Pile>> {
+fn piles(groups: Vec<(Option<GroupTitle>, Vec<Spot>)>, card: f32) -> Vec<Vec<Pile>> {
     let tallest = GROUP_TITLE_HEIGHT + STRIP * (MAX_PILE - 1) as f32 + card;
     let mut columns: Vec<Vec<Pile>> = Vec::new();
     let mut height = 0.;
@@ -206,6 +264,8 @@ enum Column {
     Name,
     Cost,
     Type,
+    /// In a deck that has any.
+    Categories,
     Set,
     Rarity,
     Price,
@@ -213,19 +273,20 @@ enum Column {
 }
 
 impl Column {
-    const ALL: [Column; 8] = [
+    const ALL: [Column; 9] = [
         Column::Quantity,
         Column::Name,
         Column::Cost,
         Column::Type,
+        Column::Categories,
         Column::Set,
         Column::Rarity,
         Column::Price,
         Column::Owned,
     ];
 
-    /// Those that fit in `width`.
-    fn fitting(width: f32) -> Vec<Column> {
+    /// Those that fit in `width`. `categories` is whether the deck has any.
+    fn fitting(width: f32, categories: bool) -> Vec<Column> {
         let mut shown = vec![Column::Quantity, Column::Name];
         let taken = |c: Column| c.width().unwrap_or(NAME_MIN_WIDTH) + COLUMN_GAP;
         let mut left = width - MENU_WIDTH - shown.iter().map(|c| taken(*c)).sum::<f32>();
@@ -234,9 +295,14 @@ impl Column {
             Column::Price,
             Column::Cost,
             Column::Type,
+            Column::Categories,
             Column::Rarity,
             Column::Set,
         ] {
+            if column == Column::Categories && (!categories || taken(column) > left) {
+                // There may be room for the narrower ones after it.
+                continue;
+            }
             left -= taken(column);
             if left < 0. {
                 break;
@@ -266,6 +332,7 @@ impl Column {
             Column::Name => return None,
             Column::Cost => 104.,
             Column::Type => 180.,
+            Column::Categories => 140.,
             Column::Set => 44.,
             Column::Rarity => 76.,
             Column::Price => 64.,
@@ -279,6 +346,7 @@ impl Column {
             Column::Name => "Name",
             Column::Cost => "Cost",
             Column::Type => "Type",
+            Column::Categories => "Categories",
             Column::Set => "Set",
             Column::Rarity => "Rarity",
             Column::Price => "Price",
@@ -294,7 +362,7 @@ impl Column {
             Column::Type => SortBy::Type,
             Column::Rarity => SortBy::Rarity,
             Column::Price => SortBy::Price,
-            Column::Set | Column::Owned => return None,
+            Column::Categories | Column::Set | Column::Owned => return None,
         })
     }
 
@@ -338,31 +406,50 @@ impl DeckEditor {
         f32::from(self.width) - SIDEBAR_WIDTH - 2. * PADDING
     }
 
-    fn sections(&self, page: &DeckPage, cx: &App) -> Vec<Section> {
-        let market = Preferences::current(cx).marketplace;
-        arrange(&page.list.cards, self.view.group, self.view.sort, market)
+    /// Whether the deck can be grouped by category: its own ones, or, if it
+    /// can't be changed, only if it has them already.
+    pub(super) fn has_categories(&self, page: &DeckPage) -> bool {
+        self.editable() || !page.categories.deck.is_empty()
     }
 
-    /// The deck's cards in the order they're shown in.
+    /// What the cards are grouped by: what was picked, or the usual if that's
+    /// categories and the deck can't have them.
+    pub(super) fn group(&self, page: &DeckPage) -> GroupBy {
+        match self.view.group {
+            GroupBy::Category if !self.has_categories(page) => GroupBy::default(),
+            group => group,
+        }
+    }
+
+    fn sections(&self, page: &DeckPage, cx: &App) -> Vec<Section> {
+        let market = Preferences::current(cx).marketplace;
+        arrange(&page.list.cards, self.group(page), self.view.sort, market)
+    }
+
+    /// The deck's cards in the order they're shown in, each once.
     pub(super) fn arranged<'a>(
         &self,
         page: &'a DeckPage,
         cx: &App,
     ) -> impl Iterator<Item = &'a DeckCard> + use<'a> {
+        let mut shown = HashSet::new();
         (self.sections(page, cx).into_iter())
             .flat_map(|section| section.groups)
             .flat_map(|group| group.cards)
+            .filter(move |ix| shown.insert(*ix))
             .map(|ix| &page.list.cards[ix])
     }
 
     fn render_grid(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
         let (columns, tile) = tiles(self.cards_width());
         let mut lines = Vec::new();
+        let mut spots = Spots::default();
         for section in self.sections(page, cx) {
             lines.push(Line::Board(section.board, section.copies));
             for group in &section.groups {
                 lines.extend(GroupTitle::of(group).map(Line::Group));
-                lines.extend(group.cards.chunks(columns).map(|c| Line::Tiles(c.to_vec())));
+                let cards = spots.of(&group.cards);
+                lines.extend(cards.chunks(columns).map(|c| Line::Tiles(c.to_vec())));
             }
         }
         self.render_lines(lines, tile, page, cx)
@@ -377,21 +464,22 @@ impl DeckEditor {
         // The commander and the companion go before the main deck's piles: they
         // have few cards for a line of their own.
         let mut before = Vec::new();
+        let mut spots = Spots::default();
         let sections = self.sections(page, cx);
         let has_main = sections.iter().any(|s| s.board == Board::Main);
         for section in sections {
             if has_main && matches!(section.board, Board::Commander | Board::Companion) {
                 let title = GroupTitle {
                     label: section.board.display_name().into(),
-                    kind: None,
+                    key: None,
                     copies: section.copies,
                 };
-                let cards = section.groups.into_iter().flat_map(|g| g.cards);
+                let cards = section.groups.iter().flat_map(|g| spots.of(&g.cards));
                 before.push((Some(title), cards.collect()));
                 continue;
             }
             lines.push(Line::Board(section.board, section.copies));
-            let groups = (section.groups.into_iter()).map(|g| (GroupTitle::of(&g), g.cards));
+            let groups = (section.groups.iter()).map(|g| (GroupTitle::of(g), spots.of(&g.cards)));
             let groups = match section.board {
                 Board::Main => before.drain(..).chain(groups).collect(),
                 _ => groups.collect(),
@@ -410,18 +498,19 @@ impl DeckEditor {
 
     fn render_table(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
         let mut lines = Vec::new();
+        let mut spots = Spots::default();
         for section in self.sections(page, cx) {
             lines.push(Line::Board(section.board, section.copies));
             for group in &section.groups {
                 lines.extend(GroupTitle::of(group).map(Line::Group));
-                lines.extend(group.cards.iter().map(|&ix| Line::Row(ix)));
+                lines.extend(spots.of(&group.cards).into_iter().map(Line::Row));
             }
         }
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.render_table_header(cx))
+            .child(self.render_table_header(page, cx))
             .child(self.render_lines(lines, px(0.), page, cx))
             .into_any_element()
     }
@@ -491,11 +580,16 @@ impl DeckEditor {
         let row = div().w_full().h(line_height(line, card)).px(px(PADDING));
         match line {
             Line::Board(board, copies) => row.pt_3().child(board_title(*board, *copies, cx)),
-            Line::Group(title) => row.pt_1().child(group_title(title, cx)),
-            Line::Tiles(cards) => row
-                .flex()
-                .gap(px(TILE_GAP))
-                .children((cards.iter()).map(|&ix| self.render_tile(ix, card, page, checks, cx))),
+            Line::Group(title) => row.pt_1().child(
+                h_flex()
+                    .gap_3()
+                    .child(self.render_group_title(title, cx))
+                    .children(self.render_category_hint(title, page, cx)),
+            ),
+            Line::Tiles(cards) => row.flex().gap(px(TILE_GAP)).children(
+                (cards.iter())
+                    .map(|spot| self.render_tile(Place::new(page, *spot), card, page, checks, cx)),
+            ),
             Line::Piles(columns) => {
                 let columns = columns.iter().map(|piles| {
                     let piles: Vec<AnyElement> = (piles.iter())
@@ -508,7 +602,9 @@ impl DeckEditor {
                     .gap(px(PILE_GAP))
                     .children(columns.collect::<Vec<_>>())
             }
-            Line::Row(ix) => row.child(self.render_table_row(*ix, page, checks, cx)),
+            Line::Row(spot) => {
+                row.child(self.render_table_row(Place::new(page, *spot), page, checks, cx))
+            }
         }
         .into_any_element()
     }
@@ -523,17 +619,18 @@ impl DeckEditor {
     ) -> AnyElement {
         let last = pile.cards.len() - 1;
         let height = f32::from(width) * CARD_ASPECT;
-        let title = pile.title.as_ref().map(|title| group_title(title, cx));
+        let title = (pile.title.as_ref()).map(|title| self.render_group_title(title, cx));
         let cards = (pile.cards.iter().enumerate())
-            .map(|(at, &ix)| {
+            .map(|(at, spot)| {
                 let covered = at < last;
+                let card = Place::new(page, *spot);
                 h_flex()
                     .absolute()
                     .top(px(STRIP * at as f32))
                     .left_0()
                     .items_start()
-                    .child(self.render_copies(&page.list.cards[ix], checks, cx))
-                    .child(self.render_piled(ix, width, covered, page, cx))
+                    .child(self.render_copies(card, page, checks, cx))
+                    .child(self.render_piled(card, width, covered, page, cx))
             })
             .collect::<Vec<_>>();
         v_flex()
@@ -552,12 +649,13 @@ impl DeckEditor {
     /// menu.
     fn render_copies(
         &self,
-        card: &DeckCard,
+        card: Place,
+        page: &DeckPage,
         checks: &Checks,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let problems = checks.problems(card);
+        let problems = checks.problems(&card);
         let color = match &problems {
             Some(_) => theme.danger,
             None => theme.foreground,
@@ -583,7 +681,7 @@ impl DeckEditor {
                             .child(card.quantity.to_string()),
                     )
                     .map(|s| match self.editable() {
-                        true => s.dropdown_menu(card_menu(card, cx)).into_any_element(),
+                        true => (s.dropdown_menu(card_menu(&card, page, cx))).into_any_element(),
                         false => s.into_any_element(),
                     }),
             )
@@ -594,20 +692,19 @@ impl DeckEditor {
     /// A card in a pile, `covered` up to its name by the next one.
     fn render_piled(
         &self,
-        ix: usize,
+        card: Place,
         width: Pixels,
         covered: bool,
         page: &DeckPage,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card = &page.list.cards[ix];
-        let hovered = self.hovered.as_ref() == Some(&card.slot());
+        let hovered = self.hovered == Some(card.key());
         let preview = (card.card.as_ref())
             .filter(|_| hovered && covered)
             .map(|summary| self.render_preview(summary, card.finish, cx));
         let steps = (hovered && self.editable()).then(|| self.render_steps(card, cx));
         let ring = hovered || self.selected.as_deref() == Some(card.card_id.as_str());
-        let face = self.render_face(card, width, cx);
+        let face = self.render_face(&card, width, cx);
         let theme = cx.theme();
         let steps = steps.map(|steps| {
             h_flex()
@@ -634,7 +731,7 @@ impl DeckEditor {
             .children(steps)
             .children(preview)
             .test_support()
-            .map(|s| self.with_menu(s, card, cx))
+            .map(|s| self.with_menu(s, &card, page, cx))
     }
 
     /// A card's image, or its name if the catalog doesn't have it.
@@ -653,11 +750,11 @@ impl DeckEditor {
     fn card_element(
         &self,
         name: &str,
-        card: &DeckCard,
+        card: Place,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<Div> {
         let slot = card.slot();
-        let (moved_slot, left_slot) = (slot.clone(), slot.clone());
+        let (moved_to, left) = (card.key(), card.key());
         div()
             .id(ElementId::Name(format!("{name}-{}", row_id(card)).into()))
             .cursor_pointer()
@@ -665,11 +762,11 @@ impl DeckEditor {
                 cx.listener(move |this, _, _, cx| this.open_card(this.as_listed(slot.clone()), cx)),
             )
             .on_mouse_move(
-                cx.listener(move |this, _, _, cx| this.set_hovered(Some(moved_slot.clone()), cx)),
+                cx.listener(move |this, _, _, cx| this.set_hovered(Some(moved_to.clone()), cx)),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 // The pointer may be on another one already.
-                if !hovered && this.hovered.as_ref() == Some(&left_slot) {
+                if !hovered && this.hovered.as_ref() == Some(&left) {
                     this.set_hovered(None, cx);
                 }
             }))
@@ -678,16 +775,15 @@ impl DeckEditor {
     /// A card of the grid: its image over what a row of the table has.
     fn render_tile(
         &self,
-        ix: usize,
+        card: Place,
         width: Pixels,
         page: &DeckPage,
         checks: &Checks,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card = &page.list.cards[ix];
-        let ring = self.hovered.as_ref() == Some(&card.slot())
+        let ring = self.hovered == Some(card.key())
             || self.selected.as_deref() == Some(card.card_id.as_str());
-        let face = self.render_face(card, width, cx);
+        let face = self.render_face(&card, width, cx);
         let ring_color = cx.theme().ring;
         let [remove, add] = self.render_steps(card, cx);
         v_flex()
@@ -698,31 +794,31 @@ impl DeckEditor {
                     .relative()
                     .child(face.when(ring, |s| s.border_color(ring_color)))
                     .test_support()
-                    .map(|s| self.with_menu(s, card, cx)),
+                    .map(|s| self.with_menu(s, &card, page, cx)),
             )
             .child(
                 h_flex()
                     .h(px(TILE_FOOTER))
                     .gap(px(2.))
                     .text_sm()
-                    .child(render_quantity(card, remove, add))
+                    .child(render_quantity(&card, remove, add))
                     .child(div().flex_1())
                     .children(checks.render_problems(card, cx))
                     .child(checks.render_owned(card, page, cx))
-                    .children(self.render_menu(card, cx)),
+                    .children(self.render_menu(card, page, cx)),
             )
             .into_any_element()
     }
 
     /// The image of a row's card while it's hovered.
-    fn row_preview(&self, card: &DeckCard, cx: &mut App) -> Option<AnyElement> {
+    fn row_preview(&self, card: Place, cx: &mut App) -> Option<AnyElement> {
         (card.card.as_ref())
-            .filter(|_| self.hovered.as_ref() == Some(&card.slot()))
+            .filter(|_| self.hovered == Some(card.key()))
             .map(|summary| self.render_preview(summary, card.finish, cx))
     }
 
     /// A line of the table, still empty.
-    fn row_element(&self, card: &DeckCard, cx: &mut Context<Self>) -> gpui_kit::Stateful<Div> {
+    fn row_element(&self, card: Place, cx: &mut Context<Self>) -> gpui_kit::Stateful<Div> {
         let selected = self.selected.as_deref() == Some(card.card_id.as_str());
         let row = self.card_element("row", card, cx);
         let theme = cx.theme();
@@ -737,7 +833,7 @@ impl DeckEditor {
     }
 
     /// A card's name with its finish and what's wrong with it.
-    fn render_name(&self, card: &DeckCard, checks: &Checks, cx: &App) -> Div {
+    fn render_name(&self, card: Place, checks: &Checks, cx: &App) -> Div {
         let problems = checks.render_problems(card, cx);
         h_flex()
             .flex_1()
@@ -748,18 +844,23 @@ impl DeckEditor {
                     .min_w_0()
                     .truncate()
                     .when(problems.is_some(), |s| s.text_color(cx.theme().danger))
-                    .child(card_name(card)),
+                    .child(card_name(&card)),
             )
             .children(card_grid::finish_chip(card.finish))
-            .children(is_game_changer(card).then(|| card_grid::game_changer_chip(&row_id(card))))
+            .children(is_game_changer(&card).then(|| card_grid::game_changer_chip(&row_id(card))))
             .child(div().flex_1())
             .children(problems)
     }
 
-    fn render_table_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The table's.
+    fn columns(&self, page: &DeckPage) -> Vec<Column> {
+        let width = self.cards_width() - 2. * COLUMN_GAP;
+        Column::fitting(width, !page.categories.deck.is_empty())
+    }
+
+    fn render_table_header(&self, page: &DeckPage, cx: &mut Context<Self>) -> AnyElement {
         let sort = self.view.sort;
-        let cells = Column::fitting(self.cards_width() - 2. * COLUMN_GAP)
-            .into_iter()
+        let cells = (self.columns(page).into_iter())
             .map(|column| {
                 let Some(by) = column.sort() else {
                     return column.cell().child(column.label()).into_any_element();
@@ -806,17 +907,16 @@ impl DeckEditor {
 
     fn render_table_row(
         &self,
-        ix: usize,
+        card: Place,
         page: &DeckPage,
         checks: &Checks,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let card = &page.list.cards[ix];
         let summary = card.card.as_ref();
         let [remove, add] = self.render_steps(card, cx);
-        let mut quantity = Some(render_quantity(card, remove, add));
+        let mut quantity = Some(render_quantity(&card, remove, add));
         let muted = cx.theme().muted_foreground;
-        let columns = Column::fitting(self.cards_width() - 2. * COLUMN_GAP);
+        let columns = self.columns(page);
         let mut preview = self.row_preview(card, cx);
         // Without room for it there, it's beside the row.
         let mut beside_name = preview.take_if(|_| Column::fit_preview(&columns));
@@ -830,10 +930,15 @@ impl DeckEditor {
                     Column::Name => (self.render_name(card, checks, cx))
                         .relative()
                         .children(beside_name.take()),
-                    Column::Cost => cell.overflow_hidden().children(render_cost(card, cx)),
+                    Column::Cost => cell.overflow_hidden().children(render_cost(&card, cx)),
                     Column::Type => {
                         cell.children(summary.and_then(|c| c.type_line.clone()).map(muted_text))
                     }
+                    Column::Categories => cell.child(
+                        Label::new(card.categories.join(", "))
+                            .truncate()
+                            .text_color(muted),
+                    ),
                     Column::Set => {
                         cell.children(summary.map(|c| muted_text(c.set_code.to_uppercase())))
                     }
@@ -858,10 +963,10 @@ impl DeckEditor {
                     .w(px(MENU_WIDTH))
                     .flex_none()
                     .justify_end()
-                    .children(self.render_menu(card, cx)),
+                    .children(self.render_menu(card, page, cx)),
             )
             .test_support()
-            .map(|s| self.with_menu(s, card, cx))
+            .map(|s| self.with_menu(s, &card, page, cx))
     }
 
     /// The hovered card, to the right of what it's put in, and inside the
@@ -874,7 +979,7 @@ impl DeckEditor {
 
     /// The buttons that remove and add a copy, none in a deck that can't be
     /// changed.
-    fn render_steps(&self, card: &DeckCard, cx: &mut Context<Self>) -> [AnyElement; 2] {
+    fn render_steps(&self, card: Place, cx: &mut Context<Self>) -> [AnyElement; 2] {
         if !self.editable() {
             return [(); 2].map(|_| div().into_any_element());
         }
@@ -899,7 +1004,13 @@ impl DeckEditor {
 
     /// A card's element, with its menu on a right click if the deck can be
     /// changed.
-    fn with_menu<E>(&self, element: E, card: &DeckCard, cx: &Context<Self>) -> AnyElement
+    fn with_menu<E>(
+        &self,
+        element: E,
+        card: &DeckCard,
+        page: &DeckPage,
+        cx: &Context<Self>,
+    ) -> AnyElement
     where
         E: gpui_kit::InteractiveElement
             + gpui_kit::ParentElement
@@ -908,19 +1019,73 @@ impl DeckEditor {
             + 'static,
     {
         match self.editable() {
-            true => element.context_menu(card_menu(card, cx)).into_any_element(),
+            true => (element.context_menu(card_menu(card, page, cx))).into_any_element(),
             false => element.into_any_element(),
         }
     }
 
     /// `None` in a deck that can't be changed.
-    fn render_menu(&self, card: &DeckCard, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_menu(
+        &self,
+        card: Place,
+        page: &DeckPage,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let menu = ui::icon_button(
             ElementId::Name(format!("menu-{}", row_id(card)).into()),
             IconName::Ellipsis,
         )
-        .dropdown_menu(card_menu(card, cx));
+        .dropdown_menu(card_menu(&card, page, cx));
         self.editable().then(|| menu.into_any_element())
+    }
+
+    fn render_group_title(&self, title: &GroupTitle, cx: &mut Context<Self>) -> Div {
+        let (muted, foreground) = (cx.theme().muted_foreground, cx.theme().foreground);
+        let key = title.key.as_ref();
+        let symbol = key
+            .and_then(GroupKey::kind)
+            .and_then(|kind| type_symbol(kind, 16., foreground));
+        let menu = key
+            .and_then(GroupKey::category)
+            .and_then(|name| self.render_category_menu(name, cx));
+        let text = format!("{} ({})", title.label, title.copies);
+        h_flex()
+            .min_w_0()
+            .gap(px(6.))
+            .pb(px(2.))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(muted)
+            .children(symbol)
+            .child(
+                Label::new(text.clone())
+                    .id(ElementId::Name(format!("group-{text}").into()))
+                    .min_w_0()
+                    .truncate()
+                    .text_color(muted),
+            )
+            .children(menu)
+    }
+
+    /// How to get categories, in a deck that has none yet.
+    fn render_category_hint(
+        &self,
+        title: &GroupTitle,
+        page: &DeckPage,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let none = page.categories.deck.is_empty() && self.editable();
+        (none && title.key == Some(GroupKey::Uncategorized)).then(|| {
+            Label::new("Right-click a card, or open its menu, to give it a category")
+                .id("category-hint")
+                .min_w_0()
+                // As the title beside it.
+                .pb(px(2.))
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element()
+        })
     }
 }
 
@@ -939,12 +1104,17 @@ fn line_height(line: &Line, card: Pixels) -> Pixels {
     }
 }
 
-/// Sets the ids of a card's elements apart from other cards'.
-fn row_id(card: &DeckCard) -> String {
+/// Sets the ids of a card's elements apart from other cards', and from those of
+/// its other places.
+fn row_id(card: Place) -> String {
     let id = format!("{}-{}", card.board.as_str(), card.card_id);
-    match card.finish {
+    let id = match card.finish {
         Finish::Nonfoil => id,
         finish => format!("{id}-{}", finish.as_str()),
+    };
+    match card.nth {
+        0 => id,
+        nth => format!("{id}-again-{nth}"),
     }
 }
 
@@ -981,7 +1151,7 @@ fn is_game_changer(card: &DeckCard) -> bool {
 }
 
 /// [`card_grid::game_changer_chip`] where there's no room for words.
-fn game_changer_dot(card: &DeckCard) -> Option<AnyElement> {
+fn game_changer_dot(card: Place) -> Option<AnyElement> {
     let (color, _) = card_grid::game_changer_colors();
     let dot = div()
         .id(ElementId::Name(
@@ -992,7 +1162,7 @@ fn game_changer_dot(card: &DeckCard) -> Option<AnyElement> {
         .bg(color)
         .tooltip(|window, cx| Tooltip::new(card_grid::GAME_CHANGER).build(window, cx))
         .test_support();
-    is_game_changer(card).then(|| dot.into_any_element())
+    is_game_changer(&card).then(|| dot.into_any_element())
 }
 
 fn board_title(board: Board, copies: u32, cx: &App) -> Div {
@@ -1012,29 +1182,6 @@ fn board_title(board: Board, copies: u32, cx: &App) -> Div {
                 .text_color(theme.muted_foreground)
                 .child(copies.to_string()),
         )
-}
-
-fn group_title(title: &GroupTitle, cx: &App) -> Div {
-    let (muted, foreground) = (cx.theme().muted_foreground, cx.theme().foreground);
-    h_flex()
-        .gap(px(6.))
-        .pb(px(2.))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(muted)
-        .children(
-            title
-                .kind
-                .and_then(|kind| type_symbol(kind, 16., foreground)),
-        )
-        .child({
-            let text = format!("{} ({})", title.label, title.copies);
-            Label::new(text.clone())
-                .id(ElementId::Name(format!("group-{text}").into()))
-                .min_w_0()
-                .truncate()
-                .text_color(muted)
-        })
 }
 
 /// What's known of a deck's cards by comparing them with the collection and
@@ -1069,8 +1216,8 @@ impl<'a> Checks<'a> {
     }
 
     /// A mark that tells what's wrong with the card, if something is.
-    fn render_problems(&self, card: &DeckCard, cx: &App) -> Option<AnyElement> {
-        let tip = self.problems(card)?;
+    fn render_problems(&self, card: Place, cx: &App) -> Option<AnyElement> {
+        let tip = self.problems(&card)?;
         Some(
             div()
                 .id(ElementId::Name(format!("issue-{}", row_id(card)).into()))
@@ -1083,7 +1230,7 @@ impl<'a> Checks<'a> {
     }
 
     /// How many of the copies the deck needs are in the collection.
-    fn render_owned(&self, card: &DeckCard, page: &DeckPage, cx: &App) -> AnyElement {
+    fn render_owned(&self, card: Place, page: &DeckPage, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let owned = page.owned.get(&card.oracle_id).copied().unwrap_or(0);
         let needed = (self.need.get(card.oracle_id.as_str()))
@@ -1125,16 +1272,40 @@ impl<'a> Checks<'a> {
 /// Builds a card's menu, for its button and for a right click on it.
 fn card_menu(
     card: &DeckCard,
+    page: &DeckPage,
     cx: &Context<DeckEditor>,
-) -> impl Fn(PopupMenu, &mut gpui_kit::Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     let this = cx.entity().downgrade();
-    let card = card.clone();
-    move |menu, _, _| row_menu(menu, &this, &card)
+    let card = Rc::new(card.clone());
+    let offered = page.categories.clone();
+    move |menu, window, cx| {
+        let change = {
+            let (this, card) = (this.clone(), card.clone());
+            move |change: Change, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    this.change_categories(&card, change, window, cx)
+                });
+            }
+        };
+        let remove = {
+            let (this, card) = (this.clone(), card.clone());
+            PopupMenuItem::new("Remove from deck").on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.remove(&card, window, cx));
+            })
+        };
+        let (card, offered) = (card.clone(), offered.clone());
+        place_items(menu, &this, &card)
+            .separator()
+            .submenu("Categories", window, cx, move |menu, _, _| {
+                categories::menu(menu, &card.categories, &offered, change.clone())
+            })
+            .separator()
+            .item(remove)
+    }
 }
 
-/// What can be done with a card: move it between boards, change its finish,
-/// remove it.
-fn row_menu(menu: PopupMenu, this: &WeakEntity<DeckEditor>, card: &DeckCard) -> PopupMenu {
+/// Move a card between boards, or change its finish.
+fn place_items(menu: PopupMenu, this: &WeakEntity<DeckEditor>, card: &DeckCard) -> PopupMenu {
     let item = |label: String, to: Board, quantity: u32| {
         let this = this.clone();
         let card = card.clone();
@@ -1167,13 +1338,6 @@ fn row_menu(menu: PopupMenu, this: &WeakEntity<DeckEditor>, card: &DeckCard) -> 
             menu = menu.item(item(format!("Move to {name}"), to, card.quantity));
         }
     }
-    let remove = {
-        let this = this.clone();
-        let card = card.clone();
-        PopupMenuItem::new("Remove from deck").on_click(move |_, window, cx| {
-            let _ = this.update(cx, |this, cx| this.remove(&card, window, cx));
-        })
-    };
     let finishes = card.finishes.iter().filter(|f| **f != card.finish);
     for (ix, &finish) in finishes.enumerate() {
         if ix == 0 {
@@ -1196,7 +1360,7 @@ fn row_menu(menu: PopupMenu, this: &WeakEntity<DeckEditor>, card: &DeckCard) -> 
             menu = menu.item(item(format!("Make {name}"), 1));
         }
     }
-    menu.separator().item(remove)
+    menu
 }
 
 #[cfg(test)]
@@ -1209,10 +1373,11 @@ mod tests {
     fn piled(groups: &[usize]) -> Vec<Vec<usize>> {
         let title = || GroupTitle {
             label: "Lands".into(),
-            kind: None,
+            key: None,
             copies: 1,
         };
-        let groups = (groups.iter()).map(|&n| (Some(title()), (0..n).collect()));
+        let spots = |n: usize| (0..n).map(|ix| Spot { ix, nth: 0 }).collect();
+        let groups = (groups.iter()).map(|&n| (Some(title()), spots(n)));
         let columns = piles(groups.collect(), CARD);
         for column in &columns {
             let tallest = GROUP_TITLE_HEIGHT + STRIP * (MAX_PILE - 1) as f32 + CARD;
@@ -1238,16 +1403,36 @@ mod tests {
     }
 
     #[test]
+    fn a_card_shown_again_is_another_spot() {
+        let spot = |ix, nth| Spot { ix, nth };
+        let mut spots = Spots::default();
+        assert_eq!(spots.of(&[3, 1]), [spot(3, 0), spot(1, 0)]);
+        assert_eq!(spots.of(&[1, 2]), [spot(1, 1), spot(2, 0)]);
+        assert_eq!(spots.of(&[1]), [spot(1, 2)]);
+    }
+
+    #[test]
     fn the_table_drops_columns_when_narrow() {
-        assert_eq!(Column::fitting(1000.).len(), Column::ALL.len());
-        assert!(Column::fitting(239.) == [Column::Quantity, Column::Name]);
+        assert_eq!(Column::fitting(1100., true).len(), Column::ALL.len());
+        assert_eq!(Column::fitting(1100., false).len(), Column::ALL.len() - 1);
+        assert!(Column::fitting(239., true) == [Column::Quantity, Column::Name]);
         let needs = |columns: &[Column]| {
             let widths = columns.iter().map(|c| c.width().unwrap_or(NAME_MIN_WIDTH));
             widths.map(|w| w + COLUMN_GAP).sum::<f32>() + MENU_WIDTH
         };
-        for width in 240..1000 {
+        for width in 240..1100 {
             let width = width as f32;
-            assert!(needs(&Column::fitting(width)) <= width, "{width}");
+            for categories in [true, false] {
+                assert!(
+                    needs(&Column::fitting(width, categories)) <= width,
+                    "{width}"
+                );
+            }
+            // They take the place of others only if they show.
+            let with = Column::fitting(width, true);
+            if !with.contains(&Column::Categories) {
+                assert!(with == Column::fitting(width, false), "{width}");
+            }
         }
     }
 }

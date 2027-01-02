@@ -2,10 +2,11 @@
 
 mod common;
 
-use common::{Server, batch, copies, deck, group, in_group, new_id};
+use common::{Server, batch, categories, copies, deck, group, in_group, new_id};
 use scrollrack_core::sync::protocol::{
     Changes, DeckCardChange, DeckChange, ErrorCode, GroupChange, MAX_BATCH_CHANGES,
-    MAX_COLLECTION_RECORDS, MAX_DECK_SLOT_RECORDS, MAX_DECKS, SyncRequest,
+    MAX_COLLECTION_RECORDS, MAX_DECK_CATEGORY_RECORDS, MAX_DECK_SLOT_RECORDS, MAX_DECKS,
+    SyncRequest,
 };
 use scrollrack_core::sync::{ApiError, Client, Transport};
 use serde_json::json;
@@ -32,14 +33,18 @@ fn slot(deck_id: &str, card_id: &str, quantity: i64) -> DeckCardChange {
     }
 }
 
-/// An account with a deck of two cards, one of them removed again, two
-/// collection entries, one of them empty, and a group of both.
+/// An account with a deck of two cards, one of them removed again, both with
+/// categories, one of them without any again, two collection entries, one of them empty, and a group of both.
 fn fill(client: &Client) -> String {
     let (id, card, gone) = (new_id(), new_id(), new_id());
     let binder = new_id();
     let changes = Changes {
         decks: vec![deck(&id, "Burn")],
         deck_cards: vec![slot(&id, &card, 4), slot(&id, &gone, 1)],
+        deck_categories: vec![
+            categories(&id, &card, &["Burn", "Removal"]),
+            categories(&id, &gone, &["Burn"]),
+        ],
         collection: vec![copies(&card, 3), copies(&gone, 1)],
         groups: vec![group(&binder, "Binder")],
         group_cards: vec![in_group(&binder, &card, 2), in_group(&binder, &gone, 1)],
@@ -47,6 +52,7 @@ fn fill(client: &Client) -> String {
     push(client, changes).unwrap();
     let changes = Changes {
         deck_cards: vec![slot(&id, &gone, 0)],
+        deck_categories: vec![categories(&id, &gone, &[])],
         collection: vec![copies(&gone, -1)],
         group_cards: vec![in_group(&binder, &gone, 0)],
         ..Default::default()
@@ -66,6 +72,7 @@ fn rows_of(server: &Server, user_id: &str) -> i64 {
             "applied_batches WHERE user_id = $1",
             "decks WHERE user_id = $1",
             "deck_cards WHERE user_id = $1",
+            "deck_categories WHERE user_id = $1",
             "collection_cards WHERE user_id = $1",
             "card_groups WHERE user_id = $1",
             "group_cards WHERE user_id = $1",
@@ -200,6 +207,8 @@ fn an_export_has_what_is_there_now() {
     assert_eq!(decks, [(&deck_id, &"Burn".to_string())]);
     assert_eq!(export.deck_cards.len(), 1);
     assert_eq!(export.deck_cards[0].quantity, 4);
+    assert_eq!(export.deck_categories.len(), 1);
+    assert_eq!(export.deck_categories[0].categories, ["Burn", "Removal"]);
     assert_eq!(export.collection.len(), 1);
     assert_eq!(export.collection[0].quantity, 3);
     let groups: Vec<_> = (export.groups.iter())
@@ -312,6 +321,7 @@ fn a_deleted_deck_keeps_only_a_marker() {
     )
     .unwrap();
     assert_eq!(server.number("SELECT count(*) FROM deck_cards"), 0);
+    assert_eq!(server.number("SELECT count(*) FROM deck_categories"), 0);
     assert_eq!(
         server
             .number("SELECT count(*) FROM decks WHERE deleted AND name = '' AND description = ''"),
@@ -465,12 +475,14 @@ fn removing_what_was_never_there_leaves_nothing() {
     for _ in 0..3 {
         let fresh = Changes {
             deck_cards: vec![slot(&id, &new_id(), 0)],
+            deck_categories: vec![categories(&id, &new_id(), &[])],
             collection: vec![copies(&new_id(), -5)],
             ..Default::default()
         };
         push(&client, fresh).unwrap();
     }
     assert_eq!(server.number("SELECT count(*) FROM deck_cards"), 0);
+    assert_eq!(server.number("SELECT count(*) FROM deck_categories"), 0);
     assert_eq!(server.number("SELECT count(*) FROM collection_cards"), 0);
 
     // Removing what is there still leaves a row to tell other devices.
@@ -508,6 +520,7 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
     let add = Changes {
         decks: vec![deck(&id, "Churn")],
         deck_cards: vec![slot(&id, &old_slot, 1)],
+        deck_categories: vec![categories(&id, &old_slot, &["Burn"])],
         collection: vec![copies(&old_entry, 1)],
         ..Default::default()
     };
@@ -525,6 +538,17 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
         .bind(user)
         .bind(id.parse::<uuid::Uuid>().unwrap())
         .bind(MAX_DECK_SLOT_RECORDS)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deck_categories (user_id, deck_id, oracle_id, categories, updated_at,
+                                          version)
+             SELECT $1, $2, gen_random_uuid(), '{}', 0, 0 FROM generate_series(2, $3)",
+        )
+        .bind(user)
+        .bind(id.parse::<uuid::Uuid>().unwrap())
+        .bind(MAX_DECK_CATEGORY_RECORDS)
         .execute(&mut conn)
         .await
         .unwrap();
@@ -548,6 +572,10 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
             ..Default::default()
         },
         Changes {
+            deck_categories: vec![categories(&id, &new_id(), &["Ramp"])],
+            ..Default::default()
+        },
+        Changes {
             collection: vec![copies(&new_id(), 1)],
             ..Default::default()
         },
@@ -559,6 +587,10 @@ fn emptied_rows_count_toward_a_limit_of_their_own() {
     for quantity in [0, 3] {
         let edit = Changes {
             deck_cards: vec![slot(&id, &old_slot, quantity)],
+            deck_categories: vec![match quantity {
+                0 => categories(&id, &old_slot, &[]),
+                _ => categories(&id, &old_slot, &["Ramp"]),
+            }],
             collection: vec![copies(&old_entry, if quantity == 0 { -1 } else { 3 })],
             ..Default::default()
         };

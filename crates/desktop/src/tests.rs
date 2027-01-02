@@ -35,12 +35,12 @@ use scrollrack_core::sync::account::{self, CollectionChoice};
 use scrollrack_core::sync::protocol::MAX_DECK_DESCRIPTION;
 use scrollrack_core::sync::protocol::validate::normalize_username;
 use scrollrack_core::sync::protocol::{
-    Account, BlockedPerson, CollectionRow, Comment, CommentsPage, DeckCardRow, DeckRow, DeckStats,
-    Device, ErrorBody, ErrorCode, Export, Friend, FriendCollectionPage, FriendCollectionRequest,
-    FriendRequest, GroupCardRow, GroupRow, NewComment, OwnDeckStats, Profile, ProfileUpdate,
-    PublicDeck, PublicDeckSort, PublicDeckSummary, PublicDecksPage, PublicDecksRequest,
-    RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse, VerifyResponse,
-    Visibility,
+    Account, BlockedPerson, CollectionRow, Comment, CommentsPage, DeckCardRow, DeckCategoriesRow,
+    DeckRow, DeckStats, Device, ErrorBody, ErrorCode, Export, Friend, FriendCollectionPage,
+    FriendCollectionRequest, FriendRequest, GroupCardRow, GroupRow, NewComment, OwnDeckStats,
+    Profile, ProfileUpdate, PublicDeck, PublicDeckSort, PublicDeckSummary, PublicDecksPage,
+    PublicDecksRequest, RequestOutcome, SharedCollection, Social, SyncRequest, SyncResponse,
+    VerifyResponse, Visibility,
 };
 use scrollrack_core::sync::testkit::{self, MemoryServer, card_id};
 use scrollrack_core::sync::{self as core_sync, ApiError, Db as _, TokenStore, Transport};
@@ -397,6 +397,7 @@ impl Fake {
                     updated_at: 0,
                 },
                 cards: cards.iter().map(row).collect(),
+                categories: Vec::new(),
                 stats,
                 liked: false,
             };
@@ -532,6 +533,7 @@ impl Server for Connected {
             devices: self.fake.state.lock().unwrap().devices.clone(),
             decks: Vec::new(),
             deck_cards: Vec::new(),
+            deck_categories: Vec::new(),
             collection: Vec::new(),
             groups: Vec::new(),
             group_cards: Vec::new(),
@@ -2432,7 +2434,7 @@ fn from_top(ui: &mut Ui, element: &str) -> Vec<usize> {
 fn a_deck_in_stacks(cx: &mut TestAppContext) {
     let (mut ui, _, deck) = with_deck(cx);
     mixed_deck(&mut ui, &deck);
-    ui.pick("deck-group", 6);
+    ui.pick("deck-group", 7);
     ui.click_id(("deck-layout", 1usize));
     // One pile, each card a strip under the one before.
     let order = from_top(&mut ui, "tile");
@@ -2482,7 +2484,7 @@ fn a_deck_in_stacks(cx: &mut TestAppContext) {
 fn a_deck_as_a_table(cx: &mut TestAppContext) {
     let (mut ui, _, deck) = with_deck(cx);
     mixed_deck(&mut ui, &deck);
-    ui.pick("deck-group", 6);
+    ui.pick("deck-group", 7);
     ui.click_id(("deck-layout", 0usize));
     ui.sees("$10.00");
 
@@ -2531,17 +2533,282 @@ fn a_deck_is_grouped_and_sorted(cx: &mut TestAppContext) {
     mixed_deck(&mut ui, &deck);
     ui.sees("Creatures (2)");
     assert_eq!(from_top(&mut ui, "row"), [1, 2, 0, 4, 5, 3]);
-    ui.pick("deck-group", 2);
+    ui.pick("deck-group", 3);
     ui.sees("Mana value 5 (1)");
     ui.sees_no("Creatures (2)");
     assert_eq!(from_top(&mut ui, "row"), [1, 2, 5, 0, 4, 3]);
     // Most copies first.
-    ui.pick("deck-group", 6);
+    ui.pick("deck-group", 7);
     ui.pick("deck-sort", 7);
     assert_eq!(from_top(&mut ui, "row")[0], 0);
     // The last item turns it round.
     ui.pick("deck-sort", 8);
     assert_eq!(from_top(&mut ui, "row")[5], 0);
+}
+
+/// The cards' categories in a deck, by catalog index.
+fn categories_in(conn: &Connection, deck: &str) -> Vec<(usize, Vec<String>)> {
+    let list = decks::deck(conn, deck).unwrap().unwrap();
+    let mut cards: Vec<(usize, Vec<String>)> = (list.cards.into_iter())
+        .filter(|c| !c.categories.is_empty())
+        .map(|c| {
+            let ix = (0..6).find(|&i| card_id(i) == c.card_id).unwrap();
+            (ix, c.categories)
+        })
+        .collect();
+    cards.sort();
+    cards
+}
+
+/// What [`categories_in`] gives for cards with these.
+fn with_categories(cards: &[(usize, &[&str])]) -> Vec<(usize, Vec<String>)> {
+    (cards.iter())
+        .map(|(ix, names)| (*ix, names.iter().map(|n| n.to_string()).collect()))
+        .collect()
+}
+
+fn give(conn: &Connection, deck: &str, card: usize, names: &[&str]) {
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    let list = decks::deck(conn, deck).unwrap().unwrap();
+    let card = (list.cards.iter())
+        .find(|c| c.card_id == card_id(card))
+        .unwrap();
+    decks::categories::add(conn, deck, &card.oracle_id, &names).unwrap();
+}
+
+/// [`mixed_deck`], but no two of its cards are printings of the same one: those
+/// have the same categories.
+fn with_six_cards(cx: &mut TestAppContext) -> (Ui<'_>, Other, String) {
+    let (mut ui, other, deck) = with_deck(cx);
+    ui.db(|c| {
+        for i in [1, 3, 5] {
+            c.execute(
+                "UPDATE cards SET oracle_id = ?2 WHERE id = ?1",
+                (card_id(i), oracle_of(100 + i)),
+            )
+            .unwrap();
+        }
+    });
+    mixed_deck(&mut ui, &deck);
+    (ui, other, deck)
+}
+
+#[gpui_kit::test]
+fn cards_get_categories_from_their_menu(cx: &mut TestAppContext) {
+    let (mut ui, other, deck) = with_six_cards(cx);
+    ui.resize(2000., 900.);
+    assert!(!ui.has("category-hint"));
+    ui.pick("deck-group", 2);
+    ui.sees("Uncategorized (6)");
+    ui.sees("Lands (1)");
+    assert!(ui.has("category-hint"), "there are none yet");
+
+    // After the ways to move it and the finish; the usual ones are offered.
+    let menu = format!("menu-main-{}", card_id(1));
+    ui.pick_category(&menu, 6, 1);
+    assert_eq!(
+        ui.db(|c| categories_in(c, &deck)),
+        with_categories(&[(1, &["Ramp"])])
+    );
+    ui.sees("Ramp (1)");
+    ui.sees("Uncategorized (5)");
+    assert!(!ui.has("category-hint"));
+
+    // New ones, several at once. Those it has are kept, however they're
+    // written. After the deck's own one there are five usual ones.
+    ui.pick_category(&menu, 6, 7);
+    assert!(ui.has("name-form-ok"));
+    ui.input("Mana elves, ramp");
+    ui.press("enter");
+    let both = with_categories(&[(1, &["Mana elves", "Ramp"])]);
+    assert_eq!(ui.db(|c| categories_in(c, &deck)), both);
+    ui.sees("Mana elves (1)");
+    ui.sees("Ramp (1)");
+    ui.sees("Uncategorized (5)");
+    ui.sees("Mana elves, Ramp");
+    // It's in both, and still one card of the deck.
+    let (row, again) = (
+        format!("row-main-{}", card_id(1)),
+        format!("row-main-{}-again-1", card_id(1)),
+    );
+    assert!(ui.has(&row) && ui.has(&again));
+    assert_eq!(ui.deck(), Some(("Burn".into(), 7)));
+    ui.hover(&again);
+    let (preview, at) = (
+        ui.bounds("card-preview"),
+        ui.bounds(SharedString::from(again.clone())),
+    );
+    assert!(preview.top() <= at.bottom() && preview.bottom() >= at.top());
+    ui.pick(&format!("menu-main-{}-again-1", card_id(1)), 1);
+    assert!(!ui.has(&again), "it left the main deck");
+    assert!(ui.has(&format!("row-side-{}", card_id(1))));
+
+    // They're the card's, whatever its board, and on every device.
+    assert_eq!(ui.db(|c| categories_in(c, &deck)), both);
+    ui.wait(4.);
+    other.sync();
+    assert_eq!(categories_in(&other.conn, &deck), both);
+
+    // A blank one is refused.
+    assert_eq!(ui.notifications(), 0);
+    ui.pick_category(&format!("menu-main-{}", card_id(2)), 6, 8);
+    ui.input("#,");
+    ui.press("enter");
+    assert_eq!(ui.notifications(), 1);
+}
+
+#[gpui_kit::test]
+fn picking_a_category_again_takes_it(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_six_cards(cx);
+    ui.edit(|c| {
+        give(c, &deck, 1, &["Elves", "Ramp"]);
+        give(c, &deck, 2, &["Elves"]);
+    });
+    ui.frame();
+    let menu = format!("menu-main-{}", card_id(1));
+    // The deck's are first, in order.
+    ui.pick_category(&menu, 6, 1);
+    let left = with_categories(&[(1, &["Ramp"]), (2, &["Elves"])]);
+    assert_eq!(ui.db(|c| categories_in(c, &deck)), left);
+    ui.pick_category(&menu, 6, 1);
+    let both = with_categories(&[(1, &["Elves", "Ramp"]), (2, &["Elves"])]);
+    assert_eq!(ui.db(|c| categories_in(c, &deck)), both);
+}
+
+#[gpui_kit::test]
+fn a_decks_categories_are_renamed_merged_and_deleted(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_six_cards(cx);
+    ui.edit(|c| {
+        give(c, &deck, 1, &["Ramp"]);
+        give(c, &deck, 2, &["Ramp"]);
+        give(c, &deck, 4, &["Draw"]);
+    });
+    ui.pick("deck-group", 2);
+    ui.sees("Ramp (2)");
+
+    ui.pick("category-Ramp", 1);
+    ui.input(" early");
+    ui.press("enter");
+    ui.sees("Ramp early (2)");
+    assert!(!ui.has("category-Ramp"));
+
+    // With the name of another one they become one, after asking.
+    let renamed = |ui: &mut Ui| {
+        ui.pick("category-Draw", 1);
+        for _ in 0.."Draw".len() {
+            ui.press("backspace");
+        }
+        ui.input("ramp EARLY");
+        ui.press("enter");
+        assert!(!ui.has("name-form-ok") && ui.has("ok"), "it asks");
+    };
+    renamed(&mut ui);
+    ui.press("escape");
+    ui.sees("Draw (1)");
+    renamed(&mut ui);
+    ui.press("enter");
+    ui.sees("Ramp early (3)");
+    ui.sees_no("Draw (1)");
+
+    // The cards outlive it.
+    ui.pick("category-Ramp early", 2);
+    ui.press("enter");
+    ui.sees("Uncategorized (6)");
+    assert_eq!(ui.db(|c| categories_in(c, &deck)), []);
+    assert_eq!(ui.deck(), Some(("Burn".into(), 7)));
+}
+
+#[gpui_kit::test]
+fn a_card_in_two_categories_is_drawn_in_both(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_six_cards(cx);
+    ui.edit(|c| {
+        give(c, &deck, 1, &["Ramp", "Win"]);
+        give(c, &deck, 2, &["Win"]);
+    });
+    ui.resize(1600., 2400.);
+    ui.pick("deck-group", 2);
+    for layout in 0..3usize {
+        ui.click_id(("deck-layout", layout));
+        let element = if layout == 0 { "row" } else { "tile" };
+        let first = format!("{element}-main-{}", card_id(1));
+        let again = format!("{first}-again-1");
+        let (one, other) = (
+            ui.bounds(SharedString::from(first.clone())),
+            ui.bounds(SharedString::from(again.clone())),
+        );
+        assert!(!one.intersects(&other), "{layout}: {one:?} {other:?}");
+
+        // Opened from either, the next card is the same, and it's gone past
+        // once.
+        for id in [&first, &again] {
+            ui.click(id);
+            assert_eq!(ui.card(), Some(card_id(1)));
+            assert_eq!(ui.steps(), [Some(false), Some(true)]);
+            ui.press("down");
+            assert_eq!(ui.card(), Some(card_id(2)));
+            for _ in 0..6 {
+                ui.press("down");
+            }
+            assert_eq!(ui.card(), Some(card_id(3)), "the land is last");
+            ui.press("escape");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn an_open_card_changes_its_categories(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_six_cards(cx);
+    ui.edit(|c| give(c, &deck, 2, &["Elves"]));
+    ui.frame();
+    ui.click(&format!("row-main-{}", card_id(1)));
+    ui.sees_no("Main deck · ");
+    // The menu leaves the button free, and the pointer with it.
+    ui.click("slot-categories");
+    let (menu, button) = (ui.bounds("popup-menu"), ui.bounds("slot-categories"));
+    assert!(menu.bottom() <= button.top(), "{menu:?} {button:?}");
+    ui.press("escape");
+    ui.pick("slot-categories", 1);
+    ui.sees("Main deck · Elves");
+    // The keys still go through the cards.
+    ui.press("down");
+    assert_eq!(ui.card(), Some(card_id(2)));
+    ui.sees("Main deck · Elves");
+    ui.pick("slot-categories", 1);
+    ui.sees_no("Main deck · ");
+    ui.pick("slot-categories", 8);
+    ui.input("Win");
+    ui.press("enter");
+    ui.sees("Main deck · Win");
+    assert_eq!(
+        ui.db(|c| categories_in(c, &deck)),
+        with_categories(&[(1, &["Elves"]), (2, &["Win"])])
+    );
+
+    // Not for one that's gone.
+    ui.click("slot-remove");
+    ui.sees("In Burn: 0");
+    assert!(!ui.has("slot-categories"));
+}
+
+#[gpui_kit::test]
+fn a_deck_is_copied_with_its_categories(cx: &mut TestAppContext) {
+    let (mut ui, _, deck) = with_deck(cx);
+    ui.edit(|c| give(c, &deck, 0, &["Burn", "Win"]));
+    ui.frame();
+    ui.pick("deck-export", 3);
+    let copied = ui.clipboard().unwrap();
+    assert!(
+        copied.contains("Card A") && copied.contains("[Burn,Win]"),
+        "{copied}"
+    );
+    // Once the notification is out of the way.
+    ui.wait(10.);
+    ui.pick("deck-export", 4);
+    let copied = ui.clipboard().unwrap();
+    assert!(
+        copied.contains("Card A") && copied.contains("#Burn #Win"),
+        "{copied}"
+    );
 }
 
 #[gpui_kit::test]
@@ -3995,6 +4262,21 @@ impl Ui<'_> {
                 })
             })
             .unwrap();
+        self.press("enter");
+    }
+
+    /// Open a card's menu, and pick the item `nth` of its categories, which are
+    /// the item `at`.
+    fn pick_category(&mut self, menu: &str, at: usize, nth: usize) {
+        self.click(menu);
+        for _ in 0..at {
+            self.press("down");
+        }
+        // Which selects the first.
+        self.press("right");
+        for _ in 1..nth {
+            self.press("down");
+        }
         self.press("enter");
     }
 
@@ -7074,6 +7356,44 @@ fn a_public_deck_is_looked_at_liked_and_copied(cx: &mut TestAppContext) {
     assert_eq!(ui.deck(), Some(("Affinity".into(), 2)));
     ui.sees("Private");
     assert_eq!(ui.decks(), ["Affinity"]);
+}
+
+#[gpui_kit::test]
+fn someones_categories_are_shown_and_copied(cx: &mut TestAppContext) {
+    let mut ui = with_public_decks(cx);
+    ui.fake.world(|w| {
+        let (elves, _) = (w.decks.iter_mut())
+            .find(|(d, _)| d.deck.name == "Elves")
+            .unwrap();
+        elves.categories = vec![DeckCategoriesRow {
+            deck_id: "Elves".into(),
+            oracle_id: oracle_of(2),
+            categories: vec!["Ramp".into()],
+            updated_at: 0,
+        }];
+    });
+    ui.db(|c| settings::set(c, "deck_group", "category").unwrap());
+
+    // Someone's deck without any goes by type instead.
+    let affinity = tile(&ui, "carol", "Affinity");
+    ui.click(&affinity);
+    ui.sees("Instants (2)");
+    ui.sees_no("Uncategorized");
+    // Nor is it on the menu.
+    ui.pick("deck-group", 2);
+    ui.sees("Mana value");
+    ui.click("deck-back");
+
+    ui.click("public-more");
+    ui.db(|c| settings::set(c, "deck_group", "category").unwrap());
+    let elves = tile(&ui, "bob", "Elves");
+    ui.click(&elves);
+    ui.sees("Ramp (1)");
+    ui.sees("Uncategorized (4)");
+    assert!(!ui.has("category-Ramp"), "they aren't the user's to change");
+    ui.click("deck-save");
+    ui.sees("Ramp (1)");
+    assert!(ui.has("category-Ramp"));
 }
 
 #[gpui_kit::test]

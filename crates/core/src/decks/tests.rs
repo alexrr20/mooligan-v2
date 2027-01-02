@@ -1382,6 +1382,225 @@ fn merge_slots_sums_repeated_lines() {
 }
 
 // ---------------------------------------------------------------------------
+// Categories
+
+fn strings(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+/// The categories of each of a deck's slots, by printing.
+fn categorized(conn: &Connection, id: &str) -> Vec<(String, String)> {
+    (deck(conn, id).unwrap().unwrap().cards.into_iter())
+        .map(|c| (c.card_id, c.categories.join(", ")))
+        .collect()
+}
+
+fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    (all.iter())
+        .map(|(card, names)| (card.to_string(), names.to_string()))
+        .collect()
+}
+
+/// A deck with some categories: two printings of Lightning Bolt, and an elf on
+/// the sideboard.
+fn categorized_deck(conn: &Connection) -> String {
+    let d = create_deck(conn, "Burn", None).unwrap().id;
+    for (board, card) in [
+        (Board::Main, "bolt-m10"),
+        (Board::Main, "bolt-2xm"),
+        (Board::Main, "guide"),
+        (Board::Sideboard, "elf"),
+    ] {
+        add_card(conn, &d, &Slot::new(board, card), 1).unwrap();
+    }
+    categories::set(conn, &d, "o-bolt", &strings(&["Removal", "Burn"])).unwrap();
+    categories::set(conn, &d, "o-elf", &strings(&["Ramp"])).unwrap();
+    d
+}
+
+#[test]
+fn a_card_has_categories_on_every_board() {
+    let conn = catalog();
+    let d = categorized_deck(&conn);
+    let all = [
+        ("guide", ""),
+        ("bolt-2xm", "Burn, Removal"),
+        ("bolt-m10", "Burn, Removal"),
+        ("elf", "Ramp"),
+    ];
+    assert_eq!(categorized(&conn, &d), pairs(&all));
+
+    // Another deck has its own.
+    let other = create_deck(&conn, "Elves", None).unwrap().id;
+    add_card(&conn, &other, &Slot::new(Board::Main, "elf"), 1).unwrap();
+    assert_eq!(categorized(&conn, &other), pairs(&[("elf", "")]));
+
+    // They stay with a card that moves, or leaves and comes back.
+    let side = Slot::new(Board::Sideboard, "elf");
+    move_card(&conn, &d, &side, Board::Maybe, 1).unwrap();
+    assert_eq!(categorized(&conn, &d)[3].1, "Ramp");
+    let maybe = Slot::new(Board::Maybe, "elf");
+    set_quantity(&conn, &d, &maybe, 0).unwrap();
+    let cards = deck(&conn, &d).unwrap().unwrap().cards;
+    assert_eq!(categories::of_deck(&cards), ["Burn", "Removal"]);
+    add_card(&conn, &d, &Slot::new(Board::Main, "elf"), 1).unwrap();
+    assert!(categorized(&conn, &d).contains(&("elf".into(), "Ramp".into())));
+
+    let copy = duplicate_deck(&conn, &d, "Copy").unwrap().id;
+    assert_eq!(categorized(&conn, &copy), categorized(&conn, &d));
+    delete_deck(&conn, &d).unwrap();
+    assert_eq!(categorized(&conn, &copy).len(), 4);
+    let left = "SELECT count(*) FROM deck_categories WHERE deck_id = ?1";
+    let left: i64 = conn.query_row(left, [&d], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn a_deck_spells_a_category_one_way() {
+    let conn = catalog();
+    let d = categorized_deck(&conn);
+    let add = |card: &str, names: &[&str]| categories::add(&conn, &d, card, &strings(names));
+    assert_eq!(
+        add("o-guide", &["BURN", " ramp", "Early  game"]).unwrap(),
+        ["Burn", "Early game", "Ramp"]
+    );
+    let gone = strings(&["early game", "ramp", "not there"]);
+    assert_eq!(
+        categories::remove(&conn, &d, "o-guide", &gone).unwrap(),
+        ["Burn"]
+    );
+    assert_eq!(categories::set(&conn, &d, "o-guide", &[]).unwrap(), [""; 0]);
+
+    assert!(matches!(add("o-guide", &["#"]), Err(Error::BlankCategory)));
+    let many: Vec<String> = (0..=MAX_CARD_CATEGORIES).map(|i| i.to_string()).collect();
+    assert!(matches!(
+        categories::set(&conn, &d, "o-guide", &many),
+        Err(Error::TooManyCategories)
+    ));
+    categories::set(&conn, &d, "o-guide", &many[1..]).unwrap();
+    assert!(matches!(
+        categories::set(&conn, "nope", "o-guide", &[]),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn categories_are_renamed_and_deleted() {
+    let conn = catalog();
+    let d = categorized_deck(&conn);
+    // One that isn't in the deck now.
+    set_quantity(&conn, &d, &Slot::new(Board::Sideboard, "elf"), 0).unwrap();
+    categories::add(&conn, &d, "o-guide", &strings(&["Burn", "Early"])).unwrap();
+    let names = |card: &str| {
+        let all = categories::by_card(&conn, &d).unwrap();
+        all.get(card).map(|names| names.join(", "))
+    };
+
+    categories::rename(&conn, &d, "ramp", "Mana").unwrap();
+    assert_eq!(names("o-elf").unwrap(), "Mana");
+    categories::rename(&conn, &d, "Burn", "burn").unwrap();
+    assert_eq!(names("o-bolt").unwrap(), "burn, Removal");
+    // Into one that's there already.
+    categories::rename(&conn, &d, "burn", "REMOVAL").unwrap();
+    assert_eq!(names("o-bolt").unwrap(), "Removal");
+    assert_eq!(names("o-guide").unwrap(), "Early, Removal");
+    assert!(matches!(
+        categories::rename(&conn, &d, "Early", " "),
+        Err(Error::BlankCategory)
+    ));
+
+    categories::delete(&conn, &d, "removal").unwrap();
+    assert_eq!(names("o-bolt"), None);
+    assert_eq!(names("o-guide").unwrap(), "Early");
+    assert_eq!(slots(&conn, &d).len(), 3, "the cards stay");
+}
+
+#[test]
+fn only_what_changes_counts_as_an_edit() {
+    let conn = catalog();
+    let d = categorized_deck(&conn);
+    let mut last = updated_at(&conn, &d);
+    let mut edited = |what: &str, edit: &dyn Fn()| {
+        edit();
+        let now = updated_at(&conn, &d);
+        let changed = now > last;
+        last = now;
+        assert!(!what.is_empty());
+        changed
+    };
+    let ramp = strings(&["ramp"]);
+    assert!(!edited("the same", &|| {
+        categories::add(&conn, &d, "o-elf", &ramp).unwrap();
+    }));
+    assert!(!edited("not there", &|| {
+        categories::delete(&conn, &d, "Draw").unwrap();
+    }));
+    assert!(edited("a new one", &|| {
+        categories::add(&conn, &d, "o-guide", &ramp).unwrap();
+    }));
+    assert!(edited("a name", &|| {
+        categories::rename(&conn, &d, "Ramp", "Mana").unwrap();
+    }));
+}
+
+#[test]
+fn suggestions_come_from_other_decks_first() {
+    let conn = catalog();
+    let here = categorized_deck(&conn);
+    assert_eq!(
+        categories::suggestions(&conn, &here).unwrap(),
+        ["Card draw", "Board wipes", "Protection", "Win conditions"],
+        "but for those it has"
+    );
+    for (name, names) in [
+        ("A", &["Goblins", "Lords"][..]),
+        ("B", &["Lords", "ramp"]),
+        ("Deleted", &["Gone"]),
+    ] {
+        let d = create_deck(&conn, name, None).unwrap().id;
+        categories::set(&conn, &d, "o-krenko", &strings(names)).unwrap();
+        categories::set(&conn, &d, "o-guide", &strings(names)).unwrap();
+        if name == "Deleted" {
+            delete_deck(&conn, &d).unwrap();
+        }
+    }
+    let got = categories::suggestions(&conn, &here).unwrap();
+    assert_eq!(got[..3], ["Lords", "Goblins", "Card draw"]);
+}
+
+#[test]
+fn a_list_brings_its_categories() {
+    let conn = catalog();
+    let list = "2 Lightning Bolt (M10) 146 [Removal]\n1 Lightning Bolt (2XM) 129 [burn,Instant]\n\
+                1 Goblin Guide [Creature,Burn]\n1 Llanowar Elves [Land]\n1 Counterspell";
+    let (d, _) = import_text(&conn, None, list, None).unwrap();
+    let all = [
+        ("cs", ""),
+        ("guide", "burn"),
+        ("bolt-2xm", "burn, Removal"),
+        ("bolt-m10", "burn, Removal"),
+        // Not its type, so someone meant something by it.
+        ("elf", "Land"),
+    ];
+    assert_eq!(categorized(&conn, &d.id), pairs(&all));
+
+    // One without any says nothing about them.
+    replace_from_text(&conn, &d.id, "4 Lightning Bolt (M10) 146\n1 Goblin Guide").unwrap();
+    assert_eq!(categorized(&conn, &d.id)[1].1, "burn, Removal");
+    // One with some says what the cards on it have.
+    replace_from_text(&conn, &d.id, "4 Lightning Bolt #Reach\n1 Goblin Guide").unwrap();
+    assert!(categorized(&conn, &d.id).iter().any(|c| c.1 == "Reach"));
+    assert!(categorized(&conn, &d.id).contains(&("guide".into(), "".into())));
+
+    let out = export_text(&conn, &d.id, Style::Moxfield, false)
+        .unwrap()
+        .text;
+    assert!(out.contains(" #Reach\n"), "{out}");
+    let (again, _) = import_text(&conn, None, &out, None).unwrap();
+    assert_eq!(categorized(&conn, &again.id), categorized(&conn, &d.id));
+}
+
+// ---------------------------------------------------------------------------
 // Text import / export and legality (use `decklist` and `legality`)
 
 const BURN: &str = "\
@@ -1402,7 +1621,7 @@ Sideboard
 
 #[test]
 fn someones_public_deck_is_looked_at_or_copied() {
-    use crate::sync::protocol::{DeckCardRow, DeckRow, DeckStats, Person};
+    use crate::sync::protocol::{DeckCardRow, DeckCategoriesRow, DeckRow, DeckStats, Person};
 
     let conn = catalog();
     let card = |board: &str, id: &str, oracle: &str, quantity| DeckCardRow {
@@ -1435,6 +1654,12 @@ fn someones_public_deck_is_looked_at_or_copied() {
             card("newboard", "guide", "o-guide", 1),
             card("side", "left-the-catalog", "o-bolt", 2),
         ],
+        categories: vec![DeckCategoriesRow {
+            deck_id: "theirs".into(),
+            oracle_id: "o-bolt".into(),
+            categories: vec!["Burn".into()],
+            updated_at: 1,
+        }],
         stats: DeckStats::default(),
         liked: false,
     };
@@ -1457,10 +1682,13 @@ fn someones_public_deck_is_looked_at_or_copied() {
             (Board::Sideboard, "left-the-catalog", Finish::Foil, 2),
         ]
     );
+    assert!(seen.cards.iter().all(|c| c.categories == ["Burn"]));
 
     let copy = copy_public(&conn, &shared).unwrap();
     assert!(!copy.public);
-    assert_eq!(look(&conn, &copy.id).unwrap().cards.len(), 2);
+    let kept = look(&conn, &copy.id).unwrap();
+    assert_eq!(kept.cards.len(), 2);
+    assert_eq!(categories::of_deck(&kept.cards), ["Burn"]);
     assert_eq!(list_decks(&conn).unwrap().len(), 1);
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::color;
+use crate::model::{Board, color};
 
 fn found(text: &str) -> (Site, String) {
     let link = find(text).expect("a link").expect("a deck");
@@ -87,7 +87,11 @@ fn archidekt() {
             r#"["Commander"]"#,
             r#""modifier": "Foil","#,
         ),
-        archidekt_card("Duress", r#"["Sideboard"]"#, r#""modifier": "Etched","#),
+        archidekt_card(
+            "Duress",
+            r#"["Sideboard", "Discard"]"#,
+            r#""modifier": "Etched","#,
+        ),
         archidekt_card("Shock", r#"["Cuts"]"#, ""),
         archidekt_card("Fire // Ice", "null", ""),
         archidekt_card("Lurrus", "[]", r#""companion": true,"#),
@@ -107,15 +111,18 @@ fn archidekt() {
             format: Some("commander"),
             text: "Commander\n2 Krenko, Mob Boss (M10) 146 *F*\n\n\
                    Companion\n2 Lurrus (M10) 146\n\n\
-                   Deck\n2 Opt (M10) 146\n2 Fire // Ice (M10) 146\n\n\
-                   Sideboard\n2 Duress (M10) 146 *E*\n\n\
-                   Maybeboard\n2 Shock (M10) 146\n"
+                   Deck\n2 Opt (M10) 146 [Card Draw]\n2 Fire // Ice (M10) 146\n\n\
+                   Sideboard\n2 Duress (M10) 146 *E* [Discard]\n\n\
+                   Maybeboard\n2 Shock (M10) 146 [Cuts]\n"
                 .into(),
             likes: 13,
         }
     );
     let list = crate::decklist::parse(&deck.text);
     assert_eq!((list.entries.len(), list.errors.len()), (6, 0));
+    let side = list.entries.iter().find(|e| e.name == "Duress").unwrap();
+    assert_eq!(side.board, Board::Sideboard);
+    assert_eq!(side.categories, ["Discard"]);
     assert!(read::archidekt(r#"{"error": "Deck not found."}"#).is_err());
 }
 

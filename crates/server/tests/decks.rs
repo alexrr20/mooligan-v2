@@ -6,7 +6,7 @@ mod common;
 use std::sync::Barrier;
 use std::thread;
 
-use common::{Call, Server, batch, deck, new_id};
+use common::{Call, Server, batch, categories, deck, new_id};
 use scrollrack_core::sync::protocol::{
     Account, COMMENTS_PER_PAGE, Changes, Comment, DeckCardChange, DeckChange, DeckStats, ErrorCode,
     MAX_COMMENT, NewComment, PUBLIC_DECKS_PER_PAGE, PublicDeckSort, PublicDeckSummary,
@@ -155,6 +155,10 @@ fn a_deck_is_private_until_made_public() {
             slot(&id, "main", &forest, 20),
             slot(&id, "side", &bolt, 2),
         ],
+        deck_categories: vec![
+            categories(&id, &bolt, &["Burn", "Removal"]),
+            categories(&id, &gone, &["Secret"]),
+        ],
         ..Default::default()
     };
     let page = push(&ann, new);
@@ -178,6 +182,10 @@ fn a_deck_is_private_until_made_public() {
     );
     assert_eq!(seen.deck.bracket, Some(1));
     assert_eq!(seen.cards.len(), 3, "without the removed one");
+    let named: Vec<_> = (seen.categories.iter())
+        .map(|c| (&c.oracle_id, c.categories.join(", ")))
+        .collect();
+    assert_eq!(named, [(&bolt, "Burn, Removal".to_string())], "nor its");
     assert!(!seen.liked);
     let found = bob.public_decks(&all()).unwrap();
     assert!(!found.more);

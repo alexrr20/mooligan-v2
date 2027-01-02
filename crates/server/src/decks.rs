@@ -22,7 +22,9 @@ use crate::App;
 use crate::error::{ApiError, ApiResult};
 use crate::friends::{READ_ONLY, gone, hold_accounts};
 use crate::limits::{self, COMMENTS_PER_USER, DECK_VIEWS};
-use crate::sync::{Deck, DeckCard, deck_card_row, deck_row, uuid};
+use crate::sync::{
+    Deck, DeckCard, DeckCategories, deck_card_row, deck_categories_row, deck_row, uuid,
+};
 
 /// Whose deck it is, and its id there.
 #[derive(Clone, Copy)]
@@ -166,6 +168,19 @@ pub async fn read(app: &App, reader: Uuid, key: Key) -> ApiResult<PublicDeck> {
     .bind(key.deck)
     .fetch_all(&mut *tx)
     .await?;
+    let categories: Vec<DeckCategories> = sqlx::query_as(
+        "SELECT deck_id, oracle_id, categories, updated_at FROM deck_categories c
+         WHERE user_id = $1 AND deck_id = $2 AND categories <> '{}'
+           -- Not of those that left the deck: they're only kept for its owner.
+           AND EXISTS (SELECT 1 FROM deck_cards d
+                       WHERE d.user_id = c.user_id AND d.deck_id = c.deck_id
+                         AND d.oracle_id = c.oracle_id AND d.quantity > 0)
+         ORDER BY oracle_id",
+    )
+    .bind(key.owner)
+    .bind(key.deck)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut stats = stats(&mut tx, key).await?;
     let liked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM deck_likes
@@ -190,6 +205,7 @@ pub async fn read(app: &App, reader: Uuid, key: Key) -> ApiResult<PublicDeck> {
         owner: person(key.owner, username),
         deck: deck_row(deck),
         cards: cards.into_iter().map(deck_card_row).collect(),
+        categories: categories.into_iter().map(deck_categories_row).collect(),
         stats,
         liked,
     })

@@ -22,6 +22,7 @@ use scrollrack_core::collection::{
 use scrollrack_core::combos;
 use scrollrack_core::db;
 use scrollrack_core::decklist::{Exported, ImportReport, Style};
+use scrollrack_core::decks::categories;
 use scrollrack_core::decks::price::{self, DeckPrice};
 use scrollrack_core::decks::primer::{self, Primer};
 use scrollrack_core::decks::shopping::{self, Missing};
@@ -37,6 +38,7 @@ use scrollrack_core::sync::protocol::PublicDeck;
 
 use crate::buildable_view::Cards;
 use crate::catalog::guard;
+use crate::categories::Offered;
 
 #[derive(Clone)]
 pub struct UserData {
@@ -57,6 +59,8 @@ pub struct DeckPage {
     pub price: DeckPrice,
     /// `None` if the catalog doesn't know them.
     pub tokens: Option<Vec<Token>>,
+    /// For its cards, each of which has a menu with them.
+    pub categories: Arc<Offered>,
     pub primer: Primer,
     /// A primer too long to save, as it was left.
     pub primer_draft: Option<String>,
@@ -75,6 +79,7 @@ fn deck_page(
     let owned = decks::owned_counts(c, id)?;
     let price = price::price(c, &list, &owned, market)?;
     let tokens = tokens::tokens(c, id)?;
+    let categories = Arc::new(Offered::load(c, id, &list.cards)?);
     let primer = Primer::new(&list.deck.description);
     let primer_draft = settings::get(c, &draft_setting(id))?;
     let banner = decks::banner(c, &list)?;
@@ -85,6 +90,7 @@ fn deck_page(
         owned,
         price,
         tokens,
+        categories,
         primer,
         primer_draft,
     }))
@@ -361,6 +367,34 @@ impl UserData {
     /// changed.
     pub fn use_cheapest_printings(&self, deck: &str, market: Marketplace) -> Result<u32> {
         call!(self, |c| decks::use_cheapest_printings(c, deck, market))
+    }
+
+    /// The categories to offer for the cards of a deck that has `cards`.
+    pub fn offered_categories(&self, deck: &str, cards: &[DeckCard]) -> Result<Offered> {
+        call!(self, |c| Offered::load(c, deck, cards))
+    }
+
+    /// Give a card of a deck these categories, besides those it has.
+    pub fn add_categories(&self, deck: &str, oracle_id: &str, names: &[String]) -> Result<()> {
+        call!(self, |c| categories::add(c, deck, oracle_id, names)
+            .map(drop))
+    }
+
+    pub fn remove_category(&self, deck: &str, oracle_id: &str, name: &str) -> Result<()> {
+        let name = [name.to_string()];
+        call!(self, |c| categories::remove(c, deck, oracle_id, &name)
+            .map(drop))
+    }
+
+    /// Call a deck's category something else, or make it part of the one that's
+    /// called that.
+    pub fn rename_category(&self, deck: &str, from: &str, to: &str) -> Result<()> {
+        call!(self, |c| categories::rename(c, deck, from, to))
+    }
+
+    /// Take a category from every card of a deck.
+    pub fn delete_category(&self, deck: &str, name: &str) -> Result<()> {
+        call!(self, |c| categories::delete(c, deck, name))
     }
 
     /// Save the primer, instead of any draft of it.

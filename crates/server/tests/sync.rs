@@ -5,7 +5,7 @@ mod common;
 use std::collections::HashSet;
 use std::thread;
 
-use common::{Call, Server, batch, copies, deck, new_id};
+use common::{Call, Server, batch, categories, copies, deck, new_id};
 use scrollrack_core::sync::protocol::{
     Changes, DeckCardChange, DeckChange, ErrorCode, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION,
     MAX_PAGE_ROWS, MAX_QUANTITY, SyncRequest, SyncResponse,
@@ -49,6 +49,13 @@ fn cards(deck_id: &str, card_id: &str, quantity: i64) -> Changes {
             oracle_id: card_id.into(),
             quantity,
         }],
+        ..Default::default()
+    }
+}
+
+fn categorized(deck_id: &str, oracle_id: &str, names: &[&str]) -> Changes {
+    Changes {
+        deck_categories: vec![categories(deck_id, oracle_id, names)],
         ..Default::default()
     }
 }
@@ -377,6 +384,15 @@ fn fields_merge_and_deletes_win() {
     push(&client, cards(&id, &card, 4));
     let page = push(&client, cards(&id, &card, 0));
     assert_eq!(page.deck_cards[0].quantity, 0);
+    // So are a card's categories, in the order they came in, and stay as none.
+    for names in [&["Ramp", "\"Élan\", \\ 'x'"][..], &["Draw"], &[]] {
+        let page = push(&client, categorized(&id, &card, names));
+        let [row] = page.deck_categories.as_slice() else {
+            panic!("{page:?}");
+        };
+        assert_eq!((&row.deck_id, &row.oracle_id), (&id, &card));
+        assert_eq!(row.categories, names);
+    }
 
     let deleted = change(DeckChange {
         deleted: true,
@@ -388,6 +404,8 @@ fn fields_merge_and_deletes_win() {
     push(&client, cards(&id, &card, 1));
     // Nor cards of a deck nobody made.
     push(&client, cards(&new_id(), &card, 1));
+    push(&client, categorized(&id, &card, &["Ramp"]));
+    push(&client, categorized(&new_id(), &card, &["Ramp"]));
     assert_eq!(pull(&client, 0), before);
     assert_eq!(client.account().unwrap().decks, 0);
 }

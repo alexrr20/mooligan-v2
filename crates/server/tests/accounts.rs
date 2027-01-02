@@ -5,7 +5,7 @@ mod common;
 use std::thread;
 
 use common::{Call, Server, new_ip};
-use scrollrack_core::sync::protocol::{ErrorCode, PROTOCOL_VERSION};
+use scrollrack_core::sync::protocol::{ErrorCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use scrollrack_core::sync::{ApiError, Client};
 use serde_json::{Value, json};
 
@@ -340,6 +340,13 @@ fn every_refusal_is_an_error_body() {
         ),
         (
             Call {
+                version: Some((MIN_PROTOCOL_VERSION - 1).to_string()),
+                ..sync(json!({ "cursor": 0 }))
+            },
+            UpdateRequired,
+        ),
+        (
+            Call {
                 version: Some("x".into()),
                 ..sync(json!({ "cursor": 0 }))
             },
@@ -423,6 +430,23 @@ fn every_refusal_is_an_error_body() {
     assert_eq!(health.send(&server).status, 200);
 }
 
+/// Whoever hasn't updated yet goes on syncing.
+#[test]
+#[ignore = "needs Postgres: tools/test-server.sh"]
+fn older_apps_are_still_served() {
+    let server = Server::start();
+    let (token, _) = server.sign_in_for_token("a@x.test");
+    for version in MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+        let call = Call {
+            version: Some(version.to_string()),
+            token: Some(token.clone()),
+            ..Call::post("/v1/sync", json!({ "cursor": 0 }))
+        };
+        let reply = call.send(&server);
+        assert_eq!(reply.status, 200, "{version}: {}", reply.text);
+    }
+}
+
 /// The reason must get through even if the client is still busy sending.
 #[test]
 #[ignore = "needs Postgres: tools/test-server.sh"]
@@ -430,7 +454,7 @@ fn a_large_request_hears_why_it_is_refused() {
     let server = Server::start();
     for (version, code) in [
         (PROTOCOL_VERSION, ErrorCode::Unauthorized),
-        (PROTOCOL_VERSION - 1, ErrorCode::UpdateRequired),
+        (MIN_PROTOCOL_VERSION - 1, ErrorCode::UpdateRequired),
     ] {
         let call = Call {
             version: Some(version.to_string()),

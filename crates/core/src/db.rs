@@ -314,6 +314,7 @@ const USER_MIGRATIONS: &[&str] = &[
     USER_SCHEMA_V11,
     USER_SCHEMA_V12,
     USER_SCHEMA_V13,
+    USER_SCHEMA_V14,
 ];
 
 /// Schema version of a fully migrated user database.
@@ -693,6 +694,38 @@ CREATE TABLE social_decks (
 const USER_SCHEMA_V13: &str = r#"
 ALTER TABLE decks ADD COLUMN bracket INTEGER;
 ALTER TABLE sync_decks ADD COLUMN bracket INTEGER;
+"#;
+
+/// `deck_categories` are the categories of a deck's cards
+/// ([`crate::decks::categories`]): what each card is in the deck for, in the
+/// user's words.
+///
+/// They belong to the card, so they stay when it changes printing, finish or
+/// board, and also when it leaves the deck, for when it comes back. A card has
+/// one row with all of them, a JSON array of names in order, and no row if it
+/// has none. That row is all there is to know, so the conventions of
+/// [`USER_SCHEMA_V1`] don't apply: no row id, times or soft deletes. What was
+/// removed here is what `sync_deck_categories`, the base as in
+/// [`USER_SCHEMA_V2`], still has.
+///
+/// The first change since there are apps that don't know of it: if they synced,
+/// they skipped the categories set elsewhere. So everything is asked for once
+/// more, from cursor 0. A batch that may have arrived keeps its id, and isn't
+/// counted twice.
+const USER_SCHEMA_V14: &str = r#"
+CREATE TABLE deck_categories (
+    deck_id    TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    categories TEXT NOT NULL,
+    PRIMARY KEY (deck_id, oracle_id)
+) WITHOUT ROWID;
+CREATE TABLE sync_deck_categories (
+    deck_id    TEXT NOT NULL,
+    oracle_id  TEXT NOT NULL,
+    categories TEXT NOT NULL,
+    PRIMARY KEY (deck_id, oracle_id)
+) WITHOUT ROWID;
+UPDATE sync_state SET cursor = 0;
 "#;
 
 /// Why [`open_user`] failed.
@@ -1287,7 +1320,13 @@ mod tests {
     #[test]
     fn user_in_memory_has_both_schemas() {
         let conn = open_user_in_memory().unwrap();
-        for t in ["cards", "decks", "deck_cards", "collection_cards"] {
+        for t in [
+            "cards",
+            "decks",
+            "deck_cards",
+            "deck_categories",
+            "collection_cards",
+        ] {
             conn.prepare(&format!("SELECT * FROM {t}")).unwrap();
         }
     }
@@ -1317,6 +1356,28 @@ mod tests {
                 .unwrap();
             assert_eq!(row, ("nonfoil".to_string(), copies), "{table}");
         }
+    }
+
+    #[test]
+    fn user_v14_asks_for_everything_again() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &USER_MIGRATIONS[..13] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO user_meta (key, value) VALUES ('schema_version', '13');
+             INSERT INTO sync_state (id, account_id, email, server_url, token_key, signed_in,
+                                     cursor, epoch)
+             VALUES (1, 'a', 'e', 's', 't', 1, 42, 'then');
+             INSERT INTO sync_outbox (id, batch_id, changes) VALUES (1, 'b', '{}');",
+        )
+        .unwrap();
+        migrate_user(&mut conn).unwrap();
+        let sql = "SELECT cursor, epoch, batch_id FROM sync_state JOIN sync_outbox USING (id)";
+        let (cursor, epoch, batch): (i64, String, String) = conn
+            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!((cursor, &*epoch, &*batch), (0, "then", "b"));
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! `POST /v1/sync`. The rules are in [`scrollrack_protocol`].
 
 use scrollrack_protocol::{
-    Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
-    DeckRow, ErrorCode, GroupCardChange, GroupCardRow, GroupChange, GroupRow,
-    MAX_COLLECTION_ENTRIES, MAX_COLLECTION_RECORDS, MAX_DECK_RECORDS, MAX_DECK_SLOT_RECORDS,
-    MAX_DECK_SLOTS, MAX_DECKS, MAX_GROUP_CARD_RECORDS, MAX_GROUP_CARDS, MAX_GROUP_RECORDS,
-    MAX_GROUPS, MAX_QUANTITY, SyncRequest, SyncResponse,
+    Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow,
+    DeckCategoriesChange, DeckCategoriesRow, DeckChange, DeckRow, ErrorCode, GroupCardChange,
+    GroupCardRow, GroupChange, GroupRow, MAX_COLLECTION_ENTRIES, MAX_COLLECTION_RECORDS,
+    MAX_DECK_CATEGORY_RECORDS, MAX_DECK_RECORDS, MAX_DECK_SLOT_RECORDS, MAX_DECK_SLOTS, MAX_DECKS,
+    MAX_GROUP_CARD_RECORDS, MAX_GROUP_CARDS, MAX_GROUP_RECORDS, MAX_GROUPS, MAX_QUANTITY,
+    SyncRequest, SyncResponse,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -212,15 +213,17 @@ async fn apply_once(
     let Changes {
         decks,
         deck_cards,
+        deck_categories,
         collection,
         groups,
         group_cards,
     } = &batch.changes;
     let before = Usage::of(to.db, user_id, &batch.changes).await?;
-    // Decks first: the cards of a new deck need it, those of one deleted
-    // here are dropped. Likewise groups.
+    // Decks first: what's in a new deck needs it, and is dropped with one
+    // deleted here. Likewise groups.
     to.decks(decks).await?;
     to.deck_cards(deck_cards).await?;
+    to.deck_categories(deck_categories).await?;
     to.collection(collection).await?;
     to.groups(groups).await?;
     to.group_cards(group_cards).await?;
@@ -324,20 +327,25 @@ impl Writer<'_> {
         .execute(&mut *self.db)
         .await?;
         self.version += done.rows_affected().cast_signed();
-        // Devices drop the cards of a deck they hear is deleted, and changes
-        // to them are ignored from now on: nobody needs them.
+        // Devices drop what's in a deck they hear is deleted, and changes to it
+        // are ignored from now on: nobody needs it.
         let deleted = changes.iter().filter(|c| c.deleted).collect::<Vec<_>>();
         if !deleted.is_empty() {
             let deleted = uuids(&deleted, |c| &c.id)?;
-            sqlx::query(
+            for sql in [
                 "DELETE FROM deck_cards d USING decks k
                  WHERE d.user_id = $1 AND d.deck_id = ANY($2)
                    AND k.user_id = d.user_id AND k.id = d.deck_id AND k.deleted",
-            )
-            .bind(self.user_id)
-            .bind(&deleted)
-            .execute(&mut *self.db)
-            .await?;
+                "DELETE FROM deck_categories d USING decks k
+                 WHERE d.user_id = $1 AND d.deck_id = ANY($2)
+                   AND k.user_id = d.user_id AND k.id = d.deck_id AND k.deleted",
+            ] {
+                sqlx::query(sql)
+                    .bind(self.user_id)
+                    .bind(&deleted)
+                    .execute(&mut *self.db)
+                    .await?;
+            }
             decks::forget_decks(self.db, self.user_id, &deleted).await?;
         }
         Ok(())
@@ -373,6 +381,44 @@ impl Writer<'_> {
         .bind(column(changes, |c| c.finish.as_str()))
         .bind(uuids(changes, |c| &c.oracle_id)?)
         .bind(column(changes, |c| c.quantity))
+        .execute(&mut *self.db)
+        .await?;
+        self.version += done.rows_affected().cast_signed();
+        Ok(())
+    }
+
+    async fn deck_categories(&mut self, changes: &[DeckCategoriesChange]) -> ApiResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // As JSON: lists of different lengths don't fit in one array.
+        let names = column(changes, |c| {
+            serde_json::Value::from(c.categories.as_slice()).to_string()
+        });
+        let done = sqlx::query(
+            "INSERT INTO deck_categories (user_id, deck_id, oracle_id, categories, updated_at,
+                                          version)
+             SELECT $1, c.deck_id, c.oracle_id,
+                    ARRAY(SELECT name FROM jsonb_array_elements_text(c.names::jsonb)
+                                           WITH ORDINALITY AS l (name, i) ORDER BY i),
+                    $3, $2 + row_number() OVER (ORDER BY c.n)
+             FROM unnest($4::uuid[], $5::uuid[], $6::text[])
+                  WITH ORDINALITY AS c (deck_id, oracle_id, names, n)
+             JOIN decks d ON d.user_id = $1 AND d.id = c.deck_id AND NOT d.deleted
+             LEFT JOIN deck_categories old
+                  ON old.user_id = $1 AND old.deck_id = c.deck_id AND old.oracle_id = c.oracle_id
+             -- An empty list is only kept to tell devices of a removal.
+             WHERE c.names <> '[]' OR old.categories IS NOT NULL
+             ON CONFLICT (user_id, deck_id, oracle_id) DO UPDATE SET
+                 categories = excluded.categories,
+                 updated_at = excluded.updated_at, version = excluded.version",
+        )
+        .bind(self.user_id)
+        .bind(self.version)
+        .bind(self.now)
+        .bind(uuids(changes, |c| &c.deck_id)?)
+        .bind(uuids(changes, |c| &c.oracle_id)?)
+        .bind(names)
         .execute(&mut *self.db)
         .await?;
         self.version += done.rows_affected().cast_signed();
@@ -506,6 +552,7 @@ struct Usage {
     deck_records: i64,
     deck_slots: i64,
     deck_slot_records: i64,
+    deck_category_records: i64,
     collection: i64,
     collection_records: i64,
     groups: i64,
@@ -534,6 +581,13 @@ impl Usage {
             .bind(user_id)
             .fetch_one(&mut *db)
             .await?;
+        }
+        if !changes.deck_categories.is_empty() {
+            usage.deck_category_records =
+                sqlx::query_scalar("SELECT count(*) FROM deck_categories WHERE user_id = $1")
+                    .bind(user_id)
+                    .fetch_one(&mut *db)
+                    .await?;
         }
         if !changes.collection.is_empty() {
             (usage.collection, usage.collection_records) = sqlx::query_as(
@@ -587,6 +641,12 @@ impl Usage {
                 before.deck_slot_records,
                 MAX_DECK_SLOT_RECORDS,
                 "cards in decks, removed ones included",
+            ),
+            (
+                self.deck_category_records,
+                before.deck_category_records,
+                MAX_DECK_CATEGORY_RECORDS,
+                "cards with categories, those without any left included",
             ),
             (
                 self.collection,
@@ -651,6 +711,9 @@ pub(crate) async fn page(
          (SELECT version, 0 FROM deck_cards
           WHERE $4 AND user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
          UNION ALL
+         (SELECT version, octet_length(array_to_string(categories, '')) FROM deck_categories
+          WHERE $4 AND user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
+         UNION ALL
          (SELECT version, 0 FROM collection_cards
           WHERE user_id = $1 AND version > $2 ORDER BY version LIMIT $3)
          UNION ALL
@@ -701,6 +764,20 @@ pub(crate) async fn page(
         .fetch_all(&mut *db)
         .await?;
         page.deck_cards = deck_cards.into_iter().map(deck_card_row).collect();
+
+        let deck_categories: Vec<DeckCategories> = sqlx::query_as(
+            "SELECT deck_id, oracle_id, categories, updated_at
+         FROM deck_categories WHERE user_id = $1 AND version > $2 AND version <= $3
+         ORDER BY version",
+        )
+        .bind(user_id)
+        .bind(cursor)
+        .bind(page.cursor)
+        .fetch_all(&mut *db)
+        .await?;
+        page.deck_categories = (deck_categories.into_iter())
+            .map(deck_categories_row)
+            .collect();
     }
 
     let collection: Vec<(Uuid, String, String, String, Uuid, i64, i64)> = sqlx::query_as(
@@ -804,6 +881,18 @@ pub(crate) fn deck_card_row(r: DeckCard) -> DeckCardRow {
         oracle_id: r.4.to_string(),
         quantity: r.5,
         updated_at: r.6,
+    }
+}
+
+/// Deck, Oracle id, categories, updated at.
+pub(crate) type DeckCategories = (Uuid, Uuid, Vec<String>, i64);
+
+pub(crate) fn deck_categories_row(r: DeckCategories) -> DeckCategoriesRow {
+    DeckCategoriesRow {
+        deck_id: r.0.to_string(),
+        oracle_id: r.1.to_string(),
+        categories: r.2,
+        updated_at: r.3,
     }
 }
 

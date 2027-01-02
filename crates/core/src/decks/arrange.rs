@@ -5,7 +5,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 
-use super::DeckCard;
+use super::{DeckCard, categories};
+use crate::category;
 use crate::model::{Board, Marketplace, color, text};
 
 /// What the main deck is split by. The other boards are never split.
@@ -13,6 +14,9 @@ use crate::model::{Board, Marketplace, color, text};
 pub enum GroupBy {
     #[default]
     Type,
+    /// The user's own ([`super::categories`]). A card with several is in
+    /// several groups.
+    Category,
     ManaValue,
     Color,
     Rarity,
@@ -21,8 +25,9 @@ pub enum GroupBy {
 }
 
 impl GroupBy {
-    pub const ALL: [GroupBy; 6] = [
+    pub const ALL: [GroupBy; 7] = [
         GroupBy::Type,
+        GroupBy::Category,
         GroupBy::ManaValue,
         GroupBy::Color,
         GroupBy::Rarity,
@@ -34,6 +39,7 @@ impl GroupBy {
     pub fn as_str(self) -> &'static str {
         match self {
             GroupBy::Type => "type",
+            GroupBy::Category => "category",
             GroupBy::ManaValue => "mana_value",
             GroupBy::Color => "color",
             GroupBy::Rarity => "rarity",
@@ -50,6 +56,7 @@ impl GroupBy {
     pub fn label(self) -> &'static str {
         match self {
             GroupBy::Type => "Type",
+            GroupBy::Category => "Category",
             GroupBy::ManaValue => "Mana value",
             GroupBy::Color => "Color",
             GroupBy::Rarity => "Rarity",
@@ -189,6 +196,7 @@ impl Sort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub board: Board,
+    /// Every card once, also if it's in several groups.
     pub copies: u32,
     /// At least one.
     pub groups: Vec<Group>,
@@ -213,14 +221,39 @@ pub enum GroupKey {
     Rarity(Reverse<usize>, String),
     /// Release date, newest first, name and code.
     Set(Reverse<String>, String, String),
+    /// One of the user's own, after its [`category::key`]: in alphabetical
+    /// order.
+    Category(String, String),
+    /// Those without a category yet, but for lands.
+    Uncategorized,
     /// Those of a deck split by color or mana value, which say nothing about
-    /// its lands.
+    /// its lands, or the ones without a category.
     Lands,
     /// Not in the catalog.
     Unknown,
 }
 
 impl GroupKey {
+    /// The groups `card` goes in: one, or one for each of its categories. `None`
+    /// is the only group of what isn't split.
+    fn all_of(
+        card: &DeckCard,
+        by: GroupBy,
+        releases: &Releases,
+        spelled: &Spelled,
+    ) -> Vec<Option<GroupKey>> {
+        if by != GroupBy::Category || card.categories.is_empty() {
+            return vec![GroupKey::of(card, by, releases)];
+        }
+        (card.categories.iter())
+            .map(|name| category::key(name))
+            .map(|key| {
+                let name = spelled.get(&key).cloned().unwrap_or_default();
+                Some(GroupKey::Category(key, name))
+            })
+            .collect()
+    }
+
     fn of(card: &DeckCard, by: GroupBy, releases: &Releases) -> Option<GroupKey> {
         let kind = TypeGroup::of_card(card);
         if by == GroupBy::Nothing {
@@ -233,7 +266,10 @@ impl GroupKey {
             return Some(GroupKey::Unknown);
         };
         Some(match by {
-            GroupBy::ManaValue | GroupBy::Color if kind == TypeGroup::Lands => GroupKey::Lands,
+            GroupBy::ManaValue | GroupBy::Color | GroupBy::Category if kind == TypeGroup::Lands => {
+                GroupKey::Lands
+            }
+            GroupBy::Category => GroupKey::Uncategorized,
             // Half mana, on an Un-card, counts as none.
             GroupBy::ManaValue => GroupKey::ManaValue(card.cmc.max(0.) as u32),
             GroupBy::Color => GroupKey::Color(ColorGroup::of(card.colors)),
@@ -257,6 +293,8 @@ impl GroupKey {
             GroupKey::Color(color) => color.label().into(),
             GroupKey::Rarity(_, name) => text::capitalized(name),
             GroupKey::Set(_, name, _) => name.clone(),
+            GroupKey::Category(_, name) => name.clone(),
+            GroupKey::Uncategorized => "Uncategorized".into(),
             GroupKey::Lands => TypeGroup::Lands.label().into(),
             GroupKey::Unknown => "Unknown".into(),
         }
@@ -270,7 +308,18 @@ impl GroupKey {
             _ => None,
         }
     }
+
+    /// The category its cards have, if that's what they share.
+    pub fn category(&self) -> Option<&str> {
+        match self {
+            GroupKey::Category(_, name) => Some(name),
+            _ => None,
+        }
+    }
 }
+
+/// How the deck spells its categories, by [`category::key`].
+type Spelled = HashMap<String, String>;
 
 /// When the sets of some cards came out, by set code.
 type Releases<'a> = HashMap<&'a str, &'a str>;
@@ -288,7 +337,8 @@ fn releases(cards: &[DeckCard]) -> Releases<'_> {
 }
 
 /// The boards that have cards, in [`Board::ALL`] order. `cards` are in
-/// [`super::DeckList::cards`] order.
+/// [`super::DeckList::cards`] order. By category, a card can be in several
+/// groups of its board.
 pub fn arrange(
     cards: &[DeckCard],
     group: GroupBy,
@@ -296,6 +346,9 @@ pub fn arrange(
     market: Marketplace,
 ) -> Vec<Section> {
     let releases = releases(cards);
+    let spelled: Spelled = (categories::of_deck(cards).into_iter())
+        .map(|name| (category::key(&name), name))
+        .collect();
     let mut sections = Vec::new();
     for board in Board::ALL {
         let mut order: Vec<(usize, Option<f64>)> = (cards.iter().enumerate())
@@ -316,18 +369,19 @@ pub fn arrange(
         };
         for (ix, _) in order {
             let card = &cards[ix];
-            let key = GroupKey::of(card, by, &releases);
             section.copies = section.copies.saturating_add(card.quantity);
-            match section.groups.iter_mut().find(|g| g.key == key) {
-                Some(group) => {
-                    group.copies = group.copies.saturating_add(card.quantity);
-                    group.cards.push(ix);
+            for key in GroupKey::all_of(card, by, &releases, &spelled) {
+                match section.groups.iter_mut().find(|g| g.key == key) {
+                    Some(group) => {
+                        group.copies = group.copies.saturating_add(card.quantity);
+                        group.cards.push(ix);
+                    }
+                    None => section.groups.push(Group {
+                        key,
+                        copies: card.quantity,
+                        cards: vec![ix],
+                    }),
                 }
-                None => section.groups.push(Group {
-                    key,
-                    copies: card.quantity,
-                    cards: vec![ix],
-                }),
             }
         }
         section.groups.sort_by(|a, b| a.key.cmp(&b.key));
@@ -533,6 +587,55 @@ mod tests {
         let sets = arranged(GroupBy::Set, name);
         assert_eq!(sets.last().unwrap().0, "side");
         assert_eq!(arranged(GroupBy::Nothing, name).len(), 2);
+    }
+
+    #[test]
+    fn a_card_is_in_each_of_its_categories() {
+        let conn = catalog();
+        let d = create_deck(&conn, "Mine", None).unwrap();
+        for (id, n) in [("bolt-m10", 4), ("guide", 2), ("elf", 1), ("mountain", 20)] {
+            add_card(&conn, &d.id, &Slot::new(Board::Main, id), n).unwrap();
+        }
+        add_card(&conn, &d.id, &Slot::new(Board::Sideboard, "elf"), 3).unwrap();
+        // As two devices may have spelled it.
+        for (card, names) in [
+            ("o-bolt", r#"["Burn","Removal"]"#),
+            ("o-guide", r#"["burn"]"#),
+        ] {
+            let sql = "INSERT INTO deck_categories VALUES (?1, ?2, ?3)";
+            conn.execute(sql, [&d.id, card, names]).unwrap();
+        }
+        let cards = deck(&conn, &d.id).unwrap().unwrap().cards;
+        let by = |cards: &[DeckCard]| {
+            arrange(
+                cards,
+                GroupBy::Category,
+                Sort::default(),
+                Marketplace::TcgPlayer,
+            )
+        };
+        let sections = by(&cards);
+        assert_eq!((sections[0].copies, sections[1].copies), (27, 3));
+        assert_eq!(
+            sections[1].groups[0].key, None,
+            "only the main deck is split"
+        );
+        let main: Vec<_> = (sections[0].groups.iter())
+            .map(|g| {
+                let key = g.key.as_ref().unwrap();
+                (key.label(), g.copies, key.category().is_some())
+            })
+            .collect();
+        let main: Vec<_> = main.iter().map(|(l, n, c)| (l.as_str(), *n, *c)).collect();
+        assert_eq!(
+            main,
+            [
+                ("burn", 6, true),
+                ("Removal", 4, true),
+                ("Uncategorized", 1, false),
+                ("Lands", 20, false),
+            ]
+        );
     }
 
     #[test]
