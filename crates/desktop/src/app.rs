@@ -29,7 +29,7 @@ use crate::account_dialog;
 use crate::buildable_view::{BuildableEvent, BuildableView, DeckSource};
 use crate::card_data::CardData;
 use crate::card_detail::{self, CardDetailView, DeckSlot, DetailEvent, Listed, Steps};
-use crate::card_grid::{CardGrid, GridEvent};
+use crate::card_grid::{self, CardGrid, GridEvent};
 use crate::catalog::{Catalog, OpenError};
 use crate::collection_view::{CollectionEvent, CollectionView, Source};
 use crate::deck_editor::{DeckEditor, EditorEvent, Preview};
@@ -1377,7 +1377,7 @@ impl Render for ScrollRackApp {
             let summary = search.render_summary(cx).into_any_element();
             let problem = search.render_problem(cx).map(|problem| {
                 div()
-                    .px_4()
+                    .px(px(card_grid::PADDING))
                     .py_1()
                     .border_b_1()
                     .border_color(cx.theme().border)

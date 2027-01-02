@@ -17,7 +17,7 @@ use scrollrack_core::date;
 use scrollrack_core::model::Marketplace;
 use scrollrack_core::sets::{self, CardSet, SetPrice};
 
-use crate::card_grid::{CardGrid, GridEvent};
+use crate::card_grid::{self, CardGrid, GridEvent};
 use crate::catalog::Catalog;
 use crate::image_cache::LruImageCache;
 use crate::preferences::Preferences;
@@ -206,7 +206,7 @@ impl Render for SetPage {
             None => "No date yet".to_string(),
         });
         let header = h_flex()
-            .px_4()
+            .px(px(card_grid::PADDING))
             .py_3()
             .gap_3()
             .items_center()

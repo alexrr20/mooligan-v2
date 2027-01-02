@@ -15,6 +15,8 @@ use crate::user_data::UserData;
 pub struct Preferences {
     pub appearance: Appearance,
     pub accent: Accent,
+    /// Of the cards in every grid.
+    pub card_size: CardSize,
     pub motion: ReduceMotionPreference,
     /// Whose prices are shown.
     pub marketplace: Marketplace,
@@ -35,6 +37,7 @@ impl Default for Preferences {
         Preferences {
             appearance: Appearance::default(),
             accent: Accent::default(),
+            card_size: CardSize::default(),
             motion: ReduceMotionPreference::default(),
             marketplace: Marketplace::default(),
             start: Tab::Home,
@@ -49,9 +52,10 @@ impl Default for Preferences {
 impl Global for Preferences {}
 
 /// The names of the settings, in the order of [`Preferences::values`].
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 10] = [
     "appearance",
     "accent",
+    "card_size",
     "motion",
     "marketplace",
     "start_tab",
@@ -75,6 +79,7 @@ impl Preferences {
         let [
             appearance,
             accent,
+            card_size,
             motion,
             marketplace,
             start,
@@ -87,6 +92,7 @@ impl Preferences {
         Preferences {
             appearance: picked(appearance, &Appearance::ALL, Appearance::key),
             accent: picked(accent, &Accent::ALL, Accent::key),
+            card_size: picked(card_size, &CardSize::ALL, CardSize::key),
             motion: picked(motion, &MOTIONS, motion_key),
             marketplace: (marketplace.and_then(|key| Marketplace::from_key(&key)))
                 .unwrap_or_default(),
@@ -99,10 +105,11 @@ impl Preferences {
     }
 
     /// As settings, in the order of [`NAMES`].
-    fn values(&self) -> [&'static str; 9] {
+    fn values(&self) -> [&'static str; 10] {
         [
             self.appearance.key(),
             self.accent.key(),
+            self.card_size.key(),
             motion_key(self.motion),
             self.marketplace.as_str(),
             self.start.key(),
@@ -186,6 +193,45 @@ impl Appearance {
             Appearance::System => "system",
             Appearance::Light => "light",
             Appearance::Dark => "dark",
+        }
+    }
+}
+
+/// How big the cards in grids are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CardSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl CardSize {
+    pub const ALL: [CardSize; 3] = [CardSize::Small, CardSize::Medium, CardSize::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CardSize::Small => "Small",
+            CardSize::Medium => "Medium",
+            CardSize::Large => "Large",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            CardSize::Small => "small",
+            CardSize::Medium => "medium",
+            CardSize::Large => "large",
+        }
+    }
+
+    /// The narrowest a card gets: a grid has as many columns as fit, and they
+    /// fill its width.
+    pub fn min_width(self) -> f32 {
+        match self {
+            CardSize::Small => 150.,
+            CardSize::Medium => 180.,
+            CardSize::Large => 240.,
         }
     }
 }

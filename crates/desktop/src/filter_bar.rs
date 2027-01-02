@@ -26,6 +26,7 @@ use scrollrack_core::search::filters::{
 };
 use scrollrack_core::sets::CardSet;
 
+use crate::card_grid;
 use crate::catalog::Catalog;
 use crate::mana;
 use crate::preferences::{self, Preferences};
@@ -816,7 +817,7 @@ impl Render for FilterBar {
             .w_full()
             .flex_none()
             .flex_wrap()
-            .px_4()
+            .px(px(card_grid::PADDING))
             .py_2()
             .gap_2()
             .border_b_1()

@@ -109,10 +109,11 @@ A card opens in the middle of the window, over the dimmed page (`crates/desktop/
 
 ### Settings page
 
-Opened with the gear in the title bar or cmd-, (ctrl-, outside macOS; `crates/desktop/src/settings_view.rs`): theme, accent color, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. In an app that was installed, there's the same for [its own updates](#installing-and-updating). Everything takes effect at once.
+Opened with the gear in the title bar or cmd-, (ctrl-, outside macOS; `crates/desktop/src/settings_view.rs`): theme, accent color, card size, motion, marketplace, the tab the app opens on, news, the format of new decks, how much room the downloaded card images take, with a button to clear them, and how old the cards and the price history of the [card data](#card-catalog-read-only-local) are, each with a button to update it, and a switch for doing so automatically. In an app that was installed, there's the same for [its own updates](#installing-and-updating). Everything takes effect at once.
 
 - What's picked is a GPUI global, `Preferences` (`crates/desktop/src/preferences.rs`), which views read when they render and observe if they have to load something again. It's kept as [settings](#user-data-synced), so it's per device.
 - The **accent** is one of six colors, or none, laid over the theme's own colors. The selected tab, buttons, checkboxes and charts have it. Lines and outlines get a darker shade where the color is too close to the background to be seen (3:1).
+- The **card size** is the narrowest a card gets in a grid. Every grid of cards gets its columns from it (`card_grid::tiles`): search results, sets, collections, decks with their tokens, and the profile. Pages with the same room so have as many cards side by side; don't give one a size of its own. Stacks of cards in a deck have theirs.
 - The **marketplace** (`model::Marketplace`) is whose prices the app shows, sums, sorts and filters by: TCGplayer in USD or Cardmarket in EUR. Nothing is converted: a card without a price there has none. An open card links to the card on the marketplace. The CLI uses TCGplayer's.
 - Cardmarket's foil prices (`cards.eur_foil`) came with catalog schema 7. A catalog from before that has to be updated before the app opens it, which the start screen does.
 

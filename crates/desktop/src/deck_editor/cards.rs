@@ -356,7 +356,7 @@ impl DeckEditor {
     }
 
     fn render_grid(&self, page: &Rc<DeckPage>, cx: &mut Context<Self>) -> AnyElement {
-        let (columns, tile) = tiles(self.cards_width());
+        let (columns, tile) = tiles(self.cards_width(), cx);
         let mut lines = Vec::new();
         for section in self.sections(page, cx) {
             lines.push(Line::Board(section.board, section.copies));
@@ -701,10 +701,7 @@ impl DeckEditor {
                     .map(|s| self.with_menu(s, card, cx)),
             )
             .child(
-                h_flex()
-                    .h(px(TILE_FOOTER))
-                    .gap(px(2.))
-                    .text_sm()
+                card_grid::footer(width)
                     .child(render_quantity(card, remove, add))
                     .child(div().flex_1())
                     .children(checks.render_problems(card, cx))
