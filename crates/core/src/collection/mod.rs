@@ -584,6 +584,7 @@ pub(crate) fn export_from(
                 quantity: r.get(3)?,
                 condition: Condition::from_key(&r.get::<_, String>(4)?),
                 lang: r.get(5)?,
+                ..ExportEntry::default()
             })
         })?
         .collect::<Result<_, _>>()?;

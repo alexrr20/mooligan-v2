@@ -43,6 +43,37 @@ fn moxfield() {
     assert_eq!(list.errors[0].text, "Aberrant Researcher // Perfected Form");
 }
 
+#[test]
+fn categories_or_boards() {
+    for (header, cell, board, categories) in [
+        (
+            "Categories",
+            "\"Card draw, Ramp\"",
+            Board::Main,
+            &["Card draw", "Ramp"][..],
+        ),
+        ("Category", "Ramp", Board::Main, &["Ramp"]),
+        ("Category", "Sideboard", Board::Sideboard, &[]),
+        (
+            "Category",
+            "\"Sideboard,Ramp\"",
+            Board::Sideboard,
+            &["Ramp"],
+        ),
+        ("Tags", "", Board::Main, &[]),
+        ("Board", "Ramp", Board::Main, &[]),
+    ] {
+        let card = one(&format!("Name,{header}\nOpt,{cell}\n"));
+        assert_eq!(card.board, board, "{header} {cell}");
+        assert_eq!(card.categories, categories, "{header} {cell}");
+    }
+    let both = one("Name,Board,Categories\nOpt,Maybeboard,Draw\n");
+    assert_eq!(
+        (both.board, both.categories),
+        (Board::Maybe, vec!["Draw".into()])
+    );
+}
+
 const MANABOX: &str = "Binder Name,Binder Type,Name,Set code,Set name,Collector number,Foil,\
 Rarity,Quantity,ManaBox ID,Scryfall ID,Purchase price,Misprint,Altered,Condition,Language,\
 Purchase price currency";

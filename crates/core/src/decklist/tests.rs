@@ -302,6 +302,52 @@ fn printings_and_markers() {
     );
 }
 
+/// The board and categories of each card of a list.
+fn categorized(text: &str) -> Vec<(Board, Vec<String>)> {
+    let list = parse(text);
+    assert_eq!(list.errors, [], "{text}");
+    (list.entries.into_iter())
+        .map(|e| (e.board, e.categories))
+        .collect()
+}
+
+#[test]
+fn categories_come_after_the_card() {
+    for (line, board, categories) in [
+        ("1x Sol Ring (c21) 263 [Ramp]", Main, &["Ramp"][..]),
+        (
+            "1x Sol Ring [Ramp{top},Card  draw]",
+            Main,
+            &["Ramp", "Card draw"],
+        ),
+        ("1x Duress [Sideboard,Discard]", Sideboard, &["Discard"]),
+        ("1 Krenko [Commander{top}]", Commander, &[]),
+        ("1x Opt (xln) 65 *F* [Draw] ^Have,#37d67a^", Main, &["Draw"]),
+        (
+            "1 Opt (XLN) 65 *F* #Card draw #!Cheap",
+            Main,
+            &["Cheap", "Card draw"],
+        ),
+        ("1 Opt #Draw", Main, &["Draw"]),
+        // Not ones: a set, a comment, and a board that isn't the card's.
+        ("1 Opt [XLN]", Main, &[]),
+        ("1 Opt (XLN) 65 [XLN]", Main, &["XLN"]),
+        ("1 Opt # the good one", Main, &[]),
+        ("1 Opt [Draw,Maybeboard]", Main, &["Draw"]),
+    ] {
+        let list = parse(line);
+        assert_eq!(list.errors, [], "{line}");
+        let [entry] = &list.entries[..] else {
+            panic!("{line}: {list:?}");
+        };
+        assert!(!entry.name.contains(['[', '#']), "{line}: {}", entry.name);
+        assert_eq!(entry.board, board, "{line}");
+        assert_eq!(entry.categories, categories, "{line}");
+    }
+    // A heading says what's under it, which the cards say better.
+    assert_eq!(categorized("Creatures (1)\n1 Shock"), [(Main, vec![])]);
+}
+
 #[test]
 fn whitespace_crlf_and_bom() {
     let list = parse(
@@ -856,6 +902,59 @@ fn arena_export_format() {
     assert_eq!(out.text, "Deck\n4 Lightning Bolt (M10) 146\n");
     let out = export(&conn, Some("  "), &[], Style::Arena).unwrap();
     assert_eq!(out.text, "");
+}
+
+#[test]
+fn deck_sites_get_the_categories() {
+    let conn = catalog();
+    let mut cards = deck();
+    cards.truncate(2);
+    let ramp = |c: &str| vec!["Board wipes".to_string(), c.to_string()];
+    cards[0].categories = ramp("Ramp");
+    cards[0].finish = Some(Finish::Foil);
+    for (board, categories) in [
+        (Sideboard, ramp("Ramp")),
+        // That name would move it to the sideboard.
+        (Main, ramp("Sideboard")),
+        (Maybe, vec![]),
+    ] {
+        cards.push(ExportEntry {
+            board,
+            categories,
+            ..entry(board, "dom-card", "o-dom", 1)
+        });
+    }
+    let text = |style| export(&conn, Some("Deck"), &cards, style).unwrap().text;
+    for style in [Style::Archidekt, Style::Moxfield, Style::Csv] {
+        let text = text(style);
+        let list = parse(&text);
+        assert_eq!(list.errors, [], "{text}");
+        let mut got = categorized(&text);
+        let mut wanted: Vec<(Board, Vec<String>)> = (cards.iter())
+            .map(|c| (c.board, c.categories.clone()))
+            .collect();
+        wanted[3].1.pop();
+        got.iter_mut().for_each(|(_, names)| names.sort());
+        got.sort();
+        wanted.sort();
+        assert_eq!(got, wanted, "{text}");
+        let foil = |e: &&ParsedEntry| e.finish == Some(Finish::Foil);
+        assert_eq!(list.entries.iter().filter(foil).count(), 1, "{text}");
+    }
+    for style in [Style::Arena, Style::Mtgo] {
+        assert!(!text(style).contains("wipes"));
+    }
+    // Scryfall's set codes, not Arena's.
+    let archidekt = text(Style::Archidekt);
+    assert!(
+        archidekt.contains("(dom) 168 [Sideboard,Board wipes,Ramp]\n"),
+        "{archidekt}"
+    );
+    let moxfield = text(Style::Moxfield);
+    assert!(
+        moxfield.contains("(DOM) 168 #Board wipes #Ramp\n"),
+        "{moxfield}"
+    );
 }
 
 #[test]

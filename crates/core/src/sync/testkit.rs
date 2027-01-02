@@ -6,15 +6,15 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, params};
 use scrollrack_protocol::{
-    Changes, CollectionRow, DeckCardRow, DeckRow, ErrorBody, ErrorCode, GroupCardRow, GroupRow,
-    MAX_PAGE_ROWS, MAX_QUANTITY, SyncRequest, SyncResponse,
+    Changes, CollectionRow, DeckCardRow, DeckCategoriesRow, DeckRow, ErrorBody, ErrorCode,
+    GroupCardRow, GroupRow, MAX_PAGE_ROWS, MAX_QUANTITY, SyncRequest, SyncResponse,
 };
 
 use super::account::{self, CollectionChoice};
 use super::{ApiError, Transport, engine, sync};
 use crate::bracket::Bracket;
 use crate::collection::{self, ImportMode, Slot};
-use crate::decks::{self, DeckUpdate};
+use crate::decks::{self, DeckUpdate, categories};
 use crate::groups::{self, ImportFrom, Kind};
 use crate::model::{Board, Condition, Finish, text};
 use crate::{db, ids};
@@ -63,6 +63,7 @@ struct State {
     batches: HashSet<String>,
     decks: BTreeMap<String, (i64, DeckRow)>,
     deck_cards: BTreeMap<[String; 4], (i64, DeckCardRow)>,
+    deck_categories: BTreeMap<[String; 2], (i64, DeckCategoriesRow)>,
     collection: BTreeMap<[String; 4], (i64, CollectionRow)>,
     groups: BTreeMap<String, (i64, GroupRow)>,
     group_cards: BTreeMap<[String; 5], (i64, GroupCardRow)>,
@@ -194,6 +195,22 @@ impl State {
                 ),
             );
         }
+        for c in &changes.deck_categories {
+            let key = [&c.deck_id, &c.oracle_id].map(Clone::clone);
+            if self.decks.get(&c.deck_id).is_none_or(|(_, d)| d.deleted)
+                || (c.categories.is_empty() && !self.deck_categories.contains_key(&key))
+            {
+                continue;
+            }
+            let version = self.bump();
+            let row = DeckCategoriesRow {
+                deck_id: c.deck_id.clone(),
+                oracle_id: c.oracle_id.clone(),
+                categories: c.categories.clone(),
+                updated_at: now,
+            };
+            self.deck_categories.insert(key, (version, row));
+        }
         for c in &changes.collection {
             let key = [
                 c.card_id.clone(),
@@ -306,6 +323,7 @@ impl Transport for MemoryServer {
         }
         let mut versions: Vec<i64> = (state.decks.values().map(|r| r.0))
             .chain(state.deck_cards.values().map(|r| r.0))
+            .chain(state.deck_categories.values().map(|r| r.0))
             .chain(state.collection.values().map(|r| r.0))
             .chain(state.groups.values().map(|r| r.0))
             .chain(state.group_cards.values().map(|r| r.0))
@@ -330,6 +348,7 @@ impl Transport for MemoryServer {
             epoch: state.epoch(),
             decks: rows(&state.decks, &page),
             deck_cards: rows(&state.deck_cards, &page),
+            deck_categories: rows(&state.deck_categories, &page),
             collection: rows(&state.collection, &page),
             groups: rows(&state.groups, &page),
             group_cards: rows(&state.group_cards, &page),
@@ -428,8 +447,8 @@ pub fn collection_of(conn: &Connection) -> Collection {
     .unwrap()
 }
 
-/// Everything the user can see of their decks: fields, and cards with
-/// quantities.
+/// Everything the user can see of their decks: fields, cards with quantities,
+/// and their categories.
 pub fn decks_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut add = |sql: &str| {
@@ -453,6 +472,7 @@ pub fn decks_of(conn: &Connection) -> BTreeMap<String, Vec<String>> {
         "SELECT deck_id, board || '|' || card_id || '|' || finish || '|' || quantity FROM deck_cards
          WHERE deleted_at IS NULL ORDER BY board, card_id, finish",
     );
+    add("SELECT deck_id, oracle_id || '|' || categories FROM deck_categories ORDER BY oracle_id");
     out
 }
 
@@ -528,6 +548,19 @@ fn edit_groups(conn: &Connection, rng: &mut Rng) {
     }
 }
 
+/// One random edit to the categories of a deck's cards.
+fn edit_categories(conn: &Connection, rng: &mut Rng, deck: &str) {
+    const NAMES: [&str; 5] = ["Ramp", "ramp", "Card draw", "Removal", "Élan"];
+    let card = oracle_id(rng.below(CARDS));
+    let name = rng.pick(&NAMES).to_string();
+    match rng.below(6) {
+        0..=2 => drop(categories::add(conn, deck, &card, &[name]).unwrap()),
+        3 => drop(categories::remove(conn, deck, &card, &[name]).unwrap()),
+        4 => categories::rename(conn, deck, &name, rng.pick(&NAMES)).unwrap(),
+        _ => categories::delete(conn, deck, &name).unwrap(),
+    }
+}
+
 /// One random edit through the functions the apps use. With `additive`, the
 /// collection never loses copies another device may have removed too, so the
 /// exact total is known.
@@ -550,11 +583,11 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
         finish: Some(slot.finish),
         ..decks::Slot::new(*rng.pick(&[Board::Main, Board::Sideboard]), card.clone())
     };
-    match (rng.below(if additive { 11 } else { 15 }), deck) {
+    match (rng.below(if additive { 13 } else { 17 }), deck) {
         (0..=2, _) => {
             collection::add(conn, &slot, 1 + rng.below(3) as i32).unwrap();
         }
-        (3, _) | (4..=10, None) => {
+        (3, _) | (4..=12, None) => {
             decks::create_deck(conn, &format!("Deck {}", rng.below(100)), None).unwrap();
         }
         (4, Some(d)) => {
@@ -595,10 +628,11 @@ fn edit(conn: &Connection, rng: &mut Rng, additive: bool, net: &Mutex<Collection
                 decks::delete_deck(conn, &d).unwrap();
             }
         }
-        (11 | 12, _) => {
+        (11 | 12, Some(d)) => edit_categories(conn, rng, &d),
+        (13 | 14, _) => {
             collection::set_quantity(conn, &slot, rng.below(4) as u32).unwrap();
         }
-        (13, _) => {
+        (15, _) => {
             let entries = collection::entries_for_card(conn, &oracle_id(rng.below(CARDS))).unwrap();
             if let Some(e) = entries.first() {
                 collection::update_entry(conn, &e.id, &slot).unwrap();

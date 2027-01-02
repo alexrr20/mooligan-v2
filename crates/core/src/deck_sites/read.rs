@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::Deserialize;
 
 use super::{Listing, SiteDeck};
+use crate::category;
 use crate::decklist::header_board;
 use crate::model::{Board, color};
 
@@ -17,6 +18,8 @@ struct Line<'a> {
     number: &'a str,
     /// `*F*` or `*E*`.
     finish: &'static str,
+    /// What it's in the deck for, in its owner's words.
+    categories: Vec<String>,
 }
 
 fn deck(name: Option<String>, format: Option<&'static str>, lines: &[Line]) -> SiteDeck {
@@ -30,6 +33,9 @@ fn deck(name: Option<String>, format: Option<&'static str>, lines: &[Line]) -> S
         let words: Vec<&str> = text.split_whitespace().chain([line.finish]).collect();
         let board = boards.entry(line.board).or_default();
         board.push_str(words.join(" ").trim_end());
+        if !line.categories.is_empty() {
+            board.push_str(&format!(" [{}]", line.categories.join(",")));
+        }
         board.push('\n');
     }
     let sections: Vec<String> = (Board::ALL.into_iter())
@@ -127,6 +133,10 @@ pub(super) fn archidekt(json: &str) -> serde_json::Result<SiteDeck> {
                     Some("Etched") => "*E*",
                     _ => "",
                 },
+                categories: (c.categories.iter().flatten())
+                    .filter(|c| header_board(c).is_none())
+                    .filter_map(|c| category::name(c))
+                    .collect(),
             }
         })
         .collect();
@@ -270,6 +280,7 @@ pub(super) fn scryfall(json: &str) -> serde_json::Result<SiteDeck> {
                     Some("etched") => "*E*",
                     _ => "",
                 },
+                categories: Vec::new(),
             })
         })
         .collect();

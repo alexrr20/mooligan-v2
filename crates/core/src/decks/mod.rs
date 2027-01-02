@@ -10,6 +10,7 @@
 //! connection is already inside one.
 
 pub mod arrange;
+pub mod categories;
 pub mod price;
 pub mod primer;
 pub mod shopping;
@@ -24,6 +25,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::art::{self, Art};
 use crate::bracket::Bracket;
 use crate::cards::{SUMMARY_COLUMNS, SUMMARY_LEN, summary_row};
+#[cfg(doc)]
+use crate::category;
 use crate::decklist::{
     self, ExportEntry, Exported, ImportReport, ParsedList, Resolved, ResolvedEntry, Style,
 };
@@ -32,7 +35,7 @@ use crate::legality;
 use crate::model::{Board, CardSummary, Finish, Marketplace, format, text};
 use crate::search;
 pub use crate::sync::protocol::MAX_BANNER_POSITION;
-use crate::sync::protocol::PublicDeck;
+use crate::sync::protocol::{MAX_CARD_CATEGORIES, PublicDeck};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -59,6 +62,11 @@ pub enum Error {
     /// which would just remove them all.
     #[error("none of the list's cards were found, so nothing was replaced")]
     NothingListed,
+    /// Nothing is left of it that a name can have ([`category::name`]).
+    #[error("a category needs a name")]
+    BlankCategory,
+    #[error("a card can't have more than {MAX_CARD_CATEGORIES} categories")]
+    TooManyCategories,
     #[error(transparent)]
     Legality(#[from] legality::Error),
 }
@@ -145,6 +153,9 @@ pub struct DeckCard {
     pub cmc: f64,
     pub colors: u8,
     pub color_identity: u8,
+    /// What it's in the deck for, in order: see [`categories`]. The same for
+    /// every slot of the card.
+    pub categories: Vec<String>,
 }
 
 impl DeckCard {
@@ -263,6 +274,7 @@ pub fn delete_deck(conn: &Connection, id: &str) -> Result<(), Error> {
          WHERE deck_id = ?1 AND deleted_at IS NULL",
         params![id, now],
     )?;
+    tx.execute("DELETE FROM deck_categories WHERE deck_id = ?1", [id])?;
     tx.execute(
         "UPDATE decks SET deleted_at = ?2, updated_at = max(?2, updated_at + 1) WHERE id = ?1",
         params![id, now],
@@ -271,7 +283,7 @@ pub fn delete_deck(conn: &Connection, id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Copy a deck and its cards under a new name. The copy is private.
+/// Copy a deck, its cards and their categories under a new name. The copy is private.
 pub fn duplicate_deck(conn: &Connection, id: &str, name: &str) -> Result<Deck, Error> {
     let tx = conn.unchecked_transaction()?;
     let source = live_deck(&tx, id)?;
@@ -293,6 +305,11 @@ pub fn duplicate_deck(conn: &Connection, id: &str, name: &str) -> Result<Deck, E
     for (key, oracle_id, quantity) in slots {
         insert_slot(&tx, &deck.id, &key, &oracle_id, quantity, deck.created_at)?;
     }
+    tx.execute(
+        "INSERT INTO deck_categories (deck_id, oracle_id, categories)
+         SELECT ?2, oracle_id, categories FROM deck_categories WHERE deck_id = ?1",
+        [id, &deck.id],
+    )?;
     tx.commit()?;
     Ok(deck)
 }
@@ -542,7 +559,8 @@ pub fn use_cheapest_printings(
 ///
 /// Lines naming the same printing on the same board are merged into one
 /// slot, unless they mark another finish. A printing not made in the finish a
-/// line asks for (nonfoil, if it doesn't) is added in its usual one.
+/// line asks for (nonfoil, if it doesn't) is added in its usual one. Cards get
+/// the categories their lines have, all lines together.
 pub fn import_text(
     conn: &Connection,
     name: Option<&str>,
@@ -617,6 +635,9 @@ fn copy_public_in(tx: &Connection, shared: &PublicDeck) -> Result<Deck, Error> {
             insert_slot(tx, &deck.id, &key, &c.oracle_id, quantity, deck.created_at)?;
         }
     }
+    for c in &shared.categories {
+        categories::write(tx, &deck.id, &c.oracle_id, &c.categories)?;
+    }
     Ok(deck)
 }
 
@@ -648,6 +669,9 @@ fn import_in(
             deck.created_at,
         )?;
     }
+    for (oracle_id, names) in categories::listed(tx, &resolved.entries)? {
+        categories::write(tx, &deck.id, &oracle_id, &names)?;
+    }
     Ok((deck, import_report(list, resolved)))
 }
 
@@ -656,6 +680,9 @@ fn import_in(
 /// Slots the list keeps are updated in place (so unchanged slots aren't
 /// rewritten); the others are soft-deleted. A list without a card that's in
 /// the catalog is an error.
+///
+/// A list with categories replaces those of the cards on it. Most formats have
+/// none, so one without leaves them as they are.
 pub fn replace_from_text(
     conn: &Connection,
     deck_id: &str,
@@ -670,6 +697,7 @@ pub fn replace_from_text(
     promote_commanders(conn, deck.format.as_deref(), &mut resolved.entries)?;
     let slots = merge_slots(conn, &resolved.entries)?;
     let keep: HashSet<&Key> = slots.iter().map(|s| &s.key).collect();
+    let listed = categories::listed(conn, &resolved.entries)?;
 
     let tx = conn.unchecked_transaction()?;
     let live: Vec<(Key, String)> = tx
@@ -690,6 +718,12 @@ pub fn replace_from_text(
     for s in &slots {
         changed |= set_slot(&tx, deck_id, &s.key, s.quantity, Some(&s.oracle_id))?;
     }
+    if !listed.is_empty() {
+        for s in &slots {
+            let names = listed.get(&s.oracle_id).map_or(&[][..], Vec::as_slice);
+            changed |= categories::write(&tx, deck_id, &s.oracle_id, names)?;
+        }
+    }
     if changed {
         touch_deck(&tx, deck_id)?;
     }
@@ -700,7 +734,8 @@ pub fn replace_from_text(
 /// The deck as text, cards within a board sorted by name.
 ///
 /// `finishes` marks foil and etched cards in [`Style::Arena`]. Deck sites
-/// understand that, MTG Arena itself doesn't. [`Style::Csv`] always has them.
+/// understand that, MTG Arena itself doesn't. The styles made for other
+/// programs than the game always have them, and the cards' categories.
 pub fn export_text(
     conn: &Connection,
     deck_id: &str,
@@ -716,7 +751,8 @@ pub fn export_text(
             card_id: c.card_id.clone(),
             oracle_id: c.oracle_id.clone(),
             quantity: c.quantity,
-            finish: (finishes || style == Style::Csv).then_some(c.finish),
+            finish: (finishes || style.has_finishes()).then_some(c.finish),
+            categories: c.categories.clone(),
             ..ExportEntry::default()
         })
         .collect();
@@ -1145,7 +1181,8 @@ fn fallback_facts(conn: &Connection, oracle_id: &str) -> rusqlite::Result<Option
 }
 
 /// A deck's live slots with catalog data, in [`DeckList::cards`] order.
-/// One query for the deck, plus one per slot whose printing is missing.
+/// One query for the deck and one for its categories, plus one per slot whose
+/// printing is missing.
 fn deck_cards(conn: &Connection, deck_id: &str) -> rusqlite::Result<Vec<DeckCard>> {
     let sql = format!(
         "SELECT {}, dc.id, dc.board, dc.quantity, dc.card_id, dc.oracle_id,
@@ -1169,6 +1206,7 @@ fn deck_cards(conn: &Connection, deck_id: &str) -> rusqlite::Result<Vec<DeckCard
             r.get::<_, String>(n + 5)?,
         ))
     })?;
+    let categories = categories::by_card(conn, deck_id)?;
     let mut cards = Vec::new();
     for row in rows {
         let (facts, id, board, quantity, card_id, oracle_id, finish) = row?;
@@ -1183,6 +1221,7 @@ fn deck_cards(conn: &Connection, deck_id: &str) -> rusqlite::Result<Vec<DeckCard
             Some(f) => Some(f),
             None => fallback_facts(conn, &oracle_id)?,
         };
+        let categories = categories.get(&oracle_id).cloned().unwrap_or_default();
         cards.push(match facts {
             Some(f) => DeckCard {
                 id,
@@ -1196,6 +1235,7 @@ fn deck_cards(conn: &Connection, deck_id: &str) -> rusqlite::Result<Vec<DeckCard
                 cmc: f.cmc,
                 colors: f.colors,
                 color_identity: f.color_identity,
+                categories,
             },
             None => DeckCard {
                 id,
@@ -1209,6 +1249,7 @@ fn deck_cards(conn: &Connection, deck_id: &str) -> rusqlite::Result<Vec<DeckCard
                 cmc: 0.0,
                 colors: 0,
                 color_identity: 0,
+                categories,
             },
         });
     }

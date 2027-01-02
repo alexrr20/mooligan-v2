@@ -31,9 +31,23 @@
 //!
 //! Also accepted: `// Sideboard`-style comment headers (Moxfield),
 //! `Creatures (20)` category headings, `4 x` quantities and a missing
-//! quantity (1), TappedOut's `*CMDR*`, Archidekt's `[Category]` (a board
-//! when it names one) and `^Tag^` suffixes. A blank line right after a
-//! `Commander`/`Companion` block returns to the main deck.
+//! quantity (1), TappedOut's `*CMDR*`, and Archidekt's `^Label^` suffixes. A
+//! blank line right after a `Commander`/`Companion` block returns to the main
+//! deck.
+//!
+//! **Categories** ([`crate::category`]) come after the printing, the way the
+//! deck sites have them:
+//!
+//! ```text
+//! 1x Cultivate (m21) 177 [Ramp,Lands matter]
+//! 1x Duress (m21) 96 *F* [Sideboard,Discard]
+//! 1 Cultivate (M21) 177 #Ramp #!Lands matter
+//! ```
+//!
+//! Archidekt's are in brackets. The first may name a board instead, and each may
+//! have options in braces (`[Commander{top}]`). Moxfield's tags each follow a
+//! `#`, or `#!` for those the user has in every deck. With a space after it, `#`
+//! starts a comment.
 //!
 //! **CSV**: a table with a header, as collection apps export them. These also
 //! say the condition and language of the copies, and often the Scryfall id.
@@ -94,9 +108,22 @@ pub enum Style {
     /// Names only, main deck, blank line, sideboard; `A/B` for split cards.
     /// Commander and companion go in the sideboard, like MTGO does.
     Mtgo,
+    /// One line for each card, which also names its board, finish and
+    /// categories: `1x Duress (m21) 96 *F* [Sideboard,Discard]`.
+    Archidekt,
+    /// [`Style::Arena`] with finishes, categories as tags, and Scryfall's set
+    /// codes: `1 Duress (M21) 96 *F* #Discard`.
+    Moxfield,
     /// A table for spreadsheets and other collection apps, with everything
     /// that's known of the copies. The headers are ones ManaBox knows.
     Csv,
+}
+
+impl Style {
+    /// Whether it always says what finish the cards are in.
+    pub fn has_finishes(self) -> bool {
+        matches!(self, Style::Archidekt | Style::Moxfield | Style::Csv)
+    }
 }
 
 /// One card line of a parsed list.
@@ -121,6 +148,9 @@ pub struct ParsedEntry {
     pub condition: Option<Condition>,
     /// CSV only: a Scryfall language code.
     pub lang: Option<String>,
+    /// What it's in the deck for ([`crate::category`]), as written. Not those
+    /// that name a board.
+    pub categories: Vec<String>,
 }
 
 impl ParsedEntry {
@@ -252,13 +282,16 @@ pub struct ExportEntry {
     /// printing is exported instead.
     pub oracle_id: String,
     pub quantity: u32,
-    /// Written as `*F*` / `*E*` in [`Style::Arena`]; `None` or nonfoil
+    /// Written as `*F*` / `*E*` in every style but MTGO's; `None` or nonfoil
     /// writes nothing. [`Style::Csv`] always says it.
     pub finish: Option<Finish>,
     /// Only written in [`Style::Csv`].
     pub condition: Option<Condition>,
     /// A Scryfall language code. Only written in [`Style::Csv`].
     pub lang: Option<String>,
+    /// Only written in [`Style::Archidekt`], [`Style::Moxfield`] and
+    /// [`Style::Csv`].
+    pub categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -277,8 +310,9 @@ pub struct Exported {
 /// card as one line); entries with quantity 0 are skipped.
 /// [`Board::Maybe`] isn't written in MTGO style.
 ///
-/// In [`Style::Csv`] the columns for the condition, language and board are left
-/// out if no entry has one (or one other than the main deck).
+/// In [`Style::Csv`] the columns for the condition, language, board and
+/// categories are left out if no entry has one (or one other than the main
+/// deck).
 pub fn export(
     conn: &Connection,
     name: Option<&str>,
@@ -288,6 +322,8 @@ pub fn export(
     match style {
         Style::Arena => exporter::list(conn, name, entries, List::Arena),
         Style::Mtgo => exporter::list(conn, name, entries, List::Mtgo),
+        Style::Archidekt => exporter::list(conn, name, entries, List::Archidekt),
+        Style::Moxfield => exporter::list(conn, name, entries, List::Moxfield),
         Style::Csv => exporter::table(conn, entries),
     }
 }

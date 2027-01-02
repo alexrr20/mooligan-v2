@@ -10,7 +10,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::parser::{MAX_QUANTITY, header_board, is_set_code};
+use super::parser::{MAX_QUANTITY, categories, header_board, is_set_code};
 use super::{LineError, ParsedEntry, ParsedList};
 use crate::model::{Board, Condition, Finish, text};
 use crate::search;
@@ -32,6 +32,9 @@ enum Column {
     Language,
     ScryfallId,
     Board,
+    /// What the card is in the deck for, or its board: some apps have both in
+    /// one column.
+    Category,
     /// MTGO's: whether the card is in the sideboard.
     Sideboarded,
     Proxy,
@@ -56,7 +59,8 @@ impl Column {
             "condition" | "cardcondition" => Column::Condition,
             "language" | "lang" => Column::Language,
             "scryfallid" => Column::ScryfallId,
-            "board" | "section" | "category" | "categories" => Column::Board,
+            "board" | "section" => Column::Board,
+            "category" | "categories" | "tags" => Column::Category,
             "sideboarded" => Column::Sideboarded,
             "proxy" => Column::Proxy,
             "bindertype" => Column::BinderType,
@@ -197,7 +201,8 @@ fn entry(header: &Header, record: &Record) -> Result<Option<ParsedEntry>, String
         .filter(|code| is_set_code(code))
         .map(str::to_ascii_lowercase);
     let set_name = get(Column::SetName).or(either).map(str::to_string);
-    let board = match get(Column::Board).and_then(header_board) {
+    let listed = get(Column::Category);
+    let board = match (get(Column::Board).or(listed)).and_then(header_board) {
         Some(board) => board,
         None if get(Column::Sideboarded).is_some_and(yes) => Board::Sideboard,
         None => Board::Main,
@@ -214,6 +219,7 @@ fn entry(header: &Header, record: &Record) -> Result<Option<ParsedEntry>, String
         finish: (header.has(Column::Finish)).then(|| finish(get(Column::Finish))),
         condition: get(Column::Condition).and_then(|c| condition(c, header.cardmarket_grades)),
         lang: get(Column::Language).and_then(language).map(str::to_string),
+        categories: listed.map(categories).unwrap_or_default(),
     }))
 }
 

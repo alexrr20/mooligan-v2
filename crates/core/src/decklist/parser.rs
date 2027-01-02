@@ -5,6 +5,7 @@
 //! current board and switches it on headers; without any board header, the
 //! first blank line after cards switches to the sideboard (MTGO).
 
+use crate::category;
 use crate::model::{Board, Finish};
 
 use super::{LineError, ParsedEntry, ParsedList};
@@ -146,6 +147,15 @@ pub(crate) fn header_board(category: &str) -> Option<Board> {
     }
 }
 
+/// The categories in a list of them such as `Ramp{noDeck},Lands matter`. The
+/// names of boards aren't any: see [`header_board`] for those.
+pub(super) fn categories(list: &str) -> Vec<String> {
+    (list.split([',', ';', '#']))
+        .filter_map(|c| category::name(c.split('{').next()?))
+        .filter(|name| header_word(name).is_none())
+        .collect()
+}
+
 fn header_word(word: &str) -> Option<Header> {
     let w = word.trim().to_lowercase();
     let w: String = w.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -215,6 +225,7 @@ fn card_line(text: &str, board: Board) -> Result<Option<ParsedEntry>, String> {
     let mut card = CardText {
         board,
         finish: None,
+        categories: Vec::new(),
     };
     let rest = card.strip_markers(rest);
     let (name, set_code, collector_number) = split_printing(rest);
@@ -222,6 +233,10 @@ fn card_line(text: &str, board: Board) -> Result<Option<ParsedEntry>, String> {
     let name = card.strip_markers(name).trim();
     if name.is_empty() {
         return Err("missing card name".into());
+    }
+    if set_code.is_none() {
+        // `1 Lightning Bolt [M10]`, as some write the set.
+        card.categories.retain(|c| !could_be_set(c));
     }
     Ok(Some(ParsedEntry {
         line: 0,
@@ -231,6 +246,7 @@ fn card_line(text: &str, board: Board) -> Result<Option<ParsedEntry>, String> {
         set_code,
         collector_number,
         finish: card.finish,
+        categories: card.categories,
         ..ParsedEntry::default()
     }))
 }
@@ -284,12 +300,14 @@ fn quantity(text: &str) -> Result<(u32, &str), String> {
 struct CardText {
     board: Board,
     finish: Option<Finish>,
+    categories: Vec<String>,
 }
 
 impl CardText {
     /// Strip trailing markers, remembering what they mean: `*F*` / `*E*`
     /// finishes, TappedOut's `*CMDR*`, other `*…*` flags; Archidekt's
-    /// `[Category{…}]` (a board when it names one) and `^Tag,#color^`.
+    /// `[Category{…},…]` (the first may be a board) and `^Label,#color^`;
+    /// Moxfield's `#Tag`.
     fn strip_markers<'a>(&mut self, mut text: &'a str) -> &'a str {
         loop {
             text = text.trim_end();
@@ -313,8 +331,15 @@ impl CardText {
                 if let Some(b) = header_board(c) {
                     self.board = b;
                 }
+                self.categories.extend(categories(c));
             }
-            Marker::Tag => {}
+            // `#!` are those of all the user's decks. With a space it's a
+            // comment.
+            Marker::Tag(tag) if !tag.starts_with(char::is_whitespace) => {
+                let tag = tag.strip_prefix('!').unwrap_or(tag);
+                self.categories.extend(categories(tag));
+            }
+            Marker::Tag(_) | Marker::Label => {}
         }
     }
 }
@@ -324,8 +349,10 @@ enum Marker<'a> {
     Star(&'a str),
     /// `[Ramp]` → `Ramp`.
     Category(&'a str),
+    /// `#Ramp` → `Ramp`.
+    Tag(&'a str),
     /// `^Have,#37d67a^`.
-    Tag,
+    Label,
 }
 
 /// Split a trailing marker group off `text` (already trimmed at the end).
@@ -345,9 +372,11 @@ fn trailing_group(text: &str) -> Option<(&str, Marker<'_>)> {
     if let Some(inner) = text.strip_suffix('^')
         && let Some(open) = inner.rfind('^')
     {
-        return Some((&text[..open], Marker::Tag));
+        return Some((&text[..open], Marker::Label));
     }
-    None
+    // No card has one in its name.
+    let (rest, tag) = text.rsplit_once('#')?;
+    Some((rest, Marker::Tag(tag)))
 }
 
 /// Split `Name (SET) 123` / `Name (SET)` into its parts. The set code is
@@ -374,6 +403,15 @@ fn split_printing(text: &str) -> (&str, Option<String>, Option<String>) {
     }
     let number = (!number.is_empty()).then(|| number.to_string());
     (name, Some(code.to_ascii_lowercase()), number)
+}
+
+/// Whether someone may have meant a set by this category.
+fn could_be_set(category: &str) -> bool {
+    let digits = category.bytes().any(|b| b.is_ascii_digit());
+    (category.len() == 3 || (digits && category.len() <= 5))
+        && category
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// Set codes are short and alphanumeric, with at least one letter (`m10`,

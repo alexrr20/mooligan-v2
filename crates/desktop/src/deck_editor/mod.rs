@@ -1,13 +1,14 @@
 //! One deck: its cards in one of several views ([`cards`]), the tokens they
 //! need ([`tokens`]), its combos ([`combos`]) and its primer ([`primer`]), under a [`banner`] and beside
 //! its mana curve, legality issues, [`bracket`] and a search box to add cards
-//! ([`sidebar`]).
+//! ([`sidebar`]). The cards can have [`categories`].
 //! With an account, it can be made public, for others to like and comment on
 //! ([`social`], [`comments`]).
 
 mod banner;
 mod bracket;
 mod cards;
+mod categories;
 mod combos;
 mod comments;
 mod primer;
@@ -198,8 +199,9 @@ pub struct DeckEditor {
     renaming: Option<Entity<DeckNameEdit>>,
     /// The banner, while it's being moved.
     moving_banner: Option<Reposition>,
-    /// The card under the pointer, shown next to it.
-    hovered: Option<Slot>,
+    /// The card under the pointer, shown next to it, and which of the places
+    /// it's shown in: see [`cards`].
+    hovered: Option<(Slot, usize)>,
     /// Width available to the editor, set by the parent.
     width: Pixels,
     scroll: VirtualListScrollHandle,
@@ -429,9 +431,9 @@ impl DeckEditor {
         cx.notify();
     }
 
-    fn set_hovered(&mut self, slot: Option<Slot>, cx: &mut Context<Self>) {
-        if self.hovered != slot {
-            self.hovered = slot;
+    fn set_hovered(&mut self, place: Option<(Slot, usize)>, cx: &mut Context<Self>) {
+        if self.hovered != place {
+            self.hovered = place;
             cx.notify();
         }
     }
@@ -801,6 +803,8 @@ impl DeckEditor {
                         Style::Arena => "the Arena list",
                         Style::Mtgo => "the MTGO list",
                         Style::Csv => "the CSV",
+                        Style::Archidekt => "the list for Archidekt",
+                        Style::Moxfield => "the list for Moxfield",
                     };
                     ui::copy_to_clipboard(exported.text, what, window, cx);
                     dialogs::notify_missing(&exported.missing, window, cx);
@@ -895,6 +899,7 @@ impl DeckEditor {
         }
         let this = cx.entity().downgrade();
         let shiny = list.cards.iter().any(|c| c.finish != Finish::Nonfoil);
+        let categorized = !page.categories.deck.is_empty();
         let export = Button::new("deck-export")
             .ghost()
             .small()
@@ -914,6 +919,18 @@ impl DeckEditor {
                         menu.item(item("Copy with foils marked", Style::Arena, true))
                     })
                     .item(item("Copy as MTGO list", Style::Mtgo, false))
+                    .when(categorized, |menu| {
+                        menu.item(item(
+                            "Copy for Archidekt, with categories",
+                            Style::Archidekt,
+                            true,
+                        ))
+                        .item(item(
+                            "Copy for Moxfield, with tags",
+                            Style::Moxfield,
+                            true,
+                        ))
+                    })
                     .separator()
                     .item({
                         let this = this.clone();
@@ -1154,7 +1171,7 @@ impl DeckEditor {
             cx,
         );
         let actions = match shown {
-            Pane::Cards => self.render_view_menus(cx),
+            Pane::Cards => self.render_view_menus(page, cx),
             Pane::Tokens | Pane::Combos => Vec::new(),
             Pane::Primer if self.editable() => self.render_primer_actions(page, cx),
             Pane::Primer | Pane::Comments => Vec::new(),
@@ -1174,8 +1191,10 @@ impl DeckEditor {
     }
 
     /// How the cards are grouped, sorted and laid out.
-    fn render_view_menus(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_view_menus(&self, page: &DeckPage, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let view = self.view;
+        let grouped = self.group(page);
+        let by_category = self.has_categories(page);
         let this = cx.entity().downgrade();
         // Changes the view to `to`.
         let item = move |label: &'static str, to: View| {
@@ -1187,12 +1206,14 @@ impl DeckEditor {
         let group_item = item.clone();
         let group = ui::dropdown("deck-group")
             .ghost()
-            .label(format!("Group: {}", view.group.label()))
+            .label(format!("Group: {}", grouped.label()))
             .dropdown_menu(move |menu, _, _| {
-                GroupBy::ALL.into_iter().fold(menu, |menu, group| {
-                    let to = View { group, ..view };
-                    menu.item(group_item(group.label(), to).checked(group == view.group))
-                })
+                (GroupBy::ALL.into_iter())
+                    .filter(|group| *group != GroupBy::Category || by_category)
+                    .fold(menu, |menu, group| {
+                        let to = View { group, ..view };
+                        menu.item(group_item(group.label(), to).checked(group == grouped))
+                    })
             });
         let sort = ui::dropdown("deck-sort")
             .ghost()

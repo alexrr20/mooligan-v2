@@ -109,23 +109,23 @@ If macOS does object to updates on the second Mac, Macs get "New version availab
 
 ## F. Changing the protocol
 
-Today the server accepts exactly one version and deploys on every push to `main`. So merging any protocol change stops everyone's sync until they update, which can take days. Sync engines such as [Zero](https://zero.rocicorp.dev/docs/schema) avoid this: the server keeps serving older apps, additions reach the server before the app, and removals leave the app before the server. Only apps that really can't follow are told to update.
+The server deploys on every push to `main`. If it accepted only its own version, merging any protocol change would stop everyone's sync until they update, which can take days. Sync engines such as [Zero](https://zero.rocicorp.dev/docs/schema) avoid this: the server keeps serving older apps, additions reach the server before the app, and removals leave the app before the server. Only apps that really can't follow are told to update.
 
-That fits us. Of the six changes so far, five only added something (groups, banners, their position, public decks, brackets). Only finish, which became part of what identifies a deck slot, would have broken older apps.
+That fits us, and is what the server does since version 8. Of the seven changes so far, six only added something (groups, banners, their position, public decks, brackets, categories). Only finish, which became part of what identifies a deck slot, would have broken older apps.
 
 **Before the first release,** because it can't be changed in apps that are already out:
 
 - [x] A test that an app ignores fields and lists it doesn't know in a `SyncResponse`. It does, and now has to.
 
-**With the first protocol change after it:**
+**With the first protocol change after it** (8, categories):
 
-- [ ] **Accept a range.** Add `MIN_PROTOCOL_VERSION` to `crates/protocol`, and have `check_version` in `crates/server/src/http.rs` accept from there up to `PROTOCOL_VERSION`. Newer apps than the server are still refused: an older server would drop what it doesn't know. Extend the version tests in `crates/server/tests/accounts.rs`.
-- [ ] **Download everything once after the upgrade.** An older app skips a field it doesn't know but moves its cursor past the row, so the value would never arrive. The user database migration that adds the column also runs `UPDATE sync_state SET cursor = 0`. If friends' collections changed too, it makes the app read those again.
+- [x] **Accept a range.** Add `MIN_PROTOCOL_VERSION` to `crates/protocol`, and have `check_version` in `crates/server/src/http.rs` accept from there up to `PROTOCOL_VERSION`. Newer apps than the server are still refused: an older server would drop what it doesn't know. Extend the version tests in `crates/server/tests/accounts.rs`.
+- [x] **Download everything once after the upgrade.** An older app skips a field it doesn't know but moves its cursor past the row, so the value would never arrive. The user database migration that adds the column also runs `UPDATE sync_state SET cursor = 0`. If friends' collections changed too, it makes the app read those again.
   - Leave the outbox and the epoch alone. A batch whose answer was lost is then sent again under the same id and counted once.
   - **Don't use `engine::reconcile` for this.** It drops that batch, which is only right after the server refused it. In a trial, 3 copies of a card became 5 that way. Setting the cursor to 0 kept 3, brought the missing field and kept an offline edit.
-- [ ] Keep both cases as tests: a skipped field arrives after the upgrade, and a lost answer is counted once.
-- [ ] Log the protocol version with each request, to see when nobody uses an old one any more. It says nothing about who it is.
-- [ ] Update the comment on `PROTOCOL_VERSION` and "Deploys" in `DEPLOYING.md`.
+- [x] Keep both cases as tests: a skipped field arrives after the upgrade, and a lost answer is counted once.
+- [x] Log the protocol version with each request, to see when nobody uses an old one any more. It says nothing about who it is.
+- [x] Update the comment on `PROTOCOL_VERSION` and "Deploys" in `DEPLOYING.md`.
 
 | Change | Example | What to do |
 |---|---|---|

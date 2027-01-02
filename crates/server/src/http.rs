@@ -19,10 +19,10 @@ use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Limited};
 use scrollrack_protocol::{
     Account, CodeRequest, Comment, CommentsPage, DeckStats, Device, ErrorCode, Export,
-    FriendCollectionPage, FriendCollectionRequest, FriendRequestSent, MAX_BODY_BYTES, NewComment,
-    NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate, PublicDeck, PublicDecksPage,
-    PublicDecksRequest, Social, SyncRequest, SyncResponse, VERSION_HEADER, VerifyRequest,
-    VerifyResponse,
+    FriendCollectionPage, FriendCollectionRequest, FriendRequestSent, MAX_BODY_BYTES,
+    MIN_PROTOCOL_VERSION, NewComment, NewFriendRequest, PROTOCOL_VERSION, Profile, ProfileUpdate,
+    PublicDeck, PublicDecksPage, PublicDecksRequest, Social, SyncRequest, SyncResponse,
+    VERSION_HEADER, VerifyRequest, VerifyResponse,
 };
 use serde::de::DeserializeOwned;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -404,32 +404,42 @@ async fn refuse_large<const MAX: usize>(request: Request, next: Next) -> Respons
     next.run(request).await
 }
 
+/// The [`VERSION_HEADER`], if it's a number.
+fn protocol_version(request: &Request) -> Option<u32> {
+    let version = request.headers().get(VERSION_HEADER)?;
+    version.to_str().ok()?.parse().ok()
+}
+
+/// Lets in the versions this server can serve. Not newer ones: it would drop
+/// what it doesn't know of them, as if it were saved.
 async fn check_version(request: Request, next: Next) -> Response {
-    let version = (request.headers().get(VERSION_HEADER))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u32>().ok());
-    if version == Some(PROTOCOL_VERSION) {
+    let spoken = MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION;
+    if protocol_version(&request).is_some_and(|v| spoken.contains(&v)) {
         next.run(request).await
     } else {
         skip_body(request).await;
-        let message = format!("this server speaks protocol version {PROTOCOL_VERSION}");
+        let message = format!(
+            "this server speaks protocol versions {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}"
+        );
         ApiError::new(ErrorCode::UpdateRequired, message).into_response()
     }
 }
 
 /// One line per request, with the route rather than the path: nothing in it
-/// points to a person.
+/// points to a person. The protocol version tells when nobody uses an old one
+/// any more.
 async fn log(request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let route = request.extensions().get::<MatchedPath>().cloned();
     let route = route.as_ref().map_or("(none)", MatchedPath::as_str);
+    let version = protocol_version(&request).map_or("-".to_string(), |v| v.to_string());
     let started = Instant::now();
     let response = next.run(request).await;
     let (status, ms) = (response.status().as_u16(), started.elapsed().as_millis());
     if route == "/health" {
         tracing::debug!("{method} {route} {status} {ms} ms");
     } else {
-        tracing::info!("{method} {route} {status} {ms} ms");
+        tracing::info!("{method} {route} {status} {ms} ms, protocol {version}");
     }
     response
 }

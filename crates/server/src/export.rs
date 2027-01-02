@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::auth::{self, Session};
 use crate::error::ApiResult;
-use crate::sync::{Deck, DeckCard, GroupCard, deck_card_row, deck_row, group_card_row};
+use crate::sync::{
+    Deck, DeckCard, DeckCategories, GroupCard, deck_card_row, deck_categories_row, deck_row,
+    group_card_row,
+};
 use crate::{App, friends};
 
 pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
@@ -36,6 +39,14 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
          FROM deck_cards c JOIN decks d ON d.user_id = c.user_id AND d.id = c.deck_id
          WHERE c.user_id = $1 AND c.quantity > 0 AND NOT d.deleted
          ORDER BY c.deck_id, c.board, c.card_id, c.finish",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Those of deleted decks are gone.
+    let deck_categories: Vec<DeckCategories> = sqlx::query_as(
+        "SELECT deck_id, oracle_id, categories, updated_at FROM deck_categories
+         WHERE user_id = $1 AND categories <> '{}' ORDER BY deck_id, oracle_id",
     )
     .bind(user_id)
     .fetch_all(&mut *tx)
@@ -89,6 +100,9 @@ pub async fn export(app: &App, session: &Session) -> ApiResult<Export> {
         devices: auth::devices(app, session).await?,
         decks: decks.into_iter().map(deck_row).collect(),
         deck_cards: deck_cards.into_iter().map(deck_card_row).collect(),
+        deck_categories: (deck_categories.into_iter())
+            .map(deck_categories_row)
+            .collect(),
         collection: collection
             .into_iter()
             .map(|r| CollectionRow {

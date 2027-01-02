@@ -72,11 +72,11 @@ Apps have the server's address built in, so set up your own domain before giving
 Rate limits count requests per address too. Behind Railway's proxy, the connection comes from the proxy, so the server reads the client's address from a header. Railway documents `X-Real-IP` for this, but not whether it replaces one the client sent, so check it once, before inviting anyone:
 
 1. Set `LOG_FORWARDING_HEADERS=1` in the service's variables, and deploy.
-2. From your computer, send a request with a made-up address in it. It's refused before anything is counted or sent. The protocol number must be the current `PROTOCOL_VERSION` (in `crates/protocol/src/lib.rs`), or no line is logged:
+2. From your computer, send a request with a made-up address in it. It's refused before anything is counted or sent. The protocol number must be one the server accepts, such as the current `PROTOCOL_VERSION` (in `crates/protocol/src/lib.rs`), or no line is logged:
 
    ```
    curl -X POST https://api.yourdomain/v1/auth/code \
-     -H 'x-scrollrack-protocol: 7' -H 'content-type: application/json' \
+     -H 'x-scrollrack-protocol: 8' -H 'content-type: application/json' \
      -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7' -d '{"email":"x"}'
    ```
 
@@ -122,7 +122,9 @@ Every push to the connected branch that changes the server's files (the watch pa
 
 Old and new versions run side by side for a moment, on the same database. So a migration must work with the version before it: add tables and columns, and only remove what the running version no longer uses, in a later release.
 
-A change to the protocol that old apps can't follow means raising `PROTOCOL_VERSION`. Old apps then say that they're too old to sync, get the update if there is one, and keep their data. Publish that at once: see "Changing the protocol" in [UPDATES_PLAN.md](UPDATES_PLAN.md).
+Every change to the protocol raises `PROTOCOL_VERSION`, and the server has to be deployed before the app that needs it is published: it refuses apps newer than itself. Apps from `MIN_PROTOCOL_VERSION` on keep syncing, and each request's line in the log ends with its version, which tells when the old ones are gone.
+
+A change that old apps can't follow means raising `MIN_PROTOCOL_VERSION` too. Old apps then say that they're too old to sync, get the update if there is one, and keep their data. Publish that at once: see "Changing the protocol" in [UPDATES_PLAN.md](UPDATES_PLAN.md).
 
 ### Limits
 
@@ -130,7 +132,7 @@ Registration is open, so `EMAIL_DAILY_LIMIT` (90; 500 if unset) caps the emails 
 
 Resend's day starts at midnight UTC and the server's with the first email, so a burst can still reach Resend's limit first. Sign-ins then say the email couldn't be sent, and the log says `daily_quota_exceeded`.
 
-Each account can hold 2,000 decks and 200,000 collection entries and deck slots, 400,000 counting emptied ones, plus 1,000 groups with as many cards (`MAX_DECKS` and the others in `crates/protocol`). A device that goes past this keeps its data and says the account is full; removals still sync.
+Each account can hold 2,000 decks and 200,000 collection entries and deck slots, 400,000 counting emptied ones, categories for 200,000 cards in decks, plus 1,000 groups with as many cards (`MAX_DECKS` and the others in `crates/protocol`). A device that goes past this keeps its data and says the account is full; removals still sync.
 
 ### Backups
 

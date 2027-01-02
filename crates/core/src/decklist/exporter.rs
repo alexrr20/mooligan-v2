@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension as _};
 
+use super::parser::header_board;
 use super::resolver::front_face;
 use super::{ExportEntry, Exported, arena_set_code, csv};
 use crate::model::{Board, Condition, Finish};
@@ -13,6 +14,8 @@ use crate::model::{Board, Condition, Finish};
 pub(super) enum List {
     Arena,
     Mtgo,
+    Archidekt,
+    Moxfield,
 }
 
 /// The catalog data a line needs.
@@ -28,6 +31,8 @@ struct Printing {
 /// One section of the output: a header (Arena) and its lines.
 struct Section {
     header: &'static str,
+    /// Between the quantity and the rest of a line.
+    times: &'static str,
     /// Line text without the quantity, and the quantity. Lines that come
     /// out identical are merged (MTGO lists two printings as one name).
     lines: Vec<(String, u32)>,
@@ -38,6 +43,7 @@ impl Section {
     fn new(header: &'static str) -> Self {
         Self {
             header,
+            times: " ",
             lines: Vec::new(),
             index: HashMap::new(),
         }
@@ -55,7 +61,7 @@ impl Section {
 
     fn write(&self, out: &mut String) {
         for (text, quantity) in &self.lines {
-            out.push_str(&format!("{quantity} {text}\n"));
+            out.push_str(&format!("{quantity}{}{text}\n", self.times));
         }
     }
 }
@@ -67,7 +73,7 @@ pub(super) fn list(
     style: List,
 ) -> rusqlite::Result<Exported> {
     let mut sections = match style {
-        List::Arena => vec![
+        List::Arena | List::Moxfield => vec![
             Section::new("Commander"),
             Section::new("Companion"),
             Section::new("Deck"),
@@ -81,6 +87,10 @@ pub(super) fn list(
             Section::new(""),
             Section::new(""),
         ],
+        List::Archidekt => vec![Section {
+            times: "x ",
+            ..Section::new("")
+        }],
     };
     let mut missing = Missing::default();
     for e in entries {
@@ -91,13 +101,13 @@ pub(super) fn list(
             continue;
         }
         if let Some(p) = missing.unless(e, printing(conn, e)?) {
-            sections[section].add(line_text(&p, e.finish, style), e.quantity);
+            sections[section].add(line_text(&p, e, style), e.quantity);
         }
     }
 
     let mut text = String::new();
     match style {
-        List::Arena => {
+        List::Arena | List::Moxfield => {
             if let Some(name) = name.map(one_line).filter(|n| !n.is_empty()) {
                 text.push_str(&format!("About\nName {name}\n"));
             }
@@ -110,6 +120,7 @@ pub(super) fn list(
                 s.write(&mut text);
             }
         }
+        List::Archidekt => sections.iter().for_each(|s| s.write(&mut text)),
         List::Mtgo => {
             // Main deck, blank line, sideboard.
             let (main, side) = sections.split_at(1);
@@ -146,6 +157,9 @@ pub(super) fn table(conn: &Connection, entries: &[ExportEntry]) -> rusqlite::Res
     }
     if entries.iter().any(|e| e.board != Board::Main) {
         columns.push(("Board", |e, _| e.board.display_name().into()));
+    }
+    if entries.iter().any(|e| !e.categories.is_empty()) {
+        columns.push(("Categories", |e, _| e.categories.join(", ")));
     }
     columns.push(("Scryfall ID", |_, p| p.id.clone()));
 
@@ -209,10 +223,12 @@ impl Missing {
 /// Where `board` goes in `style`'s sections, `None` to leave it out.
 /// MTGO has only a main deck and a sideboard: the commander and companion
 /// go first in the sideboard (as MTGO's own export does), the maybeboard
-/// nowhere. Arena's sections are in [`Board::ALL`] order.
+/// nowhere. Arena's sections are in [`Board::ALL`] order. Archidekt has one list,
+/// whose lines name their board.
 fn section_index(style: List, board: Board) -> Option<usize> {
     match style {
-        List::Arena => Some(match board {
+        List::Archidekt => Some(0),
+        List::Arena | List::Moxfield => Some(match board {
             Board::Commander => 0,
             Board::Companion => 1,
             Board::Main => 2,
@@ -259,23 +275,48 @@ fn printing_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Printi
 }
 
 /// A line after its quantity.
-fn line_text(p: &Printing, finish: Option<Finish>, style: List) -> String {
-    match style {
-        List::Arena => {
-            let finish = match finish {
-                Some(Finish::Foil) => " *F*",
-                Some(Finish::Etched) => " *E*",
-                Some(Finish::Nonfoil) | None => "",
-            };
-            format!(
-                "{} ({}) {}{finish}",
-                arena_name(&p.layout, &p.name),
-                arena_set_code(&p.set_code).to_uppercase(),
-                p.collector_number
-            )
-        }
-        List::Mtgo => mtgo_name(p),
+fn line_text(p: &Printing, e: &ExportEntry, style: List) -> String {
+    if let List::Mtgo = style {
+        return mtgo_name(p);
     }
+    let name = arena_name(&p.layout, &p.name);
+    let (set, number) = (&p.set_code, &p.collector_number);
+    let mut line = match style {
+        List::Arena => format!("{name} ({}) {number}", arena_set_code(set).to_uppercase()),
+        List::Moxfield => format!("{name} ({}) {number}", set.to_uppercase()),
+        List::Archidekt | List::Mtgo => format!("{name} ({set}) {number}"),
+    };
+    line.push_str(match e.finish {
+        Some(Finish::Foil) => " *F*",
+        Some(Finish::Etched) => " *E*",
+        Some(Finish::Nonfoil) | None => "",
+    });
+    // Named like a board, it would put the card on that.
+    let categories = || (e.categories.iter()).filter(|c| header_board(c).is_none());
+    match style {
+        List::Archidekt => {
+            let board = match e.board {
+                Board::Main => None,
+                Board::Commander => Some("Commander{top}"),
+                Board::Companion => Some("Companion"),
+                Board::Sideboard => Some("Sideboard"),
+                Board::Maybe => Some("Maybeboard{noDeck}{noPrice}"),
+            };
+            let all: Vec<&str> = (board.into_iter())
+                .chain(categories().map(String::as_str))
+                .collect();
+            if !all.is_empty() {
+                line.push_str(&format!(" [{}]", all.join(",")));
+            }
+        }
+        List::Moxfield => {
+            for category in categories() {
+                line.push_str(&format!(" #{category}"));
+            }
+        }
+        List::Arena | List::Mtgo => {}
+    }
+    line
 }
 
 /// Cards whose halves are both on the card's face, so both are its name.

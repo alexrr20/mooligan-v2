@@ -11,7 +11,7 @@ use super::testkit::*;
 use super::*;
 use crate::bracket::Bracket;
 use crate::collection::{self, Slot};
-use crate::decks::{self, DeckUpdate};
+use crate::decks::{self, DeckUpdate, categories};
 use crate::groups::{self, Kind};
 use crate::model::{Board, Condition, Finish};
 
@@ -286,6 +286,143 @@ fn the_bracket_picked_for_a_deck_syncs_like_its_name() {
     sync(&b, &server).unwrap();
     sync(&a, &server).unwrap();
     assert_eq!(picked(&a), None);
+}
+
+/// The categories of the card of `card_id(0)`, which the deck has to have.
+fn categories_in(conn: &Connection, deck: &str) -> String {
+    let list = decks::deck(conn, deck).unwrap().unwrap();
+    let card = list.cards.iter().find(|c| c.card_id == card_id(0));
+    card.unwrap().categories.join(", ")
+}
+
+/// A deck with `card_id(0)` and its Oracle id, on `conn`.
+fn deck_of_one(conn: &Connection) -> (String, String) {
+    let deck = decks::create_deck(conn, "Burn", None).unwrap().id;
+    decks::add_card(conn, &deck, &decks::Slot::new(Board::Main, card_id(0)), 1).unwrap();
+    let card = decks::deck(conn, &deck).unwrap().unwrap().cards.remove(0);
+    (deck, card.oracle_id)
+}
+
+#[test]
+fn the_last_edit_of_a_cards_categories_wins() {
+    let server = MemoryServer::default();
+    let (a, b) = (signed_in(), signed_in());
+    let (deck, card) = deck_of_one(&a);
+    let set = |conn: &Connection, names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        categories::set(conn, &deck, &card, &names).unwrap();
+    };
+    // With a new deck, and to another device.
+    set(&a, &["Ramp", "Draw"]);
+    sync(&a, &server).unwrap();
+    assert!(sync(&b, &server).unwrap().decks_changed);
+    assert_eq!(categories_in(&b, &deck), "Draw, Ramp");
+
+    // Both change them: the one that gets there last stays, whole.
+    set(&a, &["Ramp"]);
+    set(&b, &["Draw", "Ramp", "Removal"]);
+    for conn in [&a, &b, &a] {
+        sync(conn, &server).unwrap();
+    }
+    for conn in [&a, &b] {
+        assert_eq!(categories_in(conn, &deck), "Draw, Ramp, Removal");
+    }
+
+    categories::rename(&b, &deck, "Draw", "Cards").unwrap();
+    categories::delete(&b, &deck, "Removal").unwrap();
+    sync(&b, &server).unwrap();
+    sync(&a, &server).unwrap();
+    assert_eq!(categories_in(&a, &deck), "Cards, Ramp");
+    set(&a, &[]);
+    sync(&a, &server).unwrap();
+    sync(&b, &server).unwrap();
+    assert_eq!(categories_in(&b, &deck), "");
+    assert!(!engine::has_local_changes(&a).unwrap());
+
+    // None are left of a deck that's deleted.
+    set(&a, &["Ramp"]);
+    sync(&a, &server).unwrap();
+    sync(&b, &server).unwrap();
+    decks::delete_deck(&a, &deck).unwrap();
+    sync(&a, &server).unwrap();
+    sync(&b, &server).unwrap();
+    for conn in [&a, &b] {
+        let sql = "SELECT (SELECT count(*) FROM deck_categories)
+                        + (SELECT count(*) FROM sync_deck_categories)";
+        let left: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert!(!engine::has_local_changes(conn).unwrap());
+    }
+}
+
+/// An app from before there were categories: it skips them, and its cursor
+/// moves on.
+struct Older<'a>(&'a MemoryServer);
+
+impl Transport for Older<'_> {
+    fn sync(&self, request: &SyncRequest) -> Result<SyncResponse, ApiError> {
+        let mut response = self.0.sync(request)?;
+        response.deck_categories.clear();
+        Ok(response)
+    }
+}
+
+/// What updating the app does to the database of someone who synced:
+/// `USER_SCHEMA_V14` in `crate::db`.
+fn update_app(conn: &Connection) {
+    conn.execute("UPDATE sync_state SET cursor = 0", [])
+        .unwrap();
+}
+
+#[test]
+fn what_an_older_app_skipped_arrives_after_the_update() {
+    let server = MemoryServer::default();
+    let (a, b) = (signed_in(), signed_in());
+    let (deck, card) = deck_of_one(&a);
+    categories::set(&a, &deck, &card, &["Ramp".into()]).unwrap();
+    sync(&a, &server).unwrap();
+    collection::add(&b, &Slot::new(card_id(1)), 2).unwrap();
+    for _ in 0..2 {
+        sync(&b, &Older(&server)).unwrap();
+    }
+    assert_eq!(categories_in(&b, &deck), "");
+
+    // An edit that waits to be sent is kept.
+    let slot = decks::Slot::new(Board::Main, card_id(0));
+    decks::set_quantity(&b, &deck, &slot, 3).unwrap();
+    update_app(&b);
+    sync(&b, &server).unwrap();
+    assert_eq!(categories_in(&b, &deck), "Ramp");
+    assert_eq!(owned(&b), 2, "and nothing counts twice");
+    sync(&a, &server).unwrap();
+    let list = decks::deck(&a, &deck).unwrap().unwrap();
+    assert_eq!(list.count(Board::Main), 3);
+    assert_eq!(categories_in(&a, &deck), "Ramp");
+}
+
+#[test]
+fn a_lost_answer_is_counted_once_after_the_update() {
+    let server = MemoryServer::default();
+    let b = signed_in();
+    sync(&b, &server).unwrap();
+    collection::add(&b, &Slot::new(card_id(0)), 3).unwrap();
+    // The server has them, but the app is closed before it hears that.
+    let round = engine::begin(&b, &me(&b)).unwrap();
+    let ask = SyncRequest {
+        cursor: round.cursor,
+        batch: round.batch.clone(),
+        epoch: round.epoch.clone(),
+    };
+    server.sync(&ask).unwrap();
+    update_app(&b);
+    collection::add(&b, &Slot::new(card_id(0)), 2).unwrap();
+    for _ in 0..2 {
+        sync(&b, &server).unwrap();
+    }
+    assert_eq!(owned(&b), 5);
+    let other = signed_in();
+    sync(&other, &server).unwrap();
+    assert_eq!(owned(&other), 5);
 }
 
 #[test]

@@ -29,7 +29,9 @@
 //! | `POST /v1/people/{id}/decks/{deck}/comments` | [`NewComment`] | [`Comment`] |
 //! | `DELETE /v1/people/{id}/decks/{deck}/comments/{comment}` | | 204 |
 //!
-//! Every `/v1` request carries [`VERSION_HEADER`]. All but the two `auth`
+//! Every `/v1` request carries [`VERSION_HEADER`]. The server answers apps from
+//! [`MIN_PROTOCOL_VERSION`] up to its own version; any other is refused with
+//! [`ErrorCode::UpdateRequired`]. All but the two `auth`
 //! requests that sign in need `Authorization: Bearer <token>`. Failures are
 //! an [`ErrorBody`] with the status of its [`ErrorCode::status`].
 //!
@@ -52,6 +54,10 @@
 //! - A slot reaching 0 is still reported, with quantity 0. One that was
 //!   never there stays absent: setting it to 0, or removing copies of it,
 //!   changes nothing.
+//! - The categories of a card in a deck are absolute too, all of them at once.
+//!   They belong to the card, whatever its printings and boards, and may be
+//!   there for one that isn't in the deck (any more). None left is still
+//!   reported, as an empty list. Deleting the deck drops them.
 //! - Groups and the cards in them follow the rules of decks and their cards.
 //!   What a group's cards may be, given the collection, is up to the clients.
 //! - Restoring the server from a backup changes the epoch. A request with
@@ -121,7 +127,10 @@ pub mod validate;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Raised when old clients or servers can no longer understand new ones.
+/// Raised with every change, also those older apps can ignore: the server
+/// would drop what it doesn't know, so it refuses apps newer than itself.
+/// `docs/UPDATES_PLAN.md` ("Changing the protocol") says how to change it
+/// without stopping anyone's sync.
 ///
 /// - 2: groups. A server that ignored them would look like it had them.
 /// - 3: a deck slot has a finish, which is part of what identifies it.
@@ -129,7 +138,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// - 5: likewise for what part of a banner shows.
 /// - 6: likewise for whether a deck is public.
 /// - 7: likewise for the bracket picked for a deck.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// - 8: categories of a deck's cards. Apps of version 7 ignore them, and ask
+///   for them once they know better.
+pub const PROTOCOL_VERSION: u32 = 8;
+/// The oldest version the server still answers. Raised when what those apps
+/// say or expect can't be told apart or served any more, which stops their
+/// sync until they update.
+pub const MIN_PROTOCOL_VERSION: u32 = 7;
 /// Request header with the client's [`PROTOCOL_VERSION`].
 pub const VERSION_HEADER: &str = "x-scrollrack-protocol";
 
@@ -173,6 +188,14 @@ pub const MAX_COLLECTION_ENTRIES: i64 = 200_000;
 /// Collection entries, emptied ones included, which the server keeps for
 /// the same reason.
 pub const MAX_COLLECTION_RECORDS: i64 = 400_000;
+/// Characters in the name of a category.
+pub const MAX_CATEGORY_NAME: usize = 40;
+/// Categories of one card in a deck.
+pub const MAX_CARD_CATEGORIES: usize = 20;
+/// Cards with categories over all the decks, those that have none left
+/// included: the server keeps these so other devices hear of it (until the
+/// deck is deleted).
+pub const MAX_DECK_CATEGORY_RECORDS: i64 = 200_000;
 /// Groups not deleted.
 pub const MAX_GROUPS: i64 = 1_000;
 /// Groups ever made, deleted ones included, as for decks.
@@ -353,13 +376,14 @@ pub struct Batch {
     pub changes: Changes,
 }
 
-/// Each deck, group and slot appears at most once. The server applies decks
-/// before their cards, and groups before theirs.
+/// Each deck, group, slot and categorized card appears at most once. The
+/// server applies decks before what's in them, and groups before their cards.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Changes {
     pub decks: Vec<DeckChange>,
     pub deck_cards: Vec<DeckCardChange>,
+    pub deck_categories: Vec<DeckCategoriesChange>,
     pub collection: Vec<CollectionChange>,
     pub groups: Vec<GroupChange>,
     pub group_cards: Vec<GroupCardChange>,
@@ -369,6 +393,7 @@ impl Changes {
     pub fn len(&self) -> usize {
         self.decks.len()
             + self.deck_cards.len()
+            + self.deck_categories.len()
             + self.collection.len()
             + self.groups.len()
             + self.group_cards.len()
@@ -453,6 +478,17 @@ pub struct DeckCardChange {
     pub quantity: i64,
 }
 
+/// What a card is in a deck for, in its owner's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckCategoriesChange {
+    pub deck_id: String,
+    pub oracle_id: String,
+    /// All of the card's categories, in no particular order; empty for none.
+    /// At most [`MAX_CARD_CATEGORIES`], each of up to [`MAX_CATEGORY_NAME`]
+    /// characters.
+    pub categories: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionChange {
     pub card_id: String,
@@ -504,6 +540,8 @@ pub struct SyncResponse {
     pub epoch: String,
     pub decks: Vec<DeckRow>,
     pub deck_cards: Vec<DeckCardRow>,
+    #[serde(default)]
+    pub deck_categories: Vec<DeckCategoriesRow>,
     pub collection: Vec<CollectionRow>,
     pub groups: Vec<GroupRow>,
     pub group_cards: Vec<GroupCardRow>,
@@ -514,6 +552,7 @@ impl SyncResponse {
     pub fn rows(&self) -> usize {
         self.decks.len()
             + self.deck_cards.len()
+            + self.deck_categories.len()
             + self.collection.len()
             + self.groups.len()
             + self.group_cards.len()
@@ -549,6 +588,16 @@ pub struct DeckCardRow {
     pub finish: String,
     pub oracle_id: String,
     pub quantity: i64,
+    /// Unix ms, by the server's clock.
+    pub updated_at: i64,
+}
+
+/// See [`DeckCategoriesChange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckCategoriesRow {
+    pub deck_id: String,
+    pub oracle_id: String,
+    pub categories: Vec<String>,
     /// Unix ms, by the server's clock.
     pub updated_at: i64,
 }
@@ -832,6 +881,9 @@ pub struct PublicDeck {
     pub deck: DeckRow,
     /// Without empty slots.
     pub cards: Vec<DeckCardRow>,
+    /// Of the cards that have any.
+    #[serde(default)]
+    pub categories: Vec<DeckCategoriesRow>,
     pub stats: DeckStats,
     /// Whether the reader likes it.
     pub liked: bool,
@@ -868,8 +920,8 @@ pub struct NewComment {
 // Export
 
 /// What `GET /v1/export` returns: the account, its devices, and its decks,
-/// collection and groups as they are now (without deleted decks and groups or
-/// empty slots).
+/// collection and groups as they are now (without deleted decks and groups,
+/// empty slots, or cards without categories).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Export {
     pub account: Account,
@@ -878,6 +930,8 @@ pub struct Export {
     pub devices: Vec<Device>,
     pub decks: Vec<DeckRow>,
     pub deck_cards: Vec<DeckCardRow>,
+    #[serde(default)]
+    pub deck_categories: Vec<DeckCategoriesRow>,
     pub collection: Vec<CollectionRow>,
     #[serde(default)]
     pub groups: Vec<GroupRow>,
@@ -977,6 +1031,12 @@ mod tests {
                 quantity: 4,
                 updated_at: 3,
             }],
+            deck_categories: vec![DeckCategoriesRow {
+                deck_id: "d".into(),
+                oracle_id: "o".into(),
+                categories: vec!["Ramp".into()],
+                updated_at: 8,
+            }],
             collection: vec![CollectionRow {
                 card_id: "c".into(),
                 finish: "nonfoil".into(),
@@ -1006,7 +1066,14 @@ mod tests {
             }],
         };
         let mut newer = serde_json::to_value(&known).unwrap();
-        for list in ["decks", "deck_cards", "collection", "groups", "group_cards"] {
+        for list in [
+            "decks",
+            "deck_cards",
+            "deck_categories",
+            "collection",
+            "groups",
+            "group_cards",
+        ] {
             let row = &mut newer[list][0];
             assert!(row.is_object(), "no row in {list}");
             row["new_text"] = "new".into();

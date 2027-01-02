@@ -11,9 +11,10 @@
 //!    then each received row is merged and becomes the new base:
 //!    - collection: `local = remote + (local - base)`, so edits made
 //!      anywhere add up;
-//!    - deck slots and fields: `local = remote` where `local == base`;
-//!      otherwise the local edit stays and is sent next. A deck's banner and
-//!      its position are one field: a position is for its art;
+//!    - deck slots and fields, and the categories of a card in a deck:
+//!      `local = remote` where `local == base`; otherwise the local edit stays
+//!      and is sent next. A deck's banner and its position are one field: a
+//!      position is for its art;
 //!    - groups and their cards: as decks and theirs. Then groups of owned
 //!      cards lose the copies the merged collection doesn't have
 //!      ([`groups::trim`]), which is a local edit, sent next.
@@ -28,17 +29,19 @@ use std::hash::Hash;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use scrollrack_protocol::validate::clip;
 use scrollrack_protocol::{
-    Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow, DeckChange,
-    DeckRow, GroupCardChange, GroupCardRow, GroupChange, GroupRow, MAX_BATCH_CHANGES,
-    MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME, MAX_QUANTITY, SyncResponse,
+    Batch, Changes, CollectionChange, CollectionRow, DeckCardChange, DeckCardRow,
+    DeckCategoriesChange, DeckCategoriesRow, DeckChange, DeckRow, GroupCardChange, GroupCardRow,
+    GroupChange, GroupRow, MAX_BATCH_CHANGES, MAX_DECK_DESCRIPTION, MAX_DECK_NAME, MAX_GROUP_NAME,
+    MAX_QUANTITY, SyncResponse,
 };
 
 use super::Error;
 use super::account::Identity;
+use crate::decks::categories;
 use crate::{groups, ids};
 
-/// Most text (deck names and descriptions, in bytes) in one batch, to stay
-/// well under the server's request size limit.
+/// Most text in one batch (deck names and descriptions, and as much again of
+/// categories, in bytes), to stay well under the server's request size limit.
 const MAX_BATCH_TEXT: usize = 2 * 1024 * 1024;
 
 /// One exchange with the server, as started by [`begin`].
@@ -62,6 +65,9 @@ struct Snapshot {
     decks: HashMap<String, DeckFields>,
     /// (deck, board, card, finish) → quantity; 0 if removed.
     slots: HashMap<[String; 4], i64>,
+    /// (deck, Oracle card) → its categories, as they're stored. Absent if it
+    /// had none.
+    categories: HashMap<[String; 2], String>,
     /// Group id → name.
     groups: HashMap<String, String>,
     /// (group, card, finish, condition, lang) → quantity; 0 if removed.
@@ -111,6 +117,12 @@ impl Snapshot {
             snapshot
                 .slots
                 .insert([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?);
+        }
+        let mut categories =
+            conn.prepare("SELECT deck_id, oracle_id, categories FROM deck_categories")?;
+        let mut rows = categories.query([])?;
+        while let Some(r) = rows.next()? {
+            (snapshot.categories).insert([r.get(0)?, r.get(1)?], r.get(2)?);
         }
         let mut groups =
             conn.prepare("SELECT id, name FROM card_groups WHERE deleted_at IS NULL")?;
@@ -362,6 +374,10 @@ fn merge_pages(
     }) {
         merged.decks_changed |= merge_deck_card(tx, row, first_sync)?;
     }
+    let categories = pages.iter().flat_map(|p| &p.deck_categories);
+    for row in latest(categories, |r| [&r.deck_id, &r.oracle_id]) {
+        merged.decks_changed |= merge_deck_categories(tx, row, first_sync)?;
+    }
     let entries = pages.iter().flat_map(|p| &p.collection);
     for row in latest(entries.clone(), CollectionKey::of_row) {
         merged.collection_changed |= merge_collection(tx, row)?;
@@ -436,6 +452,20 @@ fn forget_unseen(tx: &Transaction, pages: &[SyncResponse]) -> rusqlite::Result<(
     }
     for key in &keys {
         set_deck_card_base(tx, key.each_ref().map(String::as_str), 0)?;
+    }
+
+    let categorized: HashSet<[&str; 2]> = (pages.iter().flat_map(|p| &p.deck_categories))
+        .map(|r| [r.deck_id.as_str(), &r.oracle_id])
+        .collect();
+    let known: Vec<[String; 2]> = tx
+        .prepare("SELECT deck_id, oracle_id FROM sync_deck_categories")?
+        .query_map([], |r| Ok([r.get(0)?, r.get(1)?]))?
+        .collect::<Result<_, _>>()?;
+    for key in &known {
+        let key = key.each_ref().map(String::as_str);
+        if !categorized.contains(&key) {
+            set_deck_categories_base(tx, key, &[])?;
+        }
     }
 
     let mut keys = Vec::new();
@@ -515,6 +545,10 @@ fn local_changes(conn: &Connection, limit: usize) -> rusqlite::Result<Changes> {
     // Cards wait until every deck is sent.
     if changes.len() < limit {
         changes.deck_cards = changed_deck_cards(conn, &changes.decks, limit - changes.len())?;
+    }
+    if changes.len() < limit {
+        changes.deck_categories =
+            changed_deck_categories(conn, &changes.decks, limit - changes.len())?;
     }
     if changes.len() < limit {
         changes.collection = changed_collection(conn, limit - changes.len())?;
@@ -661,6 +695,51 @@ fn changed_deck_cards(
         if (known || sending.contains(change.deck_id.as_str())) && change.is_valid() {
             out.push(change);
         }
+    }
+    Ok(out)
+}
+
+/// The cards whose categories changed, in decks as for [`changed_deck_cards`].
+fn changed_deck_categories(
+    conn: &Connection,
+    sending: &[DeckChange],
+    limit: usize,
+) -> rusqlite::Result<Vec<DeckCategoriesChange>> {
+    let sending: HashSet<&str> = sending.iter().map(|d| d.id.as_str()).collect();
+    // A full join because a card that has none left has no local row.
+    let mut stmt = conn.prepare_cached(
+        "SELECT coalesce(c.deck_id, b.deck_id) AS deck, coalesce(c.oracle_id, b.oracle_id) AS card,
+                coalesce(c.categories, '[]'), bd.id IS NOT NULL
+         FROM deck_categories c
+         FULL JOIN sync_deck_categories b
+           ON b.deck_id = c.deck_id AND b.oracle_id = c.oracle_id
+         JOIN decks d ON d.id = deck AND d.deleted_at IS NULL
+         LEFT JOIN sync_decks bd ON bd.id = deck
+         WHERE bd.deleted IS NOT 1 AND c.categories IS NOT b.categories
+         ORDER BY deck, card",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    let mut text = 0;
+    while let Some(r) = rows.next()? {
+        if out.len() >= limit {
+            break;
+        }
+        let names: String = r.get(2)?;
+        let change = DeckCategoriesChange {
+            deck_id: r.get(0)?,
+            oracle_id: r.get(1)?,
+            categories: categories::parse(&names),
+        };
+        let known: bool = r.get(3)?;
+        if !(known || sending.contains(change.deck_id.as_str())) || !change.is_valid() {
+            continue;
+        }
+        text += names.len();
+        if text > MAX_BATCH_TEXT && !out.is_empty() {
+            break;
+        }
+        out.push(change);
     }
     Ok(out)
 }
@@ -817,6 +896,9 @@ fn advance_base(tx: &Transaction, changes: &Changes) -> rusqlite::Result<()> {
         let key = [&c.deck_id, &c.board, &c.card_id, &c.finish];
         set_deck_card_base(tx, key.map(String::as_str), c.quantity)?;
     }
+    for c in &changes.deck_categories {
+        set_deck_categories_base(tx, [&c.deck_id, &c.oracle_id], &c.categories)?;
+    }
     for c in &changes.collection {
         let key = CollectionKey::of_change(c);
         let base = collection_base(tx, &key)?;
@@ -871,9 +953,34 @@ fn set_group_card_base(tx: &Transaction, key: [&str; 5], quantity: i64) -> rusql
     Ok(())
 }
 
+/// Their categories as well.
 fn forget_deck_cards(tx: &Transaction, deck_id: &str) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM sync_deck_cards WHERE deck_id = ?1")?
         .execute([deck_id])?;
+    tx.prepare_cached("DELETE FROM sync_deck_categories WHERE deck_id = ?1")?
+        .execute([deck_id])?;
+    Ok(())
+}
+
+/// `key`: deck, Oracle card.
+fn set_deck_categories_base(
+    tx: &Transaction,
+    key: [&str; 2],
+    names: &[String],
+) -> rusqlite::Result<()> {
+    let [deck_id, oracle_id] = key;
+    if names.is_empty() {
+        tx.prepare_cached(
+            "DELETE FROM sync_deck_categories WHERE deck_id = ?1 AND oracle_id = ?2",
+        )?
+        .execute(key)?;
+    } else {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO sync_deck_categories (deck_id, oracle_id, categories)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![deck_id, oracle_id, categories::to_json(names)])?;
+    }
     Ok(())
 }
 
@@ -1061,6 +1168,8 @@ fn merge_deck(
             tx.prepare_cached(table)?
                 .execute(params![row.id, ids::now_ms()])?;
         }
+        tx.prepare_cached("DELETE FROM deck_categories WHERE deck_id = ?1")?
+            .execute([&row.id])?;
         return Ok(true);
     }
     // Per field: the server's value, unless it was edited here meanwhile.
@@ -1165,6 +1274,43 @@ fn merge_deck(
     Ok(true)
 }
 
+/// Whether what's in a deck matters. Not if it's deleted (here or there), and a
+/// deck that never arrived can only mean that it is.
+fn is_deck_wanted(tx: &Transaction, deck_id: &str) -> rusqlite::Result<bool> {
+    tx.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM decks d JOIN sync_decks b ON b.id = d.id
+                        WHERE d.id = ?1 AND d.deleted_at IS NULL AND NOT b.deleted)",
+    )?
+    .query_row([deck_id], |r| r.get(0))
+}
+
+/// `first_sync`: see [`first_sync`].
+fn merge_deck_categories(
+    tx: &Transaction,
+    row: &DeckCategoriesRow,
+    first_sync: Option<&Snapshot>,
+) -> rusqlite::Result<bool> {
+    if !is_deck_wanted(tx, &row.deck_id)? {
+        return Ok(false);
+    }
+    let key = [row.deck_id.as_str(), &row.oracle_id];
+    let stored = |table: &str| -> rusqlite::Result<Option<String>> {
+        let sql = format!("SELECT categories FROM {table} WHERE deck_id = ?1 AND oracle_id = ?2");
+        (tx.prepare_cached(&sql)?.query_row(key, |r| r.get(0))).optional()
+    };
+    // No row means that it has none. As in `merge_deck_card`, what was here
+    // when a first round began isn't an edit.
+    let base = match stored("sync_deck_categories")? {
+        Some(base) => Some(base),
+        None => first_sync.and_then(|s| s.categories.get(&key.map(str::to_string)).cloned()),
+    };
+    set_deck_categories_base(tx, key, &row.categories)?;
+    if stored("deck_categories")? != base {
+        return Ok(false);
+    }
+    categories::write(tx, &row.deck_id, &row.oracle_id, &row.categories)
+}
+
 /// `first_sync`: see [`first_sync`].
 fn merge_deck_card(
     tx: &Transaction,
@@ -1179,15 +1325,7 @@ fn merge_deck_card(
         )?
         .query_row(key, |r| r.get(0))
         .optional()?;
-    // Cards of a deck that's deleted (here or there) don't matter, and a deck
-    // that never arrived can only mean it's deleted.
-    let wanted: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM decks d JOIN sync_decks b ON b.id = d.id
-                            WHERE d.id = ?1 AND d.deleted_at IS NULL AND NOT b.deleted)",
-        )?
-        .query_row([&row.deck_id], |r| r.get(0))?;
-    if !wanted {
+    if !is_deck_wanted(tx, &row.deck_id)? {
         return Ok(false);
     }
     set_deck_card_base(tx, key, row.quantity)?;

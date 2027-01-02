@@ -35,8 +35,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context, Div,
-    ElementId, Entity, EventEmitter, FocusHandle, FontWeight, ImageCache as _,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context,
+    Div, ElementId, Entity, EventEmitter, FocusHandle, FontWeight, ImageCache as _,
     InteractiveElement as _, IntoElement, KeyBinding, MouseMoveEvent, ObjectFit,
     ParentElement as _, Pixels, Point, Render, RenderImage, Resource, Role, ScrollDelta,
     ScrollEvent, ScrollHandle, SharedString, Size, SpringConfig, SpringState, Stateful,
@@ -55,6 +55,7 @@ use scrollrack_core::prices::{PricePoint, PriceSeries};
 
 use crate::card_grid::{self, CARD_ASPECT};
 use crate::catalog::{CardPage, Catalog};
+use crate::categories::{self, Change, Offered};
 use crate::dialogs;
 use crate::foil::{FoilSource, Shine};
 use crate::friends::Friends;
@@ -371,8 +372,15 @@ struct Owned {
     /// Where copies of the shown printing are: the group, and the pile's
     /// copies there.
     in_groups: Vec<(GroupSummary, Slot, u32)>,
-    /// Name of the context deck and what's in the context slot.
-    slot: Option<(String, Option<DeckCard>)>,
+    slot: Option<InDeck>,
+}
+
+/// The context deck.
+struct InDeck {
+    name: String,
+    /// What's in the context slot.
+    card: Option<DeckCard>,
+    categories: Arc<Offered>,
 }
 
 pub struct CardDetailView {
@@ -1015,22 +1023,7 @@ impl CardDetailView {
                     in_groups.extend(piles);
                 }
                 let slot = match slot {
-                    Some(DeckSlot { deck_id, slot }) => user.deck(&deck_id)?.map(|list| {
-                        let mut printing = (list.cards.into_iter())
-                            .filter(|c| c.board == slot.board && c.card_id == slot.card_id)
-                            .collect::<Vec<_>>();
-                        let ix = (printing.iter())
-                            .position(|c| Some(c.finish) == slot.finish)
-                            // Of another printing, which may not be made in
-                            // the finish the last one had.
-                            .or_else(|| {
-                                (printing.iter()).position(|c| {
-                                    slot.finish.is_none_or(|f| !c.finishes.contains(&f))
-                                })
-                            });
-                        let card = ix.map(|ix| printing.swap_remove(ix));
-                        (list.deck.name, card)
-                    }),
+                    Some(context) => in_deck(&user, &context)?,
                     None => None,
                 };
                 Ok(Owned {
@@ -1047,8 +1040,8 @@ impl CardDetailView {
                     Ok(owned) => {
                         // Not if it was changed meanwhile, to another finish.
                         if this.slot == asked
-                            && let (Some(context), Some((_, Some(card)))) =
-                                (&mut this.slot, &owned.slot)
+                            && let (Some(context), Some(deck)) = (&mut this.slot, &owned.slot)
+                            && let Some(card) = &deck.card
                             && context.slot.card_id == card.card_id
                         {
                             // A printing that isn't made in the finish the
@@ -1260,6 +1253,23 @@ impl CardDetailView {
         self.finish = finish;
         self.deck_write(window, cx, move |user| {
             user.set_finish(&slot.deck_id, &slot.slot, finish, copies)?;
+            Ok(String::new())
+        });
+    }
+
+    /// Change the categories a card has in the context deck.
+    fn change_categories(
+        &mut self,
+        oracle_id: String,
+        change: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(DeckSlot { deck_id, .. }) = self.slot.clone() else {
+            return;
+        };
+        self.deck_write(window, cx, move |user| {
+            change.save(user, &deck_id, &oracle_id)?;
             Ok(String::new())
         });
     }
@@ -1628,15 +1638,19 @@ impl CardDetailView {
     /// The bar of the deck slot the card was opened from.
     fn render_slot(&self, card: &CardDetail, cx: &mut Context<Self>) -> Option<AnyElement> {
         let DeckSlot { slot, .. } = self.slot.as_ref()?;
-        let (deck_name, in_deck) = self.owned.as_ref()?.slot.as_ref()?;
+        let deck = self.owned.as_ref()?.slot.as_ref()?;
         let theme = cx.theme();
-        let quantity = in_deck.as_ref().map_or(0, |c| c.quantity);
-        let mut place = slot.board.display_name().to_string();
+        let in_deck = deck.card.as_ref();
+        let quantity = in_deck.map_or(0, |c| c.quantity);
+        let mut place = vec![slot.board.display_name().to_string()];
         if let Some(finish) = slot.finish.filter(|f| *f != Finish::Nonfoil) {
-            place = format!("{place} · {}", finish.display_name());
+            place.push(finish.display_name().to_string());
+        }
+        if let Some(card) = in_deck.filter(|c| !c.categories.is_empty()) {
+            place.push(card.categories.join(", "));
         }
         // A click goes to the next finish there is.
-        let finish = in_deck.as_ref().and_then(|c| {
+        let finish = in_deck.and_then(|c| {
             let at = c.finishes.iter().position(|f| *f == c.finish)?;
             let next = *c.finishes.get(at + 1).or(c.finishes.first())?;
             (next != c.finish).then_some(next)
@@ -1660,15 +1674,17 @@ impl CardDetailView {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        Label::new(format!("In {deck_name}: {quantity}"))
+                        Label::new(format!("In {}: {quantity}", deck.name))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate(),
                     )
                     .child(
-                        Label::new(place)
+                        Label::new(place.join(" · "))
+                            .id("slot-place")
                             .text_xs()
-                            .text_color(theme.muted_foreground),
+                            .text_color(theme.muted_foreground)
+                            .truncate(),
                     ),
             )
             .children(other_printing.then(|| {
@@ -1691,6 +1707,7 @@ impl CardDetailView {
                         this.change_finish(finish, quantity, window, cx)
                     }))
             }))
+            .children(in_deck.map(|card| self.render_categories(card, &deck.categories, cx)))
             .child(
                 Button::new("slot-remove")
                     .icon(IconName::Minus)
@@ -1709,6 +1726,34 @@ impl CardDetailView {
                     .on_click(cx.listener(|this, _, window, cx| this.change_slot(1, window, cx))),
             );
         Some(strip.test_support().into_any_element())
+    }
+
+    /// The button with the categories of a card in the context deck.
+    fn render_categories(
+        &self,
+        card: &DeckCard,
+        offered: &Arc<Offered>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let (oracle_id, has) = (card.oracle_id.clone(), card.categories.clone());
+        let offered = offered.clone();
+        let icon = Icon::default().data(include_bytes!("../assets/icons/tag.svg"));
+        Button::new("slot-categories")
+            .icon(icon)
+            .small()
+            .outline()
+            .tooltip("Categories")
+            // Upwards: there's no room below the bar.
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                let (this, oracle_id) = (this.clone(), oracle_id.clone());
+                categories::menu(menu, &has, &offered, move |change, window, cx| {
+                    let oracle_id = oracle_id.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.change_categories(oracle_id, change, window, cx)
+                    });
+                })
+            })
     }
 
     fn render_owners(&self, cx: &App) -> Option<AnyElement> {
@@ -2772,6 +2817,30 @@ impl CardDetailView {
             .test_support()
             .into_any_element()
     }
+}
+
+/// The deck a card was opened from, `None` if it's gone.
+fn in_deck(user: &UserData, context: &DeckSlot) -> Result<Option<InDeck>, String> {
+    let DeckSlot { deck_id, slot } = context;
+    let Some(list) = user.deck(deck_id)? else {
+        return Ok(None);
+    };
+    let categories = user.offered_categories(deck_id, &list.cards)?.into();
+    let mut printing = (list.cards.into_iter())
+        .filter(|c| c.board == slot.board && c.card_id == slot.card_id)
+        .collect::<Vec<_>>();
+    let ix = (printing.iter())
+        .position(|c| Some(c.finish) == slot.finish)
+        // Of another printing, which may not be made in the finish the last one
+        // had.
+        .or_else(|| {
+            (printing.iter()).position(|c| slot.finish.is_none_or(|f| !c.finishes.contains(&f)))
+        });
+    Ok(Some(InDeck {
+        name: list.deck.name,
+        card: ix.map(|ix| printing.swap_remove(ix)),
+        categories,
+    }))
 }
 
 /// Whether both are pages of the same card, with the same printings.

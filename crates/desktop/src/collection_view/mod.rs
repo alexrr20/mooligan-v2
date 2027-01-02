@@ -631,6 +631,8 @@ impl CollectionView {
                         Style::Arena => "Arena",
                         Style::Mtgo => "MTGO",
                         Style::Csv => "CSV",
+                        Style::Archidekt => "Archidekt",
+                        Style::Moxfield => "Moxfield",
                     };
                     let what = format!("{what} ({format} format)");
                     ui::copy_to_clipboard(exported.text, &what, window, cx);

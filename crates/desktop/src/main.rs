@@ -12,6 +12,7 @@ mod card_data;
 mod card_detail;
 mod card_grid;
 mod catalog;
+mod categories;
 mod collection_view;
 mod combos;
 mod deck_editor;

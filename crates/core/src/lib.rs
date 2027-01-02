@@ -12,6 +12,7 @@ pub mod bracket;
 pub mod buildable;
 pub mod cards;
 pub mod catalog;
+pub mod category;
 pub mod collection;
 pub mod combos;
 pub mod date;

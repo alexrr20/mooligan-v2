@@ -43,6 +43,7 @@ Two offline devices can add the same card and create two different row ids for o
 |---|---|
 | Deck | its UUID |
 | Deck card | deck, board, printing |
+| Categories of a card in a deck | deck, Oracle id |
 | Collection entry | printing, finish, condition, language |
 | Group | its UUID |
 | Card in a group | group, printing, finish, condition, language |
@@ -54,6 +55,7 @@ Two offline devices can add the same card and create two different row ids for o
 | Collection quantity | Differences add up, never below 0 | Laptop adds 2, desktop adds 1: total 3 |
 | Deck card quantity | Last write to reach the server wins, per slot | Both set 4 copies: 4, not 8 |
 | Deck name, format, description, banner with its position, whether it's public | Last write to reach the server wins, per field (a banner and its position are one) | Rename on one, change format on the other: both kept |
+| Categories of a card in a deck | Last write to reach the server wins, all of the card's at once | One adds *Ramp*, the other *Removal*: the later one |
 | Group name, quantity in a group | As for decks | |
 | Deleted deck or group | Delete wins over edits | |
 
@@ -104,6 +106,7 @@ Signing out keeps local data and the base, so signing back into the same account
 
 - `sync_collection`, `sync_decks`, `sync_deck_cards`: the base, keyed by the identities above.
 - `sync_groups`, `sync_group_cards` (`USER_SCHEMA_V5`): the same for groups.
+- `sync_deck_categories` (`USER_SCHEMA_V14`): the same for the categories of decks' cards.
 - `sync_outbox`: the batch in flight, at most one.
 - `sync_state`: account, server, cursor, last sync time.
 
@@ -118,7 +121,7 @@ New crates: `crates/protocol` (request and response types shared by client and s
 | `login_codes` | code hash, expiry, attempts |
 | `rate_limits` | counters per address and IP, as hashes |
 | `applied_batches` | batch ids already applied, per user |
-| `decks`, `deck_cards`, `collection_cards`, `card_groups`, `group_cards` | user data with `user_id` and `version` |
+| `decks`, `deck_cards`, `deck_categories`, `collection_cards`, `card_groups`, `group_cards` | user data with `user_id` and `version` |
 | `deck_views`, `deck_likes`, `deck_comments` | what others did with a public deck; not synced |
 
 - Removed cards stay as rows marked deleted, so other devices learn about the removal. Cards that were never there leave no row.

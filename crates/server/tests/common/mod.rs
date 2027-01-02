@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, Router, routing::post};
 use scrollrack_core::sync::Client;
 use scrollrack_core::sync::protocol::{
-    Account, Batch, Changes, CollectionChange, DeckChange, ErrorBody, ErrorCode, GroupCardChange,
-    GroupChange, MAX_PAGE_ROWS, PROTOCOL_VERSION, ProfileUpdate, VERSION_HEADER, VerifyResponse,
+    Account, Batch, Changes, CollectionChange, DeckCategoriesChange, DeckChange, ErrorBody,
+    ErrorCode, GroupCardChange, GroupChange, MAX_PAGE_ROWS, PROTOCOL_VERSION, ProfileUpdate,
+    VERSION_HEADER, VerifyResponse,
 };
 use scrollrack_server::{App, Config, mail::Mailer};
 use serde_json::{Value, json};
@@ -343,6 +344,14 @@ pub fn deck(id: &str, name: &str) -> DeckChange {
         public: None,
         deleted: false,
         created_at: 1,
+    }
+}
+
+pub fn categories(deck_id: &str, oracle_id: &str, names: &[&str]) -> DeckCategoriesChange {
+    DeckCategoriesChange {
+        deck_id: deck_id.into(),
+        oracle_id: oracle_id.into(),
+        categories: names.iter().map(|n| n.to_string()).collect(),
     }
 }
 
