@@ -55,7 +55,7 @@ use crate::dialogs::FetchDeck;
 use crate::foil::Shine;
 use crate::friends_view::FriendsView;
 use crate::image_cache;
-use crate::preferences::{self, Accent, Appearance, Preferences};
+use crate::preferences::{self, Accent, Appearance, CardSize, Preferences};
 use crate::sync::{Config, Server};
 use crate::updates;
 use crate::user_data::{self, UserData};
@@ -2251,7 +2251,8 @@ fn a_deck_as_a_grid(cx: &mut TestAppContext) {
     ui.press("escape");
 
     // The tiles and what's under them stay clear of the sidebar.
-    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+    for (size, width) in sizes_and_widths() {
+        ui.set_card_size(size);
         ui.resize(width, 1600.);
         let sidebar = px(width - 320.);
         for i in 0..6 {
@@ -2260,8 +2261,9 @@ fn a_deck_as_a_grid(cx: &mut TestAppContext) {
                 continue;
             }
             let (tile, menu) = (ui.bounds(id("tile")), ui.bounds(id("menu")));
-            assert!(tile.right() <= sidebar, "{i} at {width}: {tile:?}");
-            assert!(menu.right() <= tile.right(), "{i} at {width}: {menu:?}");
+            let at = format!("{i}, {size:?} at {width}");
+            assert!(tile.right() <= sidebar, "{at}: {tile:?}");
+            assert!(menu.right() <= tile.right(), "{at}: {menu:?}");
         }
         // The deck's name keeps some room.
         assert!(ui.bounds("deck-title").size.width >= px(30.), "{width}");
@@ -4174,12 +4176,14 @@ fn a_collection_as_a_table_or_a_grid(cx: &mut TestAppContext) {
     assert!(!ui.has("card-preview"), "it's shown already");
 
     // What's under a tile isn't wider than it.
-    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+    for (size, width) in sizes_and_widths() {
+        ui.set_card_size(size);
         ui.resize(width, 900.);
         let tile = ui.bounds(SharedString::from(tile.clone()));
         let groups = ui.bounds(SharedString::from(format!("entry-groups-{pile}")));
-        assert!(groups.right() <= tile.right(), "{width}: {groups:?}");
-        assert!(tile.right() <= px(width), "{width}: {tile:?}");
+        let at = format!("{size:?} at {width}");
+        assert!(groups.right() <= tile.right(), "{at}: {groups:?}");
+        assert!(tile.right() <= px(width), "{at}: {tile:?}");
     }
 
     // The table's headers sort, those it has room for.
@@ -5898,7 +5902,10 @@ fn the_profile_fits_the_window(cx: &mut TestAppContext) {
             signed_in: true,
             data: Some(|conn| {
                 for i in 0..testkit::CARDS {
-                    collection::add(conn, &Slot::new(card_id(i)), 1).unwrap();
+                    let mut slot = Slot::new(card_id(i));
+                    collection::add(conn, &slot, 1).unwrap();
+                    slot.finish = Finish::Foil;
+                    collection::add(conn, &slot, 1).unwrap();
                 }
                 for i in 0..20 {
                     decks::create_deck(conn, &format!("Deck {i}"), None).unwrap();
@@ -5915,7 +5922,8 @@ fn the_profile_fits_the_window(cx: &mut TestAppContext) {
         )
     });
     ui.open_profile();
-    for width in [app::MIN_WINDOW_WIDTH, 1280., 2000.] {
+    for (size, width) in sizes_and_widths() {
+        ui.set_card_size(size);
         ui.resize(width, 900.);
         let ids = (decks.iter().map(|d| format!("profile-deck-{}", d.deck.id)))
             .chain(cards.iter().map(|id| format!("profile-card-{id}")))
@@ -5945,6 +5953,18 @@ fn the_profile_fits_the_window(cx: &mut TestAppContext) {
             );
         }
         assert!(shown > 8, "{shown} at {width}");
+
+        // The cards fill their rows: none goes to the next one early.
+        let mut tiles: Vec<Bounds<Pixels>> = (cards.iter())
+            .map(|id| SharedString::from(format!("profile-card-{id}")))
+            .filter_map(|id| ui.has(&id).then(|| ui.bounds(id)))
+            .collect();
+        tiles.sort_by_key(|tile| (tile.top(), tile.left()));
+        let row = tiles.iter().filter(|t| t.top() == tiles[0].top()).count();
+        // The page is no wider than that, and has room around it.
+        let page = width.min(1240.) - 40.;
+        let fit = ((page + 12.) / (size.min_width() + 12.)) as usize;
+        assert_eq!(row, fit, "{size:?} at {width}: {tiles:?}");
     }
 }
 
@@ -5960,11 +5980,28 @@ impl Ui<'_> {
         self.db(|c| settings::get(c, name).unwrap())
     }
 
+    /// As the settings page does, without going there.
+    fn set_card_size(&mut self, card_size: CardSize) {
+        self.window
+            .update(self.cx, |_, window, cx| {
+                let now = Preferences::current(cx);
+                Preferences { card_size, ..now }.apply(window, cx);
+                window.refresh();
+            })
+            .unwrap();
+        self.frame();
+    }
+
     /// The theme's colors for buttons and for outlines.
     fn colors(&mut self) -> (Hsla, Hsla) {
         self.cx
             .update(|cx| (cx.theme().primary, preferences::outline(cx)))
     }
+}
+
+fn sizes_and_widths() -> impl Iterator<Item = (CardSize, f32)> {
+    let widths = [app::MIN_WINDOW_WIDTH, 1280., 1728., 2000.];
+    (CardSize::ALL.into_iter()).flat_map(move |size| widths.map(|width| (size, width)))
 }
 
 /// The first card costs more in euros, the second has no price in them.
@@ -6054,6 +6091,7 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
                 for (name, value) in [
                     ("appearance", "dark"),
                     ("accent", "green"),
+                    ("card_size", "large"),
                     ("motion", "reduced"),
                     ("marketplace", "cardmarket"),
                     ("start_tab", "sets"),
@@ -6074,6 +6112,7 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
     let expected = Preferences {
         appearance: Appearance::Dark,
         accent: Accent::Green,
+        card_size: CardSize::Large,
         motion: ReduceMotionPreference::Reduce,
         marketplace: Marketplace::Cardmarket,
         start: Tab::Sets,
@@ -6086,6 +6125,51 @@ fn picked_settings_are_there_the_next_time(cx: &mut TestAppContext) {
     assert!(ui.cx.update(|cx| cx.theme().mode.is_dark()));
     let green = Accent::Green.colors().unwrap().fill;
     assert_eq!(ui.colors().0, Hsla::from(green));
+}
+
+/// Pages with the same room for a grid have as many cards side by side.
+#[gpui_kit::test]
+fn cards_are_as_big_on_every_page(cx: &mut TestAppContext) {
+    let mut ui = open(
+        cx,
+        Setup {
+            signed_in: true,
+            data: Some(|conn| {
+                some_cards(conn);
+                settings::set(conn, "collection_layout", "grid").unwrap();
+            }),
+            ..Setup::default()
+        },
+    );
+    ui.click_id(("tabs", 1usize));
+    ui.input("card");
+    ui.wait(1.);
+    let found = [0, 1].map(|i| format!("card-{}", card_id(i)));
+    let found = found.into_iter().find(|id| ui.has(id)).unwrap();
+    let pile = ui.row(None, 0);
+
+    assert_eq!(ui.preferences().card_size, CardSize::Medium);
+    let mut smaller = [px(0.); 4];
+    for (i, size) in CardSize::ALL.into_iter().enumerate() {
+        ui.click("settings-button");
+        ui.click_id(("settings-card-size", i));
+        assert_eq!(ui.preferences().card_size, size);
+        for ((_, width), smaller) in
+            (sizes_and_widths().filter(|(s, _)| *s == size)).zip(&mut smaller)
+        {
+            ui.resize(width, 900.);
+            ui.click_id(("tabs", 1usize));
+            let found = ui.bounds(SharedString::from(found.clone()));
+            ui.collection_tab();
+            let owned = ui.bounds(SharedString::from(format!("collection-tile-{pile}")));
+            let at = format!("{size:?} at {width}");
+            assert_eq!(found.left(), owned.left(), "{at}");
+            assert_eq!(found.size.width, owned.size.width, "{at}");
+            assert!(owned.size.width > *smaller, "{at}: {owned:?}");
+            *smaller = owned.size.width;
+        }
+    }
+    assert_eq!(ui.saved("card_size").as_deref(), Some("large"));
 }
 
 #[gpui_kit::test]
@@ -7773,6 +7857,8 @@ fn a_search_is_done_again_with_new_cards(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn card_updates_can_be_turned_off(cx: &mut TestAppContext) {
     let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    // For all of the settings.
+    ui.resize(1280., 1400.);
     ui.click("settings-button");
     ui.click("settings-card-updates");
     assert_eq!(ui.saved("card_updates").as_deref(), Some("off"));
@@ -7814,6 +7900,8 @@ fn prices_can_be_updated_at_once(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn card_updates_start_when_turned_on(cx: &mut TestAppContext) {
     let (mut ui, source, _) = with_new_cards(cx, Setup::default());
+    // For all of the settings.
+    ui.resize(1280., 1400.);
     ui.click("settings-button");
     ui.click("settings-card-updates");
     ui.wait(60.);

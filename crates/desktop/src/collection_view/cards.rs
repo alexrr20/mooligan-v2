@@ -17,15 +17,12 @@ use scrollrack_core::groups::Kind;
 use scrollrack_core::model::{Condition, Finish, text};
 
 use super::{CollectionEvent, CollectionView, Page, Source, State};
-use crate::card_grid::{self, CARD_ASPECT, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP};
+use crate::card_grid::{self, CARD_ASPECT, PADDING, PREVIEW_ROOM, TILE_FOOTER, TILE_GAP};
 use crate::image_cache::{ImageKey, ImageSize, ImageState, card_image};
 use crate::mana;
 use crate::preferences::Preferences;
 use crate::ui;
 use crate::user_data::UserData;
-
-/// Around what's shown, in line with the header.
-const PADDING: f32 = 20.;
 
 /// Of the list.
 const ROW_HEIGHT: f32 = 60.;
@@ -237,16 +234,12 @@ impl CollectionView {
     ) -> AnyElement {
         let layout = self.layout.unwrap_or_default();
         let count = page.data.page.entries.len();
-        let (columns, tile) = card_grid::tiles(f32::from(self.width) - 2. * PADDING);
+        let (columns, tile) = card_grid::tiles(f32::from(self.width) - 2. * PADDING, cx);
         let (rows, header) = match layout {
             Layout::List => (count, None),
             Layout::Table => (count, Some(self.render_table_header(cx))),
             Layout::Grid => {
-                // Twice what fits, for those just out of view.
-                let line = f32::from(tile * CARD_ASPECT) + TILE_FOOTER + TILE_GAP;
-                let lines = f32::from(window.viewport_size().height) / line;
-                let images = 2 * columns * lines.ceil() as usize;
-                (self.decoded).update(cx, |decoded, _| decoded.reserve(images));
+                card_grid::reserve(&self.decoded, columns, tile, TILE_FOOTER, window, cx);
                 (count.div_ceil(columns), None)
             }
         };
@@ -759,10 +752,7 @@ impl CollectionView {
                     .test_support(),
             )
             .child(
-                h_flex()
-                    .h(px(TILE_FOOTER))
-                    .gap(px(2.))
-                    .text_sm()
+                card_grid::footer(width)
                     .child(quantity)
                     .child(div().flex_1())
                     .children(groups)

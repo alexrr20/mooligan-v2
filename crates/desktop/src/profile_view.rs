@@ -51,12 +51,12 @@ const AVATAR_RING: f32 = 5.;
 /// How far the avatar reaches below the banner.
 const AVATAR_BELOW: f32 = 60.;
 const TILE_GAP: f32 = 16.;
-/// The narrowest a deck and a card get, and how many rows there are of each.
+/// The narrowest a deck gets.
 const DECK_WIDTH: f32 = 180.;
+/// How many rows there are of each.
 const DECK_ROWS: usize = 2;
-const CARD_WIDTH: f32 = 140.;
 const CARD_ROWS: usize = 2;
-/// Enough to fill the rows at the page's widest.
+/// Enough to fill the rows at the page's widest, with the smallest cards.
 const CARDS: usize = 16;
 
 pub enum ProfileEvent {
@@ -497,7 +497,7 @@ impl ProfileView {
                         .into_any_element()
                 })
                 .collect();
-            wrapped(tiles)
+            grid(columns, TILE_GAP, tiles)
         };
         section("Decks", Some(link("profile-decks", all, Tab::Decks, cx)))
             .child(body)
@@ -505,8 +505,7 @@ impl ProfileView {
     }
 
     fn render_collection(&self, page: &Page, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let columns = ui::columns(width, CARD_WIDTH, TILE_GAP);
-        let tile = px(ui::column_width(width, columns, TILE_GAP));
+        let (columns, tile) = card_grid::tiles(width, cx);
         let tiles: Vec<AnyElement> = (page.cards.iter().take(columns * CARD_ROWS))
             .map(|entry| self.render_card(entry, tile, cx))
             .collect();
@@ -519,7 +518,7 @@ impl ProfileView {
         } else {
             (
                 format!("All {}", ui::plural(copies, "card", "cards")),
-                wrapped(tiles),
+                grid(columns, card_grid::TILE_GAP, tiles),
             )
         };
         let link = link("profile-collection", all, Tab::Collection, cx);
@@ -593,11 +592,13 @@ fn edit_icon(color: Hsla) -> impl IntoElement {
         .text_color(color)
 }
 
-fn wrapped(tiles: Vec<AnyElement>) -> AnyElement {
+/// Not wrapped by their widths: those are rounded to the screen's pixels, and
+/// may come to more than the page's.
+fn grid(columns: usize, gap: f32, tiles: Vec<AnyElement>) -> AnyElement {
     div()
-        .flex()
-        .flex_wrap()
-        .gap(px(TILE_GAP))
+        .grid()
+        .grid_cols(columns as u16)
+        .gap(px(gap))
         .children(tiles)
         .into_any_element()
 }

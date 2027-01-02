@@ -18,20 +18,22 @@ use scrollrack_core::model::{CardSummary, Finish};
 
 use crate::image_cache::{ImageKey, ImageSize, ImageState, ImageStore, LruImageCache, card_image};
 use crate::mana;
+use crate::preferences::Preferences;
 use crate::ui;
 
 /// Scryfall card images are 488×680.
 pub const CARD_ASPECT: f32 = 680. / 488.;
-const MIN_CARD_WIDTH: f32 = 180.;
-const GAP: f32 = 12.;
-const PADDING: f32 = 16.;
-const LABEL_HEIGHT: f32 = 20.;
-
-/// Tiles with controls under the image are at least this wide, to fit them.
-const TILE_MIN_WIDTH: f32 = 164.;
+/// Left and right of a page that's all grid, in line with its header.
+pub const PADDING: f32 = 20.;
 pub const TILE_GAP: f32 = 12.;
+/// A card's name under its image, and what's between them.
+const LABEL_HEIGHT: f32 = 20.;
+const LABEL_GAP: f32 = 4.;
+
 /// The line of controls under a tile's image.
 pub const TILE_FOOTER: f32 = 28.;
+/// Under narrower tiles the controls have smaller text, to fit.
+const ROOMY_FOOTER: f32 = 164.;
 
 /// What [`game_changer_chip`] is short for.
 pub const GAME_CHANGER: &str = "Game changer";
@@ -70,7 +72,7 @@ impl CardGrid {
             selected: None,
             width: px(800.),
             columns: 1,
-            card_width: px(MIN_CARD_WIDTH),
+            card_width: px(0.),
             scroll: UniformListScrollHandle::new(),
             images,
             decoded,
@@ -105,11 +107,17 @@ impl CardGrid {
         self.width = width;
     }
 
-    fn layout(&mut self) {
-        let inner = (f32::from(self.width) - 2. * PADDING).max(MIN_CARD_WIDTH);
-        let columns = ((inner + GAP) / (MIN_CARD_WIDTH + GAP)).floor().max(1.);
-        self.columns = columns as usize;
-        self.card_width = px((inner - GAP * (columns - 1.)) / columns);
+    fn layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        (self.columns, self.card_width) = tiles(f32::from(self.width) - 2. * PADDING, cx);
+        let under = LABEL_GAP + LABEL_HEIGHT;
+        reserve(
+            &self.decoded,
+            self.columns,
+            self.card_width,
+            under,
+            window,
+            cx,
+        );
     }
 
     fn render_rows(&mut self, rows: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -119,9 +127,9 @@ impl CardGrid {
             let end = (start + columns).min(self.cards.len());
             div()
                 .flex()
-                .gap(px(GAP))
+                .gap(px(TILE_GAP))
                 .px(px(PADDING))
-                .pb(px(GAP))
+                .pb(px(TILE_GAP))
                 .children((start..end).map(|ix| self.render_card(ix, cx)))
                 .into_any_element()
         })
@@ -144,7 +152,7 @@ impl CardGrid {
             .id(ElementId::Name(format!("card-{}", card.id).into()))
             .w(width)
             .flex_none()
-            .gap_1()
+            .gap(px(LABEL_GAP))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(GridEvent::Open(open.clone()))))
             .test_support()
@@ -270,11 +278,39 @@ pub fn preview(
     ))
 }
 
-/// How many tiles fit side by side in `width`, and how wide they are.
-pub fn tiles(width: f32) -> (usize, Pixels) {
-    let width = width.max(TILE_MIN_WIDTH);
-    let columns = ui::columns(width, TILE_MIN_WIDTH, TILE_GAP);
+/// How many cards go side by side in `width`, and how wide they are, by the
+/// size picked in the settings. Every grid of cards goes by this, so that
+/// those with the same room look the same.
+pub fn tiles(width: f32, cx: &App) -> (usize, Pixels) {
+    let least = Preferences::current(cx).card_size.min_width();
+    let width = width.max(least);
+    let columns = ui::columns(width, least, TILE_GAP);
     (columns, px(ui::column_width(width, columns, TILE_GAP)))
+}
+
+/// Keep the images of a grid as high as the window decoded, and as many just
+/// out of view. `under` is the height of what's below each.
+pub fn reserve(
+    decoded: &Entity<LruImageCache>,
+    columns: usize,
+    width: Pixels,
+    under: f32,
+    window: &Window,
+    cx: &mut App,
+) {
+    let line = f32::from(width * CARD_ASPECT) + under + TILE_GAP;
+    let lines = f32::from(window.viewport_size().height) / line;
+    let images = 2 * columns * lines.ceil() as usize;
+    decoded.update(cx, |decoded, _| decoded.reserve(images));
+}
+
+/// For the controls under a tile of this width.
+pub fn footer(width: Pixels) -> Div {
+    let footer = h_flex().h(px(TILE_FOOTER)).gap(px(2.));
+    match f32::from(width) < ROOMY_FOOTER {
+        true => footer.text_xs(),
+        false => footer.text_sm(),
+    }
 }
 
 /// Says that a card is foil or etched, where there's no picture to show it.
@@ -340,8 +376,8 @@ fn placeholder(card: &CardSummary, finish: Finish, cx: &App) -> impl IntoElement
 }
 
 impl Render for CardGrid {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.layout();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.layout(window, cx);
         let rows = self.cards.len().div_ceil(self.columns);
         if rows == 0 {
             return div().size_full().into_any_element();

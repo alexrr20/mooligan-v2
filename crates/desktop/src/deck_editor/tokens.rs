@@ -44,7 +44,7 @@ impl DeckEditor {
             )
             .into_any_element();
         }
-        let (_, width) = tiles(f32::from(self.width) - SIDEBAR_WIDTH - 2. * PADDING);
+        let (columns, width) = tiles(f32::from(self.width) - SIDEBAR_WIDTH - 2. * PADDING, cx);
         let (markers, tokens): (Vec<&Token>, Vec<&Token>) = shown(page).partition(|t| t.marker);
         let sections = [("Tokens", tokens), ("Emblems and markers", markers)]
             .into_iter()
@@ -65,8 +65,8 @@ impl DeckEditor {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
+                            .grid()
+                            .grid_cols(columns as u16)
                             .items_start()
                             .gap_x(px(TILE_GAP))
                             .gap_y_4()

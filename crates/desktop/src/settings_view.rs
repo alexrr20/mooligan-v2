@@ -23,7 +23,7 @@ use crate::app::Tab;
 use crate::card_data::CardData;
 use crate::catalog::Catalog;
 use crate::image_cache::ImageStore;
-use crate::preferences::{Accent, Appearance, MOTIONS, Preferences};
+use crate::preferences::{Accent, Appearance, CardSize, MOTIONS, Preferences};
 use crate::ui;
 use crate::updates::{self, Updates};
 use crate::user_data::{Revision, UserData, run, run_in};
@@ -447,6 +447,14 @@ impl Render for SettingsView {
             |p, appearance| p.appearance = appearance,
             cx,
         );
+        let card_size = self.choices(
+            "settings-card-size",
+            CardSize::ALL,
+            CardSize::label,
+            now.card_size,
+            |p, size| p.card_size = size,
+            cx,
+        );
         let motion = self.choices(
             "settings-motion",
             MOTIONS,
@@ -495,6 +503,12 @@ impl Render for SettingsView {
                         "Accent color",
                         "For the selected tab, buttons, checkboxes, outlines and charts.",
                         Some(self.render_accents(now.accent, cx)),
+                        cx,
+                    ),
+                    row(
+                        "Card size",
+                        "In grids: search results, sets, collections and decks.",
+                        Some(card_size),
                         cx,
                     ),
                     row(
